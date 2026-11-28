@@ -13,6 +13,7 @@ pub struct CrewRow {
     pub id: String,
     pub name: String,
     pub system_prompt_addendum: Option<String>,
+    pub default_budget_points: Option<f64>,
     #[serde(with = "crate::repo::serde::rfc3339")]
     pub created_at: Timestamp,
     #[serde(with = "crate::repo::serde::rfc3339")]
@@ -23,11 +24,18 @@ pub const COLUMNS: &[&str] = &[
     "id",
     "name",
     "system_prompt_addendum",
+    "default_budget_points",
     "created_at",
     "updated_at",
 ];
 
-const UPDATE_FIELDS: &[&str] = &["name", "system_prompt_addendum", "updated_at", "id"];
+const UPDATE_FIELDS: &[&str] = &[
+    "name",
+    "system_prompt_addendum",
+    "default_budget_points",
+    "updated_at",
+    "id",
+];
 
 impl From<CrewRow> for Crew {
     fn from(r: CrewRow) -> Self {
@@ -35,6 +43,7 @@ impl From<CrewRow> for Crew {
             id: r.id,
             name: r.name,
             system_prompt_addendum: r.system_prompt_addendum,
+            default_budget_points: r.default_budget_points,
             created_at: r.created_at,
             updated_at: r.updated_at,
         }
@@ -47,6 +56,7 @@ impl From<&Crew> for CrewRow {
             id: c.id.clone(),
             name: c.name.clone(),
             system_prompt_addendum: c.system_prompt_addendum.clone(),
+            default_budget_points: c.default_budget_points,
             created_at: c.created_at,
             updated_at: c.updated_at,
         }
@@ -71,6 +81,7 @@ pub fn update(conn: &Connection, row: &CrewRow) -> rusqlite::Result<usize> {
         "UPDATE crews
             SET name = :name,
                 system_prompt_addendum = :system_prompt_addendum,
+                default_budget_points = :default_budget_points,
                 updated_at = :updated_at
           WHERE id = :id",
         to_params_named_with_fields(row, UPDATE_FIELDS)
@@ -225,6 +236,7 @@ mod tests {
             id: "c-full".into(),
             name: "Full crew".into(),
             system_prompt_addendum: Some("squash PRs against main".into()),
+            default_budget_points: Some(5.0),
             created_at: now,
             updated_at: now,
         }
@@ -236,6 +248,7 @@ mod tests {
             id: "c-min".into(),
             name: "Minimal".into(),
             system_prompt_addendum: None,
+            default_budget_points: None,
             created_at: now,
             updated_at: now,
         }

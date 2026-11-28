@@ -8,7 +8,10 @@ pub mod runtime;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::{mpsc, Arc, Mutex, Weak};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc, Arc, Mutex, Weak,
+};
 use std::time::Duration;
 
 use runner_core::event_log::{EventLog, LogEntry};
@@ -376,6 +379,11 @@ pub struct Router {
     injector: Arc<dyn StdinInjector>,
     ui_notifier: Arc<dyn RouterUiNotifier>,
     launch: LaunchInputs,
+    /// Spend budget pause (CR-014): while set, the dispatcher holds new
+    /// deliveries so agents finish their current turn and then idle.
+    /// Mirrors `mission_budget_config.paused`; the budget ops keep the two
+    /// in sync, and the mount path restores it after a restart.
+    budget_paused: AtomicBool,
     state: Mutex<RouterState>,
     dispatch_tx: mpsc::Sender<dispatch::Input>,
     dispatch_rx: Mutex<Option<mpsc::Receiver<dispatch::Input>>>,
@@ -408,6 +416,7 @@ impl Router {
             injector,
             ui_notifier,
             launch,
+            budget_paused: AtomicBool::new(false),
             state: Mutex::new(RouterState::default()),
             dispatch_tx,
             dispatch_rx: Mutex::new(Some(dispatch_rx)),
@@ -567,6 +576,22 @@ impl Router {
         let _ = self.dispatch_tx.send(input);
     }
 
+    /// Whether the spend budget holds new deliveries (CR-014). In-flight
+    /// turns finish on their own; nothing new is injected while set.
+    pub(crate) fn budget_paused(&self) -> bool {
+        self.budget_paused.load(Ordering::SeqCst)
+    }
+
+    /// Mirror a budget pause or resume from the budget ops. Wakes the
+    /// dispatcher so a resume takes effect without waiting for the next
+    /// session event.
+    pub(crate) fn set_budget_paused(&self, paused: bool) {
+        self.budget_paused.store(paused, Ordering::SeqCst);
+        if !paused {
+            self.dispatch(dispatch::Input::RosterChanged);
+        }
+    }
+
     fn update_inbox(&self, update: &InboxUpdate) {
         self.state
             .lock()
@@ -696,6 +721,25 @@ impl Router {
 
     pub(crate) fn take_pending_ask(&self, question_id: &str) -> Option<PendingAsk> {
         self.state.lock().unwrap().pending_asks.remove(question_id)
+    }
+
+    /// Close a `human_question` card the daemon raised itself (budget pause),
+    /// recording the resolution as a feed message. Returns false when the
+    /// card was already answered or is unknown.
+    pub(crate) fn resolve_budget_question(&self, question_id: &str, resolution: &str) -> bool {
+        if self.take_pending_ask(question_id).is_none() {
+            return false;
+        }
+        let draft = runner_core::model::EventDraft::message(
+            self.crew_id.as_deref(),
+            &self.mission_id,
+            "human",
+            Some("budget".to_string()),
+            resolution,
+        );
+        let mut draft = draft;
+        draft.payload["question_id"] = question_id.into();
+        self.log.append(draft).is_ok()
     }
 
     /// Snapshot of how many `human_question` cards are still waiting for the

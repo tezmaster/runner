@@ -347,6 +347,22 @@ fn slot_with_role(handle: &str, lead: bool) -> SlotWithRole {
 }
 
 #[test]
+fn budget_pause_holds_new_deliveries_until_resumed() {
+    let mut f = Fixture::new();
+    f.readiness(DeliveryReadiness::Ready { idle: true });
+    f.router.set_budget_paused(true);
+    assert!(f.router.budget_paused());
+    f.backlog(1);
+    f.after(SUBMIT_DELAY);
+    f.after(dispatch::CONFIRM_WINDOW);
+    assert!(f.writes().is_empty(), "paused: nothing is injected");
+    f.router.set_budget_paused(false);
+    assert!(!f.router.budget_paused());
+    f.tick(None);
+    assert_eq!(f.notices(), 1, "resume delivers the held backlog");
+}
+
+#[test]
 fn attempts_use_current_backlog_and_submit_at_the_deadline() {
     let mut f = Fixture::new();
     f.backlog(1);

@@ -118,6 +118,17 @@ fn normalize_addendum(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// A budget limit must be positive points of the allowance window.
+/// `None` (and non-finite input, treated as unset) means unlimited.
+fn normalize_budget_points(raw: Option<f64>) -> Result<Option<f64>> {
+    match raw {
+        None => Ok(None),
+        Some(points) if !points.is_finite() => Ok(None),
+        Some(points) if points <= 0.0 => Err(Error::msg("budget limit must be positive")),
+        Some(points) => Ok(Some(points)),
+    }
+}
+
 pub fn create(conn: &Connection, input: CreateCrewInput) -> Result<Crew> {
     let name = input.name.trim();
     if name.is_empty() {
@@ -126,12 +137,14 @@ pub fn create(conn: &Connection, input: CreateCrewInput) -> Result<Crew> {
     let id = new_id();
     let ts = now();
     let addendum = normalize_addendum(input.system_prompt_addendum);
+    let default_budget_points = normalize_budget_points(input.default_budget_points)?;
     repo::crew::insert(
         conn,
         &repo::crew::CrewRow {
             id: id.clone(),
             name: name.to_string(),
             system_prompt_addendum: addendum,
+            default_budget_points,
             created_at: ts,
             updated_at: ts,
         },
@@ -156,6 +169,10 @@ pub fn update(conn: &Connection, id: &str, input: UpdateCrewInput) -> Result<Cre
         Some(inner) => normalize_addendum(inner),
         None => existing.system_prompt_addendum,
     };
+    let default_budget_points = match input.default_budget_points {
+        Some(inner) => normalize_budget_points(inner)?,
+        None => existing.default_budget_points,
+    };
 
     repo::crew::update(
         conn,
@@ -163,6 +180,7 @@ pub fn update(conn: &Connection, id: &str, input: UpdateCrewInput) -> Result<Cre
             id: id.to_string(),
             name,
             system_prompt_addendum,
+            default_budget_points,
             created_at: existing.created_at,
             updated_at: now(),
         },
@@ -289,6 +307,7 @@ mod tests {
             CreateCrewInput {
                 name: "Name Needle".into(),
                 system_prompt_addendum: Some("System Prompt Needle".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -363,6 +382,7 @@ mod tests {
             CreateCrewInput {
                 name: "Original".into(),
                 system_prompt_addendum: Some("keep me".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -623,6 +643,7 @@ mod tests {
             CreateCrewInput {
                 name: "Conventional".into(),
                 system_prompt_addendum: Some("squash PRs against main".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -646,6 +667,7 @@ mod tests {
             CreateCrewInput {
                 name: "Blank".into(),
                 system_prompt_addendum: Some("   \n  ".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -666,6 +688,7 @@ mod tests {
             CreateCrewInput {
                 name: "Pre-filled".into(),
                 system_prompt_addendum: Some("convention".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -690,6 +713,7 @@ mod tests {
             CreateCrewInput {
                 name: "Keeper".into(),
                 system_prompt_addendum: Some("keep this".into()),
+                ..Default::default()
             },
         )
         .unwrap();

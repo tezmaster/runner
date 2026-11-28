@@ -61,9 +61,19 @@ pub enum TerminalFrame {
     Resync,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TerminalSnapshotActivity {
+    pub output_seq: u64,
+    pub tui_ready_seq: u64,
+    pub first_paint_seq: u64,
+    pub paint_seq: u64,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TerminalSnapshot {
     pub seq: u64,
+    #[serde(default)]
+    pub activity: Option<TerminalSnapshotActivity>,
     pub cols: u16,
     pub rows: u16,
     pub controller: TerminalController,
@@ -91,17 +101,6 @@ pub struct TerminalPalette {
     pub cursor_accent: [u8; 3],
     pub selection: [u8; 3],
     pub ansi: [[u8; 3]; 16],
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct RuntimeUpdateCommand {
-    pub session_id: String,
-    pub command: String,
-    pub args: Vec<String>,
-    pub cwd: Option<PathBuf>,
-    pub env: std::collections::BTreeMap<String, String>,
-    pub shell_path: Option<String>,
-    pub size: (u16, u16),
 }
 
 pub trait TerminalLifecycle: Send + Sync {
