@@ -1334,3 +1334,961 @@ async fn adapter_serves_overview_terminal_and_input_over_the_encrypted_channel()
     relay.flush(1, &mut browser);
     assert_eq!(relay.message(1, &mut browser).await["id"], 5);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pty_that_stops_reading_its_input_stalls_only_that_sessions_input_1377() {
+    use crate::companion::core::DaemonCore;
+    use crate::session::runtime::{
+        OutputStream, RuntimeOutput, RuntimeResult, RuntimeSession, SessionRuntime, SessionStatus,
+        SpawnSpec,
+    };
+    use std::sync::{Condvar, Mutex as StdMutex};
+
+    /// Writes to `block_session` block until released, as when its agent stops reading its tty.
+    #[derive(Default)]
+    struct BlockingStdinRuntime {
+        spawns: StdMutex<Vec<(String, Option<std::sync::mpsc::Sender<RuntimeOutput>>)>>,
+        block_session: StdMutex<Option<String>>,
+        written: StdMutex<Vec<(String, Vec<u8>)>>,
+        entered_write: tokio::sync::Notify,
+        release_write: (StdMutex<bool>, Condvar),
+    }
+
+    impl BlockingStdinRuntime {
+        fn release(&self) {
+            *self.release_write.0.lock().unwrap() = true;
+            self.release_write.1.notify_all();
+        }
+
+        fn wrote(&self, session: &str, bytes: &[u8]) -> bool {
+            self.written
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(id, written)| id == session && written == bytes)
+        }
+    }
+
+    impl SessionRuntime for BlockingStdinRuntime {
+        fn spawn(&self, spec: SpawnSpec) -> RuntimeResult<(RuntimeSession, OutputStream)> {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let _ = tx.send(RuntimeOutput::Stream(b"\x1b[?2004h".to_vec()));
+            let session = RuntimeSession {
+                runtime: "fake".into(),
+                session_id: spec.session_id.clone(),
+            };
+            self.spawns
+                .lock()
+                .unwrap()
+                .push((spec.session_id, Some(tx)));
+            Ok((session, OutputStream::new(rx, Default::default())))
+        }
+
+        fn stop(&self, session: &RuntimeSession) -> RuntimeResult<()> {
+            for (id, tx) in self.spawns.lock().unwrap().iter_mut() {
+                if id == &session.session_id {
+                    tx.take();
+                }
+            }
+            Ok(())
+        }
+
+        fn send_bytes(&self, session: &RuntimeSession, bytes: &[u8]) -> RuntimeResult<()> {
+            let blocked = self
+                .block_session
+                .lock()
+                .unwrap()
+                .as_deref()
+                .is_some_and(|blocked| blocked == session.session_id);
+            if blocked {
+                let mut released = self.release_write.0.lock().unwrap();
+                if !*released {
+                    self.entered_write.notify_waiters();
+                }
+                while !*released {
+                    released = self.release_write.1.wait(released).unwrap();
+                }
+            }
+            self.written
+                .lock()
+                .unwrap()
+                .push((session.session_id.clone(), bytes.to_vec()));
+            Ok(())
+        }
+
+        fn send_key(&self, _: &RuntimeSession, _: &str) -> RuntimeResult<()> {
+            Ok(())
+        }
+
+        fn resize(&self, _: &RuntimeSession, _: u16, _: u16) -> RuntimeResult<()> {
+            Ok(())
+        }
+
+        fn status(&self, _: &RuntimeSession) -> RuntimeResult<Option<SessionStatus>> {
+            Ok(Some(SessionStatus {
+                alive: false,
+                exit_code: Some(0),
+                ..Default::default()
+            }))
+        }
+    }
+
+    /// The next frame on `id`; channel 22 stays live and may push frames of its own meanwhile.
+    async fn frame_on(relay: &mut Relay, id: u32) -> Vec<u8> {
+        loop {
+            if let Message::Binary(bytes) = relay.output().await {
+                let (channel, frame) = channel::unwrap(&bytes).unwrap();
+                if channel == id {
+                    return frame.to_vec();
+                }
+            }
+        }
+    }
+
+    async fn recv_until_id(
+        relay: &mut Relay,
+        channel_id: u32,
+        browser: &mut Records,
+        id: u64,
+    ) -> Value {
+        loop {
+            let msg = relay.message(channel_id, browser).await;
+            relay.flush(channel_id, browser);
+            if msg["id"].as_u64() == Some(id) {
+                return msg;
+            }
+        }
+    }
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut core = crate::test_support::test_core_in(temp.path().join("app-data"));
+    core.db = Arc::new(crate::db::open_pool(&temp.path().join("runner.db")).unwrap());
+    core.usage = Arc::new(crate::usage::UsageService::without_fetch());
+    let runtime = Arc::new(BlockingStdinRuntime::default());
+    struct ReleaseOnDrop(Arc<BlockingStdinRuntime>);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            self.0.release();
+        }
+    }
+    let _release_guard = ReleaseOnDrop(runtime.clone());
+    core.sessions = crate::session::SessionManager::new(
+        core.runtime_shell_env.clone(),
+        core.runtime_discovery.clone(),
+        runtime.clone(),
+    );
+    let deadline = Duration::from_millis(300);
+    core.sessions.set_input_deadline(deadline);
+    core.sessions.set_runtime_events(core.events.clone());
+    {
+        let conn = core.db.get().unwrap();
+        crate::test_support::insert_test_role(&conn, "role-codex", "coder", "codex", "codex");
+    }
+    let core = Arc::new(core);
+    let mut events = core.events.subscribe();
+
+    let cwd = Some(temp.path().to_string_lossy().into_owned());
+    let start = || {
+        crate::ops::session::session_start_direct(
+            &core,
+            crate::ops::session::DirectLaunch {
+                role_id: Some("role-codex".into()),
+                cwd: cwd.clone(),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .session
+        .id
+    };
+    let wedged = start();
+    let healthy = start();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !core.sessions.session_live(&wedged) || !core.sessions.session_live(&healthy) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both sessions become live");
+
+    let mut relay = Relay::with_core(Arc::new(DaemonCore(Arc::downgrade(&core))));
+    let (mut ch22, host_public) = relay.pair_finish(22, "012345").await;
+    assert_eq!(
+        relay.hello_as(22, &mut ch22, "desktop").await["type"],
+        "welcome"
+    );
+    let attach = serde_json::json!({
+        "type": "attach",
+        "id": 1,
+        "session": wedged,
+        "cols": 80,
+        "rows": 24,
+        "control": "take",
+        "history": 3
+    });
+    ch22.queue(serde_json::to_vec(&attach).unwrap()).unwrap();
+    relay.flush(22, &mut ch22);
+    assert_eq!(
+        recv_until_id(&mut relay, 22, &mut ch22, 1).await["type"],
+        "result"
+    );
+
+    // Remote typing reaches the wedged session's PTY, which stops draining it.
+    let ch22_instance = relay.routes.as_ref().unwrap().entries[&22].instance;
+    let entered = runtime.entered_write.notified();
+    *runtime.block_session.lock().unwrap() = Some(wedged.clone());
+    core.sessions
+        .browser_input(&wedged, ch22_instance, b"hello")
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered)
+        .await
+        .expect("the wedged session's write blocks in the PTY");
+
+    // Channel 22 keeps serving: more input for the wedged session, then a Ping.
+    let input = serde_json::json!({
+        "type": "input",
+        "id": 4,
+        "session": wedged,
+        "data": "eA=="
+    });
+    ch22.queue(serde_json::to_vec(&input).unwrap()).unwrap();
+    relay.flush(22, &mut ch22);
+    ch22.queue(br#"{"type":"ping","id":5}"#.to_vec()).unwrap();
+    relay.flush(22, &mut ch22);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut input_reply, mut pong) = (false, false);
+        while !input_reply || !pong {
+            let msg = relay.message(22, &mut ch22).await;
+            relay.flush(22, &mut ch22);
+            input_reply |= msg["id"].as_u64() == Some(4) && msg["type"] == "result";
+            pong |= msg["id"].as_u64() == Some(5) && msg["type"] == "pong";
+        }
+    })
+    .await
+    .expect("channel 22 answers its Input and Ping while the write is blocked");
+
+    // A reconnect gets its Welcome, whose initialization reads every session's status.
+    let (connecting, connect) = BrowserConnect::start(
+        NoiseKeys {
+            private: &[22; 32],
+            fixed_ephemeral: None,
+        },
+        &host_public,
+    )
+    .unwrap();
+    relay.open(23);
+    relay.feed(23, &connect);
+    let accept = frame_on(&mut relay, 23).await;
+    let mut ch23 = Records::new(connecting.accept(&accept).unwrap());
+    let hello =
+        serde_json::json!({"type":"hello","versions":[1],"client":"desktop","build":"test"});
+    ch23.queue(serde_json::to_vec(&hello).unwrap()).unwrap();
+    relay.flush(23, &mut ch23);
+    let welcome = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = frame_on(&mut relay, 23).await;
+            if let Some(bytes) = ch23.receive(&frame).unwrap() {
+                ch23.handled();
+                return serde_json::from_slice::<Value>(&bytes).unwrap();
+            }
+        }
+    })
+    .await
+    .expect("channel 23 gets its Welcome while the write is blocked");
+    assert_eq!(welcome["type"], "welcome");
+
+    // The app's status reads and focus marks complete.
+    let mut calls = tokio::task::JoinSet::new();
+    let status_core = core.clone();
+    calls.spawn_blocking(move || {
+        crate::ops::session::session_status_snapshot(&status_core).unwrap();
+    });
+    let counts_core = core.clone();
+    calls.spawn_blocking(move || {
+        crate::ops::session::live_session_counts(&counts_core).unwrap();
+    });
+    let viewed_core = core.clone();
+    let viewed = wedged.clone();
+    calls.spawn_blocking(move || {
+        crate::ops::node::mark_direct_sessions_viewed(&viewed_core, &[viewed]).unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(call) = calls.join_next().await {
+            call.unwrap();
+        }
+    })
+    .await
+    .expect("status snapshot, live counts and viewed marks complete");
+
+    // Closing a channel releases its terminal control, and other sessions keep taking input.
+    relay.routes.as_mut().unwrap().closed(23);
+    let healthy_core = core.clone();
+    let healthy_id = healthy.clone();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            healthy_core.sessions.desktop_input(&healthy_id, b"ls\n")
+        }),
+    )
+    .await
+    .expect("desktop input to a healthy session is not held up")
+    .unwrap()
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !runtime.wrote(&healthy, b"ls\n") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the healthy session's input is written");
+
+    // At the deadline the blocked typing reports, as a visible input error, that it is still
+    // waiting, and further input to the wedged session is refused.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.unwrap();
+            if event.name == "session/input-error"
+                && event.payload["session_id"] == wedged.as_str()
+                && event.payload["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("arrives if the session reads again"))
+            {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the wedged session's typing reports once its write is overdue");
+    let refused = core.sessions.inject_stdin(&wedged, b"y").unwrap_err();
+    assert!(refused.to_string().contains("was dropped"), "{refused}");
+
+    // Once the agent reads again, the session takes input.
+    runtime.release();
+    let idle_core = core.clone();
+    let idle_id = wedged.clone();
+    tokio::task::spawn_blocking(move || idle_core.sessions.wait_for_idle_input(&idle_id))
+        .await
+        .unwrap();
+    core.sessions.inject_stdin(&wedged, b"z").unwrap();
+    assert!(runtime.wrote(&wedged, b"hello") && runtime.wrote(&wedged, b"z"));
+    assert!(!runtime.wrote(&wedged, b"y"));
+
+    relay.routes.as_mut().unwrap().closed(22);
+    crate::ops::session::session_stop(&core, &wedged).unwrap();
+    crate::ops::session::session_stop(&core, &healthy).unwrap();
+}
+
+struct Gate {
+    entered: tokio::sync::Notify,
+    state: std::sync::Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+impl Default for Gate {
+    fn default() -> Self {
+        Self {
+            entered: tokio::sync::Notify::new(),
+            state: std::sync::Mutex::new(true),
+            cv: std::sync::Condvar::new(),
+        }
+    }
+}
+impl Gate {
+    fn hold(&self) {
+        *self.state.lock().unwrap() = false;
+    }
+    fn release(&self) {
+        *self.state.lock().unwrap() = true;
+        self.cv.notify_all();
+    }
+    fn enter(&self) {
+        let mut open = self.state.lock().unwrap();
+        if !*open {
+            self.entered.notify_waiters();
+        }
+        while !*open {
+            open = self.cv.wait(open).unwrap();
+        }
+    }
+}
+
+#[derive(Default)]
+struct GatedCore {
+    events: crate::events::EventChannel,
+    statuses_gate: Gate,
+    attach_gate: Gate,
+    input_gate: Gate,
+    resize_gate: Gate,
+    post_gate: Gate,
+    detach_gate: Gate,
+    release_gate: Gate,
+    detached_count: std::sync::atomic::AtomicUsize,
+    released_channels: std::sync::Mutex<Vec<u64>>,
+    calls: std::sync::Mutex<Vec<String>>,
+}
+impl GatedCore {
+    fn release_all(&self) {
+        self.statuses_gate.release();
+        self.attach_gate.release();
+        self.input_gate.release();
+        self.resize_gate.release();
+        self.post_gate.release();
+        self.detach_gate.release();
+        self.release_gate.release();
+    }
+}
+impl crate::companion::core::Core for GatedCore {
+    fn overview(&self) -> crate::companion::core::Result<companion::Overview> {
+        Ok(companion::Overview {
+            projects: vec![],
+            tabs: vec![],
+            missions: vec![],
+            sessions: Default::default(),
+            sidebar: None,
+            terminal_palette: None,
+        })
+    }
+    fn statuses(
+        &self,
+    ) -> crate::companion::core::Result<std::collections::BTreeMap<String, companion::SessionStatus>>
+    {
+        self.statuses_gate.enter();
+        Ok(Default::default())
+    }
+    fn subscribe(
+        &self,
+    ) -> crate::companion::core::Result<tokio::sync::broadcast::Receiver<crate::events::AppEvent>>
+    {
+        Ok(self.events.subscribe())
+    }
+    fn attach(
+        self: Arc<Self>,
+        session: &str,
+        _history: usize,
+        channel: u64,
+    ) -> crate::companion::core::Result<crate::companion::core::Attachment> {
+        self.attach_gate.enter();
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("attach:{session}:{channel}"));
+        let make = move || {
+            let snapshot = runner_core::protocol::terminal::TerminalSnapshot {
+                seq: 1,
+                cols: 80,
+                rows: 24,
+                bytes: b"ready".to_vec(),
+                preceding_char: None,
+                unfinished_len: 0,
+                activity: None,
+                controller: runner_core::protocol::terminal::TerminalController::Browser {
+                    channel,
+                    name: "test browser".into(),
+                },
+            };
+            struct IdleFrames(
+                Arc<std::sync::atomic::AtomicBool>,
+                Arc<std::sync::Condvar>,
+                Arc<std::sync::Mutex<()>>,
+            );
+            impl runner_core::protocol::terminal::TerminalSubscription for IdleFrames {
+                fn recv(
+                    &mut self,
+                ) -> std::result::Result<
+                    runner_core::protocol::terminal::TerminalFrame,
+                    runner_core::protocol::ClientError,
+                > {
+                    let mut guard = self.2.lock().unwrap();
+                    while !self.0.load(Ordering::Acquire) {
+                        guard = self.1.wait(guard).unwrap();
+                    }
+                    Err(runner_core::protocol::ClientError::msg("closed"))
+                }
+                fn cancellation(&self) -> Arc<dyn Fn() + Send + Sync> {
+                    let closed = self.0.clone();
+                    let cv = self.1.clone();
+                    let lock = self.2.clone();
+                    Arc::new(move || {
+                        let _guard = lock.lock().unwrap();
+                        closed.store(true, Ordering::Release);
+                        cv.notify_all();
+                    })
+                }
+            }
+            let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let cv = Arc::new(std::sync::Condvar::new());
+            let lock = Arc::new(std::sync::Mutex::new(()));
+            Ok(runner_core::protocol::terminal::TerminalAttachment {
+                subscriber_id: 1,
+                snapshot,
+                frames: Box::new(IdleFrames(closed, cv, lock)),
+            })
+        };
+        Ok(crate::companion::core::Attachment {
+            terminal: make()?,
+            resync: Arc::new(make),
+        })
+    }
+    fn resize(
+        &self,
+        session: &str,
+        _channel: u64,
+        _name: &str,
+        size: (u16, u16),
+        control: crate::companion::core::Control,
+    ) -> crate::companion::core::Result<()> {
+        self.resize_gate.enter();
+        let kind = match control {
+            crate::companion::core::Control::Take => "take",
+            crate::companion::core::Control::IfFree => "iffree",
+            crate::companion::core::Control::Viewport => "viewport",
+        };
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("resize:{session}:{kind}:{}x{}", size.0, size.1));
+        Ok(())
+    }
+    fn input(
+        &self,
+        session: &str,
+        _channel: u64,
+        bytes: &[u8],
+    ) -> crate::companion::core::Result<()> {
+        self.input_gate.enter();
+        self.calls.lock().unwrap().push(format!(
+            "input:{session}:{}",
+            String::from_utf8_lossy(bytes)
+        ));
+        Ok(())
+    }
+    fn answer(&self, request: companion::AnswerRequest) -> crate::companion::core::Result<()> {
+        self.post_gate.enter();
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("answer:{}", request.id));
+        Ok(())
+    }
+    fn post(&self, request: companion::PostRequest) -> crate::companion::core::Result<()> {
+        self.post_gate.enter();
+        self.calls
+            .lock()
+            .unwrap()
+            .push(format!("post:{}", request.id));
+        Ok(())
+    }
+    fn detach(&self, session: &str, _subscriber: u64, _channel: u64, _release: bool) {
+        self.detach_gate.enter();
+        self.calls.lock().unwrap().push(format!("detach:{session}"));
+        self.detached_count.fetch_add(1, Ordering::AcqRel);
+    }
+    fn closed_reason(&self, _session: &str) -> companion::ClosedReason {
+        companion::ClosedReason::Exited
+    }
+    fn release_channel(&self, channel: u64) {
+        self.release_gate.enter();
+        self.released_channels.lock().unwrap().push(channel);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_initialize_hits_deadline_and_closes_channel_cleanly_1377() {
+    let core = Arc::new(GatedCore::default());
+    struct Guard(Arc<GatedCore>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.release_all();
+        }
+    }
+    let _guard = Guard(core.clone());
+    core.statuses_gate.hold();
+
+    let mut relay = Relay::with_core(core.clone());
+    relay
+        .routes
+        .as_mut()
+        .unwrap()
+        .set_initialize_timeout(Duration::from_millis(40));
+
+    let mut entered = std::pin::pin!(core.statuses_gate.entered.notified());
+    let mut saw_entered = false;
+    let (mut ch1, host_public) = relay.pair_finish(1, "012345").await;
+    let hello =
+        serde_json::json!({"type":"hello","versions":[1],"client":"desktop","build":"test"});
+    ch1.queue(serde_json::to_vec(&hello).unwrap()).unwrap();
+    relay.flush(1, &mut ch1);
+
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                _ = &mut entered, if !saw_entered => {
+                    saw_entered = true;
+                }
+                out = relay.output() => {
+                    if let Message::Text(text) = out {
+                        return serde_json::from_str::<Value>(&text).unwrap();
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("stalled initialize closes channel at deadline");
+    assert!(saw_entered, "Adapter::initialize entered core.statuses");
+    assert_eq!(
+        closed,
+        serde_json::json!({"type": "closeChannel", "channel": 1})
+    );
+    assert!(!relay.routes.as_ref().unwrap().entries.contains_key(&1));
+    assert!(!relay.machine.trust.devices[0].connected);
+
+    core.statuses_gate.release();
+    relay
+        .routes
+        .as_mut()
+        .unwrap()
+        .set_initialize_timeout(Duration::from_secs(5));
+    relay.reconnect_as(2, &host_public, "desktop").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_terminal_and_mission_requests_keep_ping_pong_live_and_preserve_session_order_1377()
+{
+    let core = Arc::new(GatedCore::default());
+    struct Guard(Arc<GatedCore>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.release_all();
+        }
+    }
+    let _guard = Guard(core.clone());
+
+    let mut relay = Relay::with_core(core.clone());
+    let (mut browser, _) = relay.pair_finish(1, "012345").await;
+    assert_eq!(relay.hello(1, &mut browser).await["type"], "welcome");
+
+    async fn send_msg(relay: &mut Relay, browser: &mut Records, msg: Value) {
+        while browser.send_credit() == 0 {
+            let frame = relay.frame(1).await;
+            assert!(browser.receive(&frame).unwrap().is_none());
+        }
+        browser.queue(serde_json::to_vec(&msg).unwrap()).unwrap();
+        relay.flush(1, browser);
+    }
+
+    // 1. Block Attach("s1") and pipeline Input + Viewport + TakeControl + Ping behind it.
+    let mut attach_entered = std::pin::pin!(core.attach_gate.entered.notified());
+    core.attach_gate.hold();
+    for msg in [
+        serde_json::json!({"type":"attach","id":1,"session":"s1","cols":80,"rows":24,"control":"take","history":2}),
+        serde_json::json!({"type":"input","id":2,"session":"s1","data":"YQ=="}),
+        serde_json::json!({"type":"viewport","id":3,"session":"s1","cols":100,"rows":30}),
+        serde_json::json!({"type":"takeControl","id":4,"session":"s1","cols":110,"rows":35}),
+        serde_json::json!({"type":"ping","id":90}),
+    ] {
+        send_msg(&mut relay, &mut browser, msg).await;
+    }
+
+    let mut saw_attach = false;
+    let pong = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                _ = &mut attach_entered, if !saw_attach => { saw_attach = true; }
+                msg = relay.message(1, &mut browser) => {
+                    relay.flush(1, &mut browser);
+                    if msg["type"] == "pong" && msg["id"] == 90 {
+                        return msg;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("Ping answers Pong while Attach is blocked");
+    if !saw_attach {
+        tokio::time::timeout(Duration::from_secs(5), attach_entered)
+            .await
+            .expect("Attach enters background worker");
+    }
+    assert_eq!(pong["id"], 90);
+
+    core.attach_gate.release();
+    let mut result_ids = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while result_ids.len() < 4 {
+            let msg = relay.message(1, &mut browser).await;
+            relay.flush(1, &mut browser);
+            if msg["type"] == "result" {
+                result_ids.push(msg["id"].as_u64().unwrap());
+            }
+        }
+    })
+    .await
+    .expect("pipelined Attach, Input, Viewport, and TakeControl finish");
+    assert_eq!(result_ids, vec![1, 2, 3, 4]);
+    assert_eq!(
+        *core.calls.lock().unwrap(),
+        vec![
+            "resize:s1:take:80x24",
+            "attach:s1:1",
+            "input:s1:a",
+            "resize:s1:viewport:100x30",
+            "resize:s1:take:110x35",
+        ]
+    );
+
+    // 2. Block Input("s1") and verify Ping -> Pong, plus bounded terminal request queue.
+    let input_entered = core.input_gate.entered.notified();
+    core.input_gate.hold();
+    send_msg(
+        &mut relay,
+        &mut browser,
+        serde_json::json!({"type":"input","id":100,"session":"s1","data":"Yg=="}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), input_entered)
+        .await
+        .expect("Input enters background worker");
+
+    let mut pending_msgs = VecDeque::new();
+    for id in 101..=228u64 {
+        while browser.send_credit() == 0 {
+            let frame = relay.frame(1).await;
+            if let Some(bytes) = browser.receive(&frame).unwrap() {
+                browser.handled();
+                relay.flush(1, &mut browser);
+                pending_msgs.push_back(serde_json::from_slice::<Value>(&bytes).unwrap());
+            }
+        }
+        browser
+            .queue(
+                serde_json::to_vec(
+                    &serde_json::json!({"type":"input","id":id,"session":"s1","data":"Yw=="}),
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        relay.flush(1, &mut browser);
+    }
+    send_msg(
+        &mut relay,
+        &mut browser,
+        serde_json::json!({"type":"ping","id":91}),
+    )
+    .await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut got_pong, mut got_overflow) = (false, false);
+        while !got_pong || !got_overflow {
+            let msg = if let Some(msg) = pending_msgs.pop_front() {
+                msg
+            } else {
+                let msg = relay.message(1, &mut browser).await;
+                relay.flush(1, &mut browser);
+                msg
+            };
+            if msg["type"] == "pong" && msg["id"] == 91 {
+                got_pong = true;
+            }
+            if msg["type"] == "error" && msg["id"] == 228 {
+                assert!(msg["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Too many terminal requests"));
+                got_overflow = true;
+            }
+        }
+    })
+    .await
+    .expect("Pong and queue-bound error arrive while Input is blocked");
+
+    core.input_gate.release();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut seen = 0usize;
+        while seen < 128 {
+            let msg = if let Some(msg) = pending_msgs.pop_front() {
+                msg
+            } else {
+                let msg = relay.message(1, &mut browser).await;
+                relay.flush(1, &mut browser);
+                msg
+            };
+            if msg["type"] == "result" && (100..=227).contains(&msg["id"].as_u64().unwrap()) {
+                seen += 1;
+            }
+        }
+    })
+    .await
+    .expect("all admitted Input requests drain in order");
+
+    // 3. Block Viewport and Post, verifying Ping -> Pong during each.
+    let resize_entered = core.resize_gate.entered.notified();
+    core.resize_gate.hold();
+    send_msg(
+        &mut relay,
+        &mut browser,
+        serde_json::json!({"type":"viewport","id":300,"session":"s1","cols":90,"rows":25}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), resize_entered)
+        .await
+        .expect("Viewport enters background worker");
+    send_msg(
+        &mut relay,
+        &mut browser,
+        serde_json::json!({"type":"ping","id":92}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let msg = relay.message(1, &mut browser).await;
+            relay.flush(1, &mut browser);
+            if msg["type"] == "pong" && msg["id"] == 92 {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("Pong arrives while Viewport is blocked");
+    core.resize_gate.release();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let msg = relay.message(1, &mut browser).await;
+            relay.flush(1, &mut browser);
+            if msg["type"] == "result" && msg["id"] == 300 {
+                return;
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    let post_entered = core.post_gate.entered.notified();
+    core.post_gate.hold();
+    send_msg(
+        &mut relay,
+        &mut browser,
+        serde_json::json!({"type":"post","id":301,"mission":"m1","to":[],"text":"hi"}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), post_entered)
+        .await
+        .expect("Post enters background worker");
+    send_msg(
+        &mut relay,
+        &mut browser,
+        serde_json::json!({"type":"answer","id":302,"mission":"m1","question":"a1","text":"yes"}),
+    )
+    .await;
+    send_msg(
+        &mut relay,
+        &mut browser,
+        serde_json::json!({"type":"ping","id":93}),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let msg = relay.message(1, &mut browser).await;
+            relay.flush(1, &mut browser);
+            if msg["type"] == "pong" && msg["id"] == 93 {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("Pong arrives while Post is blocked");
+    core.post_gate.release();
+    let mut mission_ids = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mission_ids.len() < 2 {
+            let msg = relay.message(1, &mut browser).await;
+            relay.flush(1, &mut browser);
+            if msg["type"] == "result" {
+                mission_ids.push(msg["id"].as_u64().unwrap());
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(mission_ids, vec![301, 302]);
+}
+
+#[test]
+fn dropping_stream_and_lease_on_single_tokio_worker_does_not_block_worker_1377() {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let core = Arc::new(GatedCore::default());
+    struct Guard(Arc<GatedCore>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.release_all();
+        }
+    }
+    let _guard = Guard(core.clone());
+
+    rt.block_on(async {
+        let mut relay = Relay::with_core(core.clone());
+        let (mut browser, _) = relay.pair_finish(1, "012345").await;
+        assert_eq!(relay.hello(1, &mut browser).await["type"], "welcome");
+        browser
+            .queue(
+                serde_json::to_vec(&serde_json::json!({
+                    "type":"attach","id":1,"session":"s1","cols":80,"rows":24,"control":"take","history":2
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+        relay.flush(1, &mut browser);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let msg = relay.message(1, &mut browser).await;
+                relay.flush(1, &mut browser);
+                if msg["type"] == "result" && msg["id"] == 1 {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        let detach_entered = core.detach_gate.entered.notified();
+        core.detach_gate.hold();
+        core.release_gate.hold();
+
+        // Aborting channel 1 drops Adapter -> Stream + Lease on the lone Tokio worker.
+        relay.routes.as_mut().unwrap().closed(1);
+        tokio::time::timeout(Duration::from_secs(5), detach_entered)
+            .await
+            .expect("Stream::drop offloads detach onto blocking pool");
+
+        // The single Tokio worker must still schedule async tasks while detach/release block.
+        let heartbeat = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::spawn(async { 42u32 }),
+        )
+        .await
+        .expect("single Tokio worker stays responsive while Stream/Lease cleanup blocks")
+        .unwrap();
+        assert_eq!(heartbeat, 42);
+
+        let release_entered = core.release_gate.entered.notified();
+        core.detach_gate.release();
+        tokio::time::timeout(Duration::from_secs(5), release_entered)
+            .await
+            .expect("Lease::drop runs after Stream detach");
+        core.release_gate.release();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while core.released_channels.lock().unwrap().as_slice() != [1] {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    });
+}

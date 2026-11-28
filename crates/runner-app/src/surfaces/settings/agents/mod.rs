@@ -361,6 +361,26 @@ impl AgentsPane {
         });
     }
 
+    fn open_install(
+        &mut self,
+        runtime: &RuntimeExecutableStatus,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = runtime.name;
+        let shell = self.shell.clone();
+        window.defer(cx, move |_, cx| {
+            let _ = shell.update(cx, |root, cx| root.start_agent_install(name, cx));
+        });
+    }
+
+    fn open_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let shell = self.shell.clone();
+        window.defer(cx, move |window, cx| {
+            let _ = shell.update(cx, |root, cx| root.open_setup(window, cx));
+        });
+    }
+
     fn refresh_discovery(&mut self, cx: &mut Context<Self>) {
         if self.refreshing
             || self
@@ -1016,6 +1036,35 @@ impl AgentsPane {
 
     pub(crate) fn accounts_overlay(&self, cx: &gpui::App) -> gpui::AnyElement {
         self.accounts.read(cx).confirm_overlay().into_any_element()
+    }
+
+    pub(crate) fn detail_or_confirmation_open(&self, cx: &gpui::App) -> bool {
+        self.skills.read(cx).detail.read(cx).is_open()
+            || self.mcp.read(cx).detail.read(cx).is_open()
+            || self.accounts.read(cx).confirmation_open()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn edit_custom_flags_for_test(
+        &mut self,
+        runtime: Runtime,
+        draft: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(field) = self.custom_flags.get(&runtime).cloned() {
+            field.update(cx, |field, field_cx| {
+                field.focus_handle().focus(window, field_cx);
+                field.reset(draft, field_cx);
+            });
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn custom_flags_matches_saved(&self, runtime: Runtime, cx: &gpui::App) -> bool {
+        self.custom_flags
+            .get(&runtime)
+            .is_some_and(|field| field.read(cx).text() == self.saved_custom_flags(runtime))
     }
 
     pub(crate) fn is_composing(&self, cx: &gpui::App) -> bool {

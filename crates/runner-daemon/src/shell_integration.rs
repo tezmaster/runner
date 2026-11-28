@@ -572,7 +572,7 @@ mod real_shells {
             160,
             40,
             runner_terminal::terminal::ModelOptions {
-                shell: true,
+                runtime: Some(runner_core::Runtime::Shell),
                 ..Default::default()
             },
         )
@@ -585,7 +585,7 @@ mod real_shells {
             fed = shell.output.len();
             model
                 .take_program_status()
-                .map(|(_, report)| report.map(|report| report.state))
+                .map(|(_, update)| update.current.map(|report| report.state))
         };
         feed(&shell);
         shell.send(
@@ -615,8 +615,8 @@ mod real_shells {
 
     #[cfg(target_os = "macos")]
     fn option_arrows_move_over_an_unsent_draft(command: &str) {
-        use alacritty_terminal::term::TermMode;
         use runner_terminal::mappings::encode_key;
+        use runner_terminal::TerminalModeFlags as TermMode;
 
         for integration in [true, false] {
             for mode in [TermMode::empty(), TermMode::APP_CURSOR] {

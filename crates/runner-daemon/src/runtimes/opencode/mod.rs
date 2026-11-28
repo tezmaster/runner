@@ -7,14 +7,57 @@ use std::collections::BTreeMap;
 mod config;
 pub(crate) mod mcp;
 mod models;
-mod status;
+pub(crate) mod status;
 #[cfg(test)]
 mod tests;
 
 pub struct OpenCode;
 impl RuntimeAdapter for OpenCode {
+    fn status_semantics(&self) -> StatusSemantics {
+        StatusSemantics {
+            program_status_authority: true,
+            program_status_root_app: Some("opencode"),
+            program_status_transcript_outcomes: true,
+            program_status_cancel_interrupt: true,
+            program_status_idle_completes: true,
+            program_status_suppress_child_tasks: true,
+            ..Default::default()
+        }
+    }
+    fn terminal_adapter(&self, _pending_turn: Option<bool>) -> Option<Box<dyn TerminalAdapter>> {
+        Some(Box::new(ProgramStatusTerminal::default()))
+    }
+    fn starts_trusted(
+        &self,
+        _cwd: Option<&Path>,
+        _args: &[String],
+        _env: &std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        true
+    }
+    fn startup_delivery_waits_for_program_status(&self, _pending_turn: bool) -> bool {
+        true
+    }
     fn probe_uses_shell_env(&self) -> bool {
         true
+    }
+    fn classify_startup_error(
+        &self,
+        output: &str,
+    ) -> Option<runner_core::protocol::status::StartupError> {
+        let plain = crate::runtimes::custom_flags::strip_ansi(output);
+        let rejected_standalone = plain.lines().any(line_rejects_standalone);
+        let printed_v1_help = (plain.contains("Commands:") || plain.contains("Usage:"))
+            && plain.contains("Options:")
+            && !plain.contains("--standalone");
+        if !rejected_standalone && !printed_v1_help {
+            return None;
+        }
+        Some(runner_core::protocol::status::StartupError {
+            runtime: Runtime::OpenCode,
+            message: "This OpenCode executable does not support --standalone. Runner only supports OpenCode v2 (2.1.0 or newer).".into(),
+            output: plain.trim().chars().take(512).collect(),
+        })
     }
     fn catalog(&self) -> Option<RuntimeCatalog> {
         runner_core::protocol::runtime_metadata::opencode::catalog()
@@ -256,4 +299,28 @@ impl StatusHooks for Hooks {
     ) -> Option<Box<dyn HookWatcher>> {
         Some(Box::new(status::Watcher::new(receiver, spec)))
     }
+}
+
+fn line_rejects_standalone(line: &str) -> bool {
+    let lower = line.trim().to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "unknown arguments",
+        "unknown argument",
+        "unknown option",
+        "unknown flag",
+        "unrecognized option",
+        "unrecognized argument",
+        "unexpected argument",
+    ];
+    PHRASES.iter().any(|phrase| {
+        lower.find(phrase).is_some_and(|idx| {
+            let tail = lower[idx + phrase.len()..]
+                .trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':');
+            tail.split_whitespace().next().is_some_and(|arg| {
+                arg.trim_matches(|c: char| matches!(c, '\'' | '"' | '`' | ',' | '.'))
+                    .trim_start_matches('-')
+                    == "standalone"
+            })
+        })
+    })
 }

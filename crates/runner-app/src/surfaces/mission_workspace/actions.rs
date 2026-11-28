@@ -16,47 +16,91 @@ impl MissionWorkspace {
         let Some(mission) = self.mission_view() else {
             return;
         };
-        let busy = self.lifecycle_busy() || self.secondary;
+        let busy = self.lifecycle_busy() || self.secondary || self.archived();
         let pinned = self.mission_pinned(&mission, cx);
         self.menu_pinned = pinned;
         let mut actions = Vec::new();
         let mut items = Vec::new();
-        for (feature, action, label, icon, destructive) in [
-            (
-                "pin",
-                MissionMenuAction::Pin,
-                if pinned { "ui.unpin" } else { "ui.pin" },
-                if pinned { "pin-off.svg" } else { "pin.svg" },
-                false,
-            ),
-            (
-                "rename",
-                MissionMenuAction::Rename,
-                "ui.rename",
-                "square-pen.svg",
-                false,
-            ),
-            (
-                "archive",
-                MissionMenuAction::Archive,
-                "ui.archive",
-                "archive.svg",
-                true,
-            ),
-        ] {
-            if self.remote_supports(&[feature]) {
-                actions.push(action);
+        let running = mission.status == MissionStatus::Running;
+        if running && !self.resuming {
+            for (feature, action, label, icon, destructive) in [
+                (
+                    "pin",
+                    MissionMenuAction::Pin,
+                    if pinned { "ui.unpin" } else { "ui.pin" },
+                    if pinned { "pin-off.svg" } else { "pin.svg" },
+                    false,
+                ),
+                (
+                    "rename",
+                    MissionMenuAction::Rename,
+                    "ui.rename",
+                    "square-pen.svg",
+                    false,
+                ),
+            ] {
+                if self.remote_supports(&[feature]) {
+                    actions.push(action);
+                    items.push(
+                        UiMenuItem::new(crate::i18n::message(label))
+                            .icon(icon)
+                            .destructive(destructive)
+                            .disabled(busy),
+                    );
+                }
+            }
+            if self.any_session_live() && self.remote_supports(&["stopMission"]) {
+                actions.push(MissionMenuAction::StopAll);
                 items.push(
-                    UiMenuItem::new(crate::i18n::message(label))
-                        .icon(icon)
-                        .destructive(destructive)
+                    UiMenuItem::new(crate::i18n::message("ui.stop_all_slots"))
+                        .icon("circle-stop.svg")
+                        .disabled(busy),
+                );
+            }
+            if self.remote_supports(&["archive"]) {
+                actions.push(MissionMenuAction::Archive);
+                items.push(
+                    UiMenuItem::new(crate::i18n::message("ui.archive"))
+                        .icon("archive.svg")
+                        .destructive(true)
                         .disabled(busy),
                 );
             }
         }
         self.menu_actions = actions;
+        let workspace = cx.weak_entity();
+        let header_renderer: runner_app::ui::menu::HeaderRenderer =
+            Rc::new(move |_: &mut Window, cx: &mut App| {
+                workspace
+                    .update(cx, |this, cx| this.render_mission_info_popover_card(cx))
+                    .unwrap_or_else(|_| div().into_any_element())
+            });
+        let title = mission.title;
+        self.action_menu.update(cx, |menu, cx| {
+            menu.set_header_renderer(Some(header_renderer), cx);
+            menu.set_trigger_label(
+                runner_app::ui::MenuTriggerLabel {
+                    text: title.into(),
+                    color: theme::text(),
+                },
+                cx,
+            );
+            menu.set_items(items, cx);
+        });
+    }
+
+    pub(crate) fn toggle_mission_info_popover(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.mission_view().is_none() {
+            cx.propagate();
+            return;
+        }
+        self.configure_mission_action_menu(cx);
         self.action_menu
-            .update(cx, |menu, cx| menu.set_items(items, cx));
+            .update(cx, |menu, menu_cx| menu.toggle_open(window, menu_cx));
     }
 
     pub(super) fn handle_mission_menu_action(
@@ -74,6 +118,7 @@ impl MissionWorkspace {
         match action {
             MissionMenuAction::Pin => self.toggle_mission_pin(window, cx),
             MissionMenuAction::Rename => self.open_mission_rename(window, cx),
+            MissionMenuAction::StopAll => self.open_stop_all_confirm(window, cx),
             MissionMenuAction::Archive => self.archive_open_mission(window, cx),
         }
     }
@@ -243,20 +288,84 @@ impl MissionWorkspace {
         .into_any_element()
     }
 
+    pub(crate) fn add_role_context(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<crate::surfaces::start_chat::AddRoleContext> {
+        let mission = self.mission_view()?;
+        if !self.remote_supports(&["catalog", "addMissionRole"])
+            || !mission_slot_actions_available(
+                Some(mission.status),
+                self.archived(),
+                self.secondary_state(cx).secondary,
+            )
+        {
+            return None;
+        }
+        let mut current: HashSet<String> = self
+            .members()
+            .into_iter()
+            .map(|member| member.handle)
+            .collect();
+        if !self.presentation.is_remote() {
+            current.extend(self.roster.iter().map(|slot| slot.slot.slot_handle.clone()));
+        }
+        let mut removed: HashSet<String> = self
+            .events
+            .iter()
+            .filter(|event| {
+                event.from == "human"
+                    && event.kind == EventKind::Signal
+                    && event
+                        .signal_type
+                        .as_ref()
+                        .is_some_and(|kind| kind.as_str() == "role_removed")
+            })
+            .filter_map(|event| event.payload["handle"].as_str().map(str::to_owned))
+            .collect();
+        if let Some(summary) = self.remote_summary() {
+            removed.extend(summary.removed_handles.iter().cloned());
+        }
+        let viewport_size = self
+            .client
+            .is_remote()
+            .then(|| self.current_mission_terminal_size(window, cx));
+        Some(crate::surfaces::start_chat::AddRoleContext {
+            mission_id: mission.id,
+            title: mission.title,
+            cwd: mission.cwd.unwrap_or_default(),
+            current,
+            removed,
+            client: self.client.clone(),
+            viewport_size,
+        })
+    }
+
     pub(super) fn request_remove_role(
         &mut self,
         session_id: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.presentation.is_remote() {
+        if !self.remote_supports(&["removeMissionRole"])
+            || self.stopping
+            || self.resuming
+            || self.archiving
+            || !mission_slot_actions_available(
+                self.mission_view().map(|mission| mission.status),
+                self.archived(),
+                self.secondary_state(cx).secondary,
+            )
+            || self.slot_actions.contains(session_id)
+            || (!self.client.is_remote() && self.transitions.contains_key(session_id))
+        {
             return;
         }
         if self
-            .sessions
+            .members()
             .iter()
             .any(|session| session.session.id == session_id)
-            && !self.slot_actions.contains(session_id)
         {
             self.remove_confirm = Some(session_id.to_owned());
             self.root_focus.focus(window, cx);
@@ -290,21 +399,28 @@ impl MissionWorkspace {
         ).icon("log-out.svg").into_any_element()
     }
 
-    fn remove_role(
+    pub(super) fn remove_role(
         &mut self,
         session_id: &str,
         handle: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.presentation.is_remote() {
+        let remote = self.client.is_remote();
+        if !self.remote_supports(&["removeMissionRole"])
+            || (remote
+                && !self
+                    .members()
+                    .iter()
+                    .any(|member| member.session.id == session_id))
+        {
             return;
         }
         if self.stopping
             || self.resuming
             || self.archiving
             || self.slot_actions.contains(session_id)
-            || self.transitions.contains_key(session_id)
+            || (!remote && self.transitions.contains_key(session_id))
             || !mission_slot_actions_available(
                 self.mission_view().map(|mission| mission.status),
                 self.archived(),
@@ -316,19 +432,30 @@ impl MissionWorkspace {
         let Some(mission_id) = self.mission_id.clone() else {
             return;
         };
+        let Some(operation) =
+            self.prepare_mission_action("removeMissionRole", session_id.to_owned())
+        else {
+            return;
+        };
         let session_id = session_id.to_owned();
         self.slot_actions.insert(session_id.clone());
         let generation = self.generation;
-        let core = self.core(cx).clone();
+        let client = self.client.clone();
         let remove_id = mission_id.clone();
         let handle = handle.to_owned();
         let remove = cx.background_spawn(async move {
-            core.mission_remove_role(&remove_id, &handle)
+            client
+                .mission_remove_role(&remove_id, &handle)
                 .map_err(|error| error.to_string())
         });
         cx.spawn_in(window, async move |weak, cx| {
             let result = remove.await;
             let _ = weak.update_in(cx, |this, window, cx| {
+                let Some(result) =
+                    this.complete_mission_action(operation, result, |_| Vec::new(), cx)
+                else {
+                    return;
+                };
                 if !this.is_current(&mission_id, generation) {
                     return;
                 }
@@ -347,10 +474,21 @@ impl MissionWorkspace {
         cx.notify();
     }
 
-    pub(super) fn act_on_slot(
+    pub(crate) fn act_on_slot(
         &mut self,
         session_id: &str,
         action: SessionControlKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.act_on_slot_with_restore(session_id, action, false, window, cx);
+    }
+
+    pub(super) fn act_on_slot_with_restore(
+        &mut self,
+        session_id: &str,
+        action: SessionControlKind,
+        restore_in_main: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -385,6 +523,18 @@ impl MissionWorkspace {
         let Some(mission_id) = self.mission_id.clone() else {
             return;
         };
+        if action == SessionControlKind::Resume {
+            self.restore_fallback = None;
+        }
+        let slot_cwd = self
+            .members()
+            .iter()
+            .find(|member| member.session.id == session_id)
+            .and_then(|member| member.session.cwd.clone())
+            .or_else(|| self.mission_view().and_then(|mission| mission.cwd.clone()));
+        let mission_project_id = self
+            .mission_view()
+            .and_then(|mission| mission.project_id.clone());
         self.slot_actions.insert(session_id.to_owned());
         let generation = self.generation;
         if !remote && action != SessionControlKind::Stop {
@@ -411,7 +561,14 @@ impl MissionWorkspace {
         let task = cx.background_spawn(async move {
             let result = match action {
                 SessionControlKind::Stop => client.stop(&task_target).map(|()| Vec::new()),
-                SessionControlKind::Resume => client.resume(&task_target, size).map(|id| vec![id]),
+                SessionControlKind::Resume => client
+                    .resume_session_with_options(
+                        &task_target,
+                        size,
+                        false,
+                        restore_in_main && !remote,
+                    )
+                    .map(|id| vec![id]),
                 SessionControlKind::Restart => {
                     client.restart(&task_target, size).map(|id| vec![id])
                 }
@@ -421,10 +578,22 @@ impl MissionWorkspace {
                 .as_ref()
                 .err()
                 .and_then(|error| error.version_gate.clone());
-            (result.map_err(|error| error.to_string()), gate)
+            let fallback = if !remote && !restore_in_main && action == SessionControlKind::Resume {
+                result.as_ref().err().and_then(|error| {
+                    crate::surfaces::worktree_restore::classify_restore_failure(
+                        client.local_daemon(),
+                        slot_cwd.as_deref(),
+                        mission_project_id.as_deref(),
+                        &error.message,
+                    )
+                })
+            } else {
+                None
+            };
+            (result.map_err(|error| error.to_string()), gate, fallback)
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let (result, gate) = task.await;
+            let (result, gate, fallback) = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 let Some(result) = this.complete_mission_action_observed(
                     operation,
@@ -458,7 +627,13 @@ impl MissionWorkspace {
                 this.slot_actions.remove(&target);
                 if let Err(error) = result {
                     this.transitions.remove(&target);
-                    if !is_concurrent_resume_error(&error) {
+                    if let Some(prompt) = fallback {
+                        this.restore_fallback = Some(MissionRestoreFallback {
+                            slot_session_id: Some(target.clone()),
+                            prompt,
+                        });
+                        this.error = None;
+                    } else if !is_concurrent_resume_error(&error) {
                         this.error = Some(action_failure(
                             match action {
                                 SessionControlKind::Stop => {
@@ -598,7 +773,37 @@ impl MissionWorkspace {
         .detach();
     }
 
-    pub(super) fn resume_open_mission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn resume_open_mission(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.resume_open_mission_inner(false, window, cx);
+    }
+
+    pub(crate) fn confirm_mission_restore_in_main(
+        &mut self,
+        slot_session_id: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restore_fallback = None;
+        match slot_session_id {
+            Some(session_id) => {
+                self.act_on_slot_with_restore(
+                    &session_id,
+                    SessionControlKind::Resume,
+                    true,
+                    window,
+                    cx,
+                );
+            }
+            None => self.resume_open_mission_inner(true, window, cx),
+        }
+    }
+
+    fn resume_open_mission_inner(
+        &mut self,
+        restore_in_main: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(mission_id) = self.mission_id.clone() else {
             return;
         };
@@ -622,6 +827,19 @@ impl MissionWorkspace {
         if !remote && stopped.is_empty() {
             return;
         }
+        self.restore_fallback = None;
+        let mission_project_id = self
+            .mission_view()
+            .and_then(|mission| mission.project_id.clone());
+        let fallback_cwd = self
+            .mission_view()
+            .and_then(|mission| mission.cwd.clone())
+            .or_else(|| {
+                self.members()
+                    .iter()
+                    .find(|session| stopped.contains(&session.session.id))
+                    .and_then(|session| session.session.cwd.clone())
+            });
         let size = self.current_mission_terminal_size(window, cx);
         let Some(operation) = self.prepare_mission_action("resumeMission", "resumeMission".into())
         else {
@@ -644,15 +862,35 @@ impl MissionWorkspace {
         let client = self.client.clone();
         let resume_id = mission_id.clone();
         let task = cx.background_spawn(async move {
-            let result = client.resume_mission_state(resume_id, size);
+            let result = client.resume_mission_state_with_options(
+                resume_id,
+                size,
+                restore_in_main && !remote,
+            );
             let gate = result
                 .as_ref()
                 .err()
                 .and_then(|error| error.version_gate.clone());
-            (result.map_err(|error| error.to_string()), gate)
+            let failure_text = match &result {
+                Ok(output) => output.error.as_deref(),
+                Err(error) => Some(error.message.as_str()),
+            };
+            let fallback = if !remote && !restore_in_main {
+                failure_text.and_then(|err| {
+                    crate::surfaces::worktree_restore::classify_restore_failure(
+                        client.local_daemon(),
+                        fallback_cwd.as_deref(),
+                        mission_project_id.as_deref(),
+                        err,
+                    )
+                })
+            } else {
+                None
+            };
+            (result.map_err(|error| error.to_string()), gate, fallback)
         });
         cx.spawn_in(window, async move |weak, cx| {
-            let (result, gate) = task.await;
+            let (result, gate, fallback) = task.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 let Some(result) = this.complete_mission_action_observed(
                     operation,
@@ -701,24 +939,44 @@ impl MissionWorkspace {
                             }
                         }
                         if let Some(error) = output.error {
-                            this.error = Some(action_failure(
-                                crate::i18n::message("action.resume_mission"),
-                                error,
-                            ));
+                            if let Some(prompt) = fallback {
+                                this.restore_fallback = Some(MissionRestoreFallback {
+                                    slot_session_id: None,
+                                    prompt,
+                                });
+                                this.error = None;
+                            } else {
+                                this.error = Some(action_failure(
+                                    crate::i18n::message("action.resume_mission"),
+                                    error,
+                                ));
+                            }
                         } else {
                             this.error = None;
+                            this.restore_fallback = None;
                         }
                         this.sync_mission_copy_entities(cx);
                         if let Err(error) = this.ensure_mission_terminals_attached(window, cx) {
                             this.error = Some(error.to_string().into());
                         }
+                        if restore_in_main {
+                            this.refresh_open_mission(window, cx);
+                        }
                         this.refresh_store(StoreRefreshKind::All, cx);
                     }
                     Err(error) => {
-                        this.error = Some(action_failure(
-                            crate::i18n::message("action.resume_mission"),
-                            error,
-                        ));
+                        if let Some(prompt) = fallback {
+                            this.restore_fallback = Some(MissionRestoreFallback {
+                                slot_session_id: None,
+                                prompt,
+                            });
+                            this.error = None;
+                        } else {
+                            this.error = Some(action_failure(
+                                crate::i18n::message("action.resume_mission"),
+                                error,
+                            ));
+                        }
                     }
                 }
                 this.focus_active_mission_terminal(window, cx);
@@ -733,6 +991,18 @@ impl MissionWorkspace {
             return;
         };
         if self.lifecycle_busy() || self.secondary_state(cx).secondary {
+            return;
+        }
+        if !self.client.is_remote()
+            && let Some(shell) = self.shell.upgrade()
+            && !shell
+                .read(cx)
+                .emptied_managed_worktrees(&[], std::slice::from_ref(&mission_id), cx)
+                .is_empty()
+        {
+            shell.update(cx, |root, cx| {
+                root.request_archive_mission(mission_id, window, cx);
+            });
             return;
         }
         let Some(operation) = self.prepare_mission_action("archive", "archive".into()) else {

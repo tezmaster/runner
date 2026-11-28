@@ -77,6 +77,7 @@ impl SessionManager {
             // in the map, the killed marker is cleared. The
             // caller sees the error.
             state.lock().unwrap().killed = false;
+            Self::rearm_deferred_resize_after_rollback(session_id, &state);
             return Err(e.into());
         }
 
@@ -103,6 +104,7 @@ impl SessionManager {
                     state.mission_status_sink = None;
                     state.last_requested_size = None;
                     state.last_requested_size_dirty = false;
+                    state.bump_resize_stamp();
                     state.pending_resize = None;
                     (h.stop.clone(), h.forwarder.take())
                 }
@@ -263,6 +265,7 @@ impl SessionManager {
         };
         let control = self.terminal_control.lock().unwrap();
         let mut exited = false;
+        let mut workers = Vec::new();
         // Update tasks retain output until dismissal or their success timeout.
         if let Some(state) = self.session_state(session_id) {
             let gate = state.lock().unwrap().delivery_gate.clone();
@@ -280,7 +283,7 @@ impl SessionManager {
                 delivery.cancelled_tickets.clear();
                 gate.ready.notify_all();
                 state.handle = None;
-                let workers = if retain_terminal {
+                workers = if retain_terminal {
                     state.finish_companion_terminals();
                     state.terminal_input = None;
                     for (_, queue) in state.subscribers.drain(..) {
@@ -295,15 +298,15 @@ impl SessionManager {
                     crate::session::clock::state_now(),
                 );
                 state.mission_status_sink = None;
-                drop(state);
-                drop(delivery);
-                for worker in workers {
-                    let _ = worker.join();
-                }
                 exited = true;
             }
         }
         drop(control);
+        // A handle can install while these finish: a retired input worker's input and a
+        // released terminal's replies are refused.
+        for worker in workers {
+            let _ = worker.join();
+        }
         if exited {
             self.notify_delivery_event(session_id, router::SessionDeliveryEvent::Exited);
         }

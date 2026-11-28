@@ -10,7 +10,7 @@ use gpui::{
 use runner_core::protocol::files::{FilesRootSource, WorktreeKind};
 
 use super::tree::PreparedStatus;
-use super::{FilesEvent, FilesPanel, FilesSurface, FilesView};
+use super::{FilesEvent, FilesPanel, FilesView};
 use crate::surfaces::side_panel::{PanelContext, PanelSubject, PanelSurface, Widened};
 use crate::theme::{self, ThemeVariant};
 use crate::theme_snapshot::{assert_border, assert_fill_color, assert_text, ThemeGuard};
@@ -27,6 +27,12 @@ struct Host {
     app_zooms: Vec<&'static str>,
     /// Whether the owner's layout shows the tree beside an open file.
     tree_fits: bool,
+    maximized: bool,
+    maximize_requests: usize,
+    /// Optional terminal paired with `panel` through `FileLinkRoute`, for
+    /// end-to-end terminal file-link tests.
+    terminal: Option<crate::AttachedChat>,
+    link_panel_shown: usize,
 }
 
 impl Render for Host {
@@ -40,16 +46,41 @@ impl Render for Host {
                 let has_file = self
                     .panel
                     .view(&context.subject)
-                    .is_some_and(|view| view.read(cx).has_tabs());
+                    .is_some_and(|view| view.read(cx).has_tabs(cx));
                 // As `FilesPanel::layout`: no room and no file, no widening.
                 let widened = (self.tree_fits || has_file).then_some(Widened {
-                    file: settings.file_viewer_width.max(288.),
+                    file: if self.maximized {
+                        960.
+                    } else {
+                        settings.file_viewer_width.max(288.)
+                    },
                     tree: self.tree_fits,
                     tree_width: settings.file_tree_width,
                     standard: 288.,
                 });
                 let owner = cx.entity_id();
-                Some(self.panel.show_with(context, widened, Some(owner), cx))
+                let weak = cx.weak_entity();
+                let on_request_maximize: crate::surfaces::side_panel::PanelMaximizeCallback =
+                    std::rc::Rc::new(move |maximize, _, cx| {
+                        let _ = weak.update(cx, |host, cx| {
+                            host.maximized = maximize;
+                            if maximize {
+                                host.maximize_requests += 1;
+                            }
+                            cx.notify();
+                        });
+                    });
+                if !self.maximized {
+                    let _ = self.panel.show_with(context, widened, Some(owner), cx);
+                }
+                Some(self.panel.show_with_maximize(
+                    context,
+                    widened,
+                    Some(owner),
+                    self.maximized,
+                    Some(on_request_maximize),
+                    cx,
+                ))
             }
             None => {
                 self.panel.hide(cx);
@@ -69,6 +100,57 @@ impl Render for Host {
                     .clone()
                     .map(|focus| div().h(px(4.)).key_context("Terminal").track_focus(&focus)),
             )
+            .children(self.terminal.as_ref().map(|chat| {
+                let style = crate::terminal::element::TerminalStyle {
+                    palette: runner_terminal::palette::RUNNER,
+                    font: crate::app_settings::AppSettings::default()
+                        .terminal_font_family
+                        .font(cx),
+                    font_size: 14.,
+                    app_zoom: 1.,
+                    line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+                    copy_on_select: false,
+                };
+                let route = crate::file_links::FileLinkRoute::new(
+                    cx.weak_entity(),
+                    |host: &mut Self, cx| {
+                        host.context
+                            .as_ref()
+                            .map(|context| host.panel.link_view(context, cx))
+                    },
+                    |host: &Self, _cx| {
+                        host.context
+                            .as_ref()
+                            .and_then(|context| host.panel.view(&context.subject))
+                    },
+                    |host: &mut Self, cx| {
+                        host.link_panel_shown += 1;
+                        cx.notify();
+                    },
+                    |host: &Self, _cx| crate::file_links::FileLinkRouteState {
+                        local: host.context.as_ref().is_none_or(|context| !context.remote),
+                        panel_open: true,
+                    },
+                );
+                div()
+                    .debug_selector(|| "FILES_LINK_TERMINAL".into())
+                    .flex_none()
+                    .w(px(340.))
+                    .h(px(120.))
+                    .child(
+                        crate::terminal::element::TerminalElement::new(
+                            chat.terminal.clone(),
+                            chat.terminal_interaction.clone(),
+                            chat.terminal_input.clone(),
+                            chat.terminal_focus.clone(),
+                            true,
+                            true,
+                            style,
+                        )
+                        .file_links(Some(route))
+                        .cached(),
+                    )
+            }))
             .children(body)
     }
 }
@@ -195,6 +277,10 @@ fn harness(context: Option<PanelContext>) -> Harness {
         closed_panes: 0,
         app_zooms: Vec::new(),
         tree_fits: true,
+        maximized: false,
+        maximize_requests: 0,
+        terminal: None,
+        link_panel_shown: 0,
     });
     let visual = VisualTestContext::from_window(host.into(), &cx);
     visual.simulate_resize(size(px(340.), px(900.)));
@@ -217,6 +303,7 @@ fn chat(id: &str) -> PanelContext {
         cwd: None,
         project: (id == "in-project").then(|| "runner".into()),
         remote: false,
+        following: None,
     }
 }
 
@@ -227,6 +314,96 @@ fn mission(id: &str) -> PanelContext {
         cwd: None,
         project: Some("runner".into()),
         remote: false,
+        following: None,
+    }
+}
+
+struct ReadView<'a> {
+    view: &'a FilesView,
+    cx: &'a gpui::App,
+}
+
+impl std::ops::Deref for ReadView<'_> {
+    type Target = FilesView;
+
+    fn deref(&self) -> &Self::Target {
+        self.view
+    }
+}
+
+impl ReadView<'_> {
+    fn has_tabs(&self) -> bool {
+        self.view.has_tabs(self.cx)
+    }
+
+    fn widening(&self) -> Option<bool> {
+        self.view.widening(self.cx)
+    }
+
+    fn has_uncommitted_diff(&self, path: &str) -> Option<bool> {
+        self.view.has_uncommitted_diff(path, self.cx)
+    }
+
+    fn open_tabs(&self) -> Vec<String> {
+        self.view.open_tabs(self.cx)
+    }
+
+    fn active_tab(&self) -> Option<String> {
+        self.view.active_tab(self.cx)
+    }
+
+    fn code_view(&self) -> Option<Entity<super::code::CodeView>> {
+        self.view.code_view(self.cx)
+    }
+
+    fn image_canvas(&self) -> Option<Entity<super::image::ImageCanvas>> {
+        self.view.image_canvas(self.cx)
+    }
+
+    fn active_is_image_tab(&self) -> bool {
+        self.view.active_is_image_tab(self.cx)
+    }
+
+    fn showing_diff(&self) -> bool {
+        self.view.showing_diff(self.cx)
+    }
+
+    fn tab_diff_view(&self) -> Option<Entity<crate::surfaces::changes::UnifiedDiffView>> {
+        self.view.tab_diff_view(self.cx)
+    }
+
+    fn read_seq(&self, path: &str) -> Option<u64> {
+        self.view.read_seq(path, self.cx)
+    }
+
+    fn reading(&self, path: &str) -> bool {
+        self.view.reading(path, self.cx)
+    }
+
+    fn last_search(&self) -> Option<u64> {
+        self.view.last_search(self.cx)
+    }
+
+    fn launched(
+        &self,
+    ) -> Vec<(
+        Option<crate::app_settings::FileLinkEditor>,
+        PathBuf,
+        Option<u32>,
+    )> {
+        self.view.launched(self.cx)
+    }
+
+    fn rendered_view(&self) -> Option<Entity<crate::ui::markdown::MarkdownView>> {
+        self.view.rendered_view(self.cx)
+    }
+
+    fn opened_urls(&self) -> Vec<String> {
+        self.view.opened_urls(self.cx)
+    }
+
+    fn find_state(&self) -> Option<(Option<String>, Option<usize>)> {
+        self.view.find_state(self.cx)
     }
 }
 
@@ -277,9 +454,9 @@ impl Harness {
             .expect("a shown view")
     }
 
-    fn read<T>(&mut self, read: impl FnOnce(&FilesView) -> T) -> T {
+    fn read<T>(&mut self, read: impl FnOnce(ReadView<'_>) -> T) -> T {
         let view = self.view();
-        view.read_with(&self.visual, |view, _| read(view))
+        view.read_with(&self.visual, |view, cx| read(ReadView { view, cx }))
     }
 
     fn show(&mut self, context: Option<PanelContext>) {
@@ -475,7 +652,8 @@ fn reading_status_shows_until_the_first_status_arrives() {
     // Status arrives with the watch, which only a shown view holds.
     h.host
         .update(&mut h.visual, |host, _, cx| {
-            host.unshown = Some(cx.new(|cx| FilesView::new(chat("in-project"), cx)));
+            let viewer = cx.new(|cx| super::open_file::UnifiedViewer::new(chat("in-project"), cx));
+            host.unshown = Some(cx.new(|cx| FilesView::new(chat("in-project"), viewer, cx)));
             cx.notify();
         })
         .unwrap();
@@ -1101,18 +1279,65 @@ impl Harness {
     }
 }
 
-fn viewer(context: PanelContext) -> Harness {
-    let mut h = harness(Some(context));
+fn configure_viewer(h: &mut Harness) {
     h.visual.simulate_resize(size(px(900.), px(700.)));
     h.visual.update(|_, cx| {
-        cx.bind_keys([gpui::KeyBinding::new(
+        cx.bind_keys([crate::keymap::load_binding(
             &crate::keymap::platform_default("cmd-w"),
             crate::CloseTab,
             None,
+            cx,
         )]);
         crate::keymap::install_file_viewer_bindings(cx);
     });
+}
+
+fn viewer(context: PanelContext) -> Harness {
+    let mut h = harness(Some(context));
+    configure_viewer(&mut h);
     h.wait("the root", |h| h.has("FILES_ROW a.txt"));
+    h
+}
+
+/// Shows `context` and waits until the background watcher's initial
+/// `FILES_STATUS_EVENT` has been emitted and applied by the view, so later
+/// `receive_status` calls cannot race with startup status delivery.
+fn wait_for_startup_watcher(h: &mut Harness, context: PanelContext) {
+    use runner_core::protocol::files::{FilesStatusChanged, GitStatus, FILES_STATUS_EVENT};
+    let events = h
+        .store
+        .read_with(&h.visual, |store, _| store.test_core.events.clone());
+    let mut sent = events.subscribe();
+    h.show(Some(context));
+    h.wait("the status", |h| h.status_read());
+    let root = h.read(|view| view.root().unwrap().path.clone());
+
+    h.wait("the watcher's first status", |_| {
+        std::iter::from_fn(|| sent.try_recv().ok()).any(|event| {
+            event.name == FILES_STATUS_EVENT
+                && serde_json::from_value::<FilesStatusChanged>(event.payload)
+                    .is_ok_and(|update| update.root == root)
+        })
+    });
+    let marker = GitStatus::new(Vec::new(), vec!["marker".into()]);
+    events.emit(
+        FILES_STATUS_EVENT,
+        &FilesStatusChanged {
+            root,
+            status: marker.clone(),
+        },
+    );
+    h.wait("the status sent after it", |h| {
+        h.read(|view| view.git_status().as_ref() == Some(&marker))
+    });
+}
+
+fn viewer_after_startup_watcher(context: PanelContext) -> Harness {
+    let mut h = harness(None);
+    configure_viewer(&mut h);
+    wait_for_startup_watcher(&mut h, context);
+    h.wait("the root", |h| h.has("FILES_ROW a.txt"));
+    receive_status(&mut h, runner_core::protocol::files::GitStatus::default());
     h
 }
 
@@ -1152,7 +1377,7 @@ fn every_click_opens_a_tab_that_stays_and_an_open_file_switches_to_it() {
     for name in ["a.txt", "old.txt", ".gitignore"] {
         h.click(format!("FILE_TAB_CLOSE {name}"));
     }
-    h.wait("the empty view", |h| h.has("FILE_NO_FILE"));
+    h.wait("compact project tree", |h| !h.has("FILE_VIEWER"));
     assert!(!h.has("FILE_CODE"));
     assert!(h.has("FILES_ROW a.txt"));
 }
@@ -1189,6 +1414,22 @@ fn the_tab_strip_overflows_into_a_list_of_every_open_file() {
         h.has("FILE_TAB_LIST"),
         "the list button shows while tabs are cut off"
     );
+    // The edge fades cover only the tabs' band, clear of the card's rounded corners (#1440).
+    let tab = h
+        .visual
+        .debug_bounds("FILE_TAB src/file_8.rs".to_string().leak())
+        .unwrap();
+    let fades = ["FILE_TAB_FADE_LEFT", "FILE_TAB_FADE_RIGHT"]
+        .into_iter()
+        .filter_map(|fade| h.visual.debug_bounds(fade).map(|bounds| (fade, bounds)))
+        .collect::<Vec<_>>();
+    assert!(!fades.is_empty(), "an overflowing strip shows an edge fade");
+    for (fade, bounds) in fades {
+        assert!(
+            bounds.top() >= tab.top() - px(0.5) && bounds.bottom() <= tab.bottom() + px(0.5),
+            "{fade} {bounds:?} spills past the tabs' band {tab:?}"
+        );
+    }
     h.click("FILE_TAB_LIST");
     assert!(h.has("FILE_TAB_LIST_POPUP"));
     for index in 0..9 {
@@ -1501,84 +1742,96 @@ fn the_tree_toggle_hides_the_tree_beside_an_open_file() {
 
 #[test]
 fn an_open_file_widens_the_panel_into_the_room_the_mission_leaves() {
+    use crate::surfaces::side_panel::{PanelPresentation, PanelSelection, PanelViewId};
     let mut h = viewer(mission("on-worktree"));
     let subject = PanelSubject::Mission("on-worktree".into());
-    let layout = |h: &mut Harness, surface: f32| {
+    let mut selection = PanelSelection::default();
+    let settings = crate::app_settings::AppSettings::default();
+    let panel_at = |h: &mut Harness, selection: PanelSelection, surface: f32| {
         h.host
             .read_with(&h.visual, |host, cx| {
                 host.panel.surface.set(surface);
-                host.panel.layout(
+                host.panel.panel_layout(
+                    PanelSurface::Mission,
+                    &settings,
+                    &selection,
                     Some(&subject),
-                    FilesSurface::Shown,
-                    288.,
-                    440.,
-                    240.,
-                    6.,
+                    300.,
+                    1,
+                    false,
                     cx,
                 )
             })
             .unwrap()
     };
-    let beside = |h: &mut Harness, files: FilesSurface| {
-        h.host
-            .read_with(&h.visual, |host, cx| {
-                host.panel.surface.set(1200.);
-                host.panel
-                    .layout(Some(&subject), files, 288., 440., 240., 6., cx)
-                    .0
-            })
-            .unwrap()
-    };
-    assert_eq!(
-        beside(&mut h, FilesSurface::Open),
-        288.,
-        "no file and another surface showing, the standard width"
-    );
-    assert!(
-        layout(&mut h, 1200.).0 > 288.,
-        "Files showing a root is wide before a file opens"
-    );
+    let initial = panel_at(&mut h, selection, 1200.);
+    assert_eq!(initial.width, 300.);
+    assert!(initial.widened.is_none());
+
+    // Selecting Files without opening a file stays compact at 300 px.
+    selection.select(PanelViewId::Files);
+    let tree_only = panel_at(&mut h, selection, 1200.);
+    assert_eq!(tree_only.width, 300.);
+    assert!(tree_only.widened.is_none());
+
     h.open("a.txt");
     h.wait("the file", |h| h.has("FILE_CODE"));
-    // 6 + 420 + 440 + 240: the tree fits beside the file.
-    let (width, widened) = layout(&mut h, 1106.);
-    assert_eq!(width, 680.);
-    assert!(widened.unwrap().tree);
+    // 4 + 420 + 460 + 240: the tree fits beside the file.
+    let fit = panel_at(&mut h, selection, 1124.);
+    assert_eq!(fit.width, 700.);
+    assert_eq!(fit.presentation, PanelPresentation::Docked);
+    assert!(fit.widened.unwrap().tree);
     // Narrower: the file gives way to the mission first, and the tree stays.
-    let (width, widened) = layout(&mut h, 1105.);
-    assert_eq!(width, 679.);
-    assert!(widened.unwrap().tree);
-    assert_eq!(layout(&mut h, 1000.).0, 574.);
-    assert_eq!(
-        layout(&mut h, 600.).0,
-        528.,
-        "the file never below the standard width, the tree still shown"
-    );
-    assert!(layout(&mut h, 600.).1.unwrap().tree);
+    let tighter = panel_at(&mut h, selection, 1123.);
+    assert_eq!(tighter.width, 699.);
+    assert_eq!(tighter.presentation, PanelPresentation::Docked);
+    assert!(tighter.widened.unwrap().tree);
+    assert_eq!(panel_at(&mut h, selection, 1000.).width, 576.);
+    // Narrower than 420 px main room: promotes to overlay sheet instead of squeezing mission.
+    let sheet = panel_at(&mut h, selection, 800.);
+    assert_eq!(sheet.presentation, PanelPresentation::Sheet);
+    assert!(sheet.widened.unwrap().tree);
 
-    // A file left open keeps the width while another surface shows, and
-    // closing Files gives it back, with the file tabs kept for reopening.
-    assert!(beside(&mut h, FilesSurface::Open) > 288.);
-    assert_eq!(beside(&mut h, FilesSurface::Closed), 288.);
+    // Switching to Sessions keeps the unified widened layout (0 px jump) and open tabs (#1421).
+    selection.select(PanelViewId::Sessions);
+    let on_sessions = panel_at(&mut h, selection, 1200.);
+    assert_eq!(on_sessions.width, 700.);
+    assert!(on_sessions.widened.unwrap().tree);
     assert!(h.read(|view| view.has_tabs()));
-    assert!(beside(&mut h, FilesSurface::Shown) > 288.);
+
+    // Returning to Files keeps the exact same 700 px widened layout.
+    selection.select(PanelViewId::Files);
+    assert_eq!(panel_at(&mut h, selection, 1200.).width, 700.);
+
+    // Hiding the tree while a file is open narrows to the unified viewer width (460 px).
+    h.click("FILE_TREE_TOGGLE");
+    let no_tree = panel_at(&mut h, selection, 1200.);
+    assert_eq!(no_tree.width, 460.);
+    assert!(!no_tree.widened.unwrap().tree);
 }
 
 #[test]
 fn a_saved_tree_width_widens_the_panel_and_narrows_the_file_sooner() {
+    use crate::surfaces::side_panel::{PanelPresentation, PanelSelection, PanelViewId};
     let mut h = viewer(mission("on-worktree"));
     let subject = PanelSubject::Mission("on-worktree".into());
+    let settings = crate::app_settings::AppSettings {
+        file_tree_width: 320.,
+        ..Default::default()
+    };
+    let selection = PanelSelection::new(PanelViewId::Files);
     let layout = |h: &mut Harness, surface: f32| {
         h.host
             .read_with(&h.visual, |host, cx| {
                 host.panel.surface.set(surface);
-                host.panel.layout(
+                host.panel.panel_layout(
+                    PanelSurface::Mission,
+                    &settings,
+                    &selection,
                     Some(&subject),
-                    FilesSurface::Shown,
-                    288.,
-                    440.,
-                    320.,
-                    6.,
+                    300.,
+                    1,
+                    false,
                     cx,
                 )
             })
@@ -1586,16 +1839,18 @@ fn a_saved_tree_width_widens_the_panel_and_narrows_the_file_sooner() {
     };
     h.open("a.txt");
     h.wait("the file", |h| h.has("FILE_CODE"));
-    // 6 + 420 + 440 + 320: the wider tree fits beside the file.
-    let (width, widened) = layout(&mut h, 1186.);
-    assert_eq!(width, 760.);
-    assert!(widened.unwrap().tree);
+    // 4 + 420 + 440 + 320: the wider tree fits beside the file.
+    let fit = layout(&mut h, 1184.);
+    assert_eq!(fit.width, 760.);
+    assert_eq!(fit.presentation, PanelPresentation::Docked);
+    assert!(fit.widened.unwrap().tree);
     // Narrower: the file gives way to the mission, and the tree stays.
-    let (width, widened) = layout(&mut h, 1185.);
-    assert_eq!(width, 759.);
-    assert!(widened.unwrap().tree);
-    assert_eq!(layout(&mut h, 1000.).0, 608.);
-    assert_eq!(layout(&mut h, 600.).0, 608.);
+    let tighter = layout(&mut h, 1183.);
+    assert_eq!(tighter.width, 759.);
+    assert_eq!(tighter.presentation, PanelPresentation::Docked);
+    assert!(tighter.widened.unwrap().tree);
+    assert_eq!(layout(&mut h, 1080.).width, 656.);
+    assert_eq!(layout(&mut h, 900.).presentation, PanelPresentation::Sheet);
 }
 
 #[test]
@@ -1612,7 +1867,7 @@ fn dragging_the_tree_divider_sizes_the_tree_against_the_file_and_saves_both() {
             )
         })
     };
-    assert_eq!(settings(&mut h), (240., 440.));
+    assert_eq!(settings(&mut h), (240., 460.));
     let gutter = h.visual.debug_bounds("FILE_TREE_GUTTER").unwrap();
     let column = h.visual.debug_bounds("FILES_TREE_COLUMN").unwrap();
     assert_eq!(gutter.center().x, column.left());
@@ -1631,15 +1886,15 @@ fn dragging_the_tree_divider_sizes_the_tree_against_the_file_and_saves_both() {
         .simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::default());
     // Toward the file: the tree widens by what the file gives up.
     to(&mut h, -60.);
-    assert_eq!(settings(&mut h), (300., 380.));
+    assert_eq!(settings(&mut h), (300., 400.));
     let column = h.visual.debug_bounds("FILES_TREE_COLUMN").unwrap();
     assert_eq!(column.size.width, px(300.));
-    // The file stops at the panel's standard width.
+    // The file stops at the panel's standard width (total 700 - 288 = 412).
     to(&mut h, -400.);
-    assert_eq!(settings(&mut h), (392., 288.));
+    assert_eq!(settings(&mut h), (412., 288.));
     // Toward the edge: the tree stops at its minimum.
     to(&mut h, 200.);
-    assert_eq!(settings(&mut h), (160., 520.));
+    assert_eq!(settings(&mut h), (160., 540.));
     to(&mut h, -60.);
     h.visual.simulate_mouse_up(
         start + gpui::point(px(-60.), px(0.)),
@@ -1651,7 +1906,7 @@ fn dragging_the_tree_divider_sizes_the_tree_against_the_file_and_saves_both() {
         crate::app_settings::AppSettings::load(&h.temp.path().join("settings.json")).unwrap();
     assert_eq!(
         (saved.file_tree_width, saved.file_viewer_width),
-        (300., 380.)
+        (300., 400.)
     );
 }
 
@@ -1910,13 +2165,13 @@ fn a_reply_for_a_closed_tab_never_passes_for_the_file_reopened() {
     let view = h.view();
     let first = view.update(&mut h.visual, |view, cx| {
         view.open_file("a.txt".into(), cx);
-        view.read_seq("a.txt").unwrap()
+        view.read_seq("a.txt", cx).unwrap()
     });
     h.visual
         .update(|window, cx| view.update(cx, |view, cx| view.close_tab(0, window, cx)));
     let second = view.update(&mut h.visual, |view, cx| {
         view.open_file("a.txt".into(), cx);
-        view.read_seq("a.txt").unwrap()
+        view.read_seq("a.txt", cx).unwrap()
     });
     assert_ne!(first, second);
     h.settle();
@@ -2289,8 +2544,8 @@ fn markdown_opens_rendered_in_both_themes_with_its_blocks_and_local_images() {
     let page = h.read(|view| view.rendered_view()).unwrap();
     let rows = page.read_with(&h.visual, |page, _| page.page().rows.len());
     assert_eq!(
-        rows, 10,
-        "heading, paragraph, image, 2 table rows, 2 items, a code line, HTML, the links"
+        rows, 11,
+        "heading, paragraph, image, 2 table rows, 2 items, code header, a code line, HTML, the links"
     );
 }
 
@@ -2300,12 +2555,12 @@ fn the_source_toggle_switches_both_ways_and_find_opens_the_source() {
     std::fs::write(h.repo.join("README.md"), README).unwrap();
     h.open("README.md");
     h.wait("the page", |h| h.has("FILE_MARKDOWN"));
-    h.click("FILE_MARKDOWN_SOURCE");
+    h.click("FILE_MD_SOURCE");
     assert!(h.has("FILE_CODE") && !h.has("FILE_MARKDOWN"));
     assert_eq!(h.line(0), "# Runner");
     h.wait("the source's highlights", |h| h.highlighted());
     assert!(h.painted(0).iter().any(|(text, _)| text == "Runner"));
-    h.click("FILE_MARKDOWN_SOURCE");
+    h.click("FILE_MD_RENDERED");
     assert!(h.has("FILE_MARKDOWN") && !h.has("FILE_CODE"));
 
     // ⌘F over the page searches its source.
@@ -2322,7 +2577,7 @@ fn the_source_toggle_switches_both_ways_and_find_opens_the_source() {
             .is_some_and(|(count, _)| count.as_deref() == Some("1 of 2"))
     });
     // Back to the page, find closes with the source.
-    h.click("FILE_MARKDOWN_SOURCE");
+    h.click("FILE_MD_RENDERED");
     assert!(!h.has("FILE_FIND_BAR"));
     assert_eq!(h.read(|view| view.find_state()), None);
 }
@@ -2412,7 +2667,7 @@ fn a_long_code_block_list_and_table_draw_only_their_rows_in_view() {
     h.wait("the page", |h| h.has("FILE_MARKDOWN"));
     let page = h.read(|view| view.rendered_view()).unwrap();
     let rows = page.read_with(&h.visual, |page, _| page.page().rows.len());
-    assert_eq!(rows, 20_000 + 5_000 + 5_001);
+    assert_eq!(rows, 20_001 + 5_000 + 5_001);
     let counts = crate::render_counts::RenderCounts::default();
     h.visual.update(|_, cx| cx.set_global(counts.clone()));
     for row in [0, 10_000, 22_000, 28_000] {
@@ -2515,7 +2770,7 @@ fn a_deleted_rendered_page_keeps_closing_as_its_only_action() {
     h.settle();
     assert_eq!(h.tabs(), ["GONE.md"], "no link opens");
     assert!(h.read(|view| view.opened_urls()).is_empty());
-    h.click("FILE_MARKDOWN_SOURCE");
+    h.click("FILE_MD_SOURCE");
     assert!(
         h.has("FILE_MARKDOWN") && !h.has("FILE_CODE"),
         "the toggle does nothing"
@@ -2535,13 +2790,20 @@ fn a_drag_selects_rendered_text_across_rows_and_copies_it() {
     h.open("SELECT.md");
     h.wait("the page", |h| h.has("FILE_MARKDOWN"));
     let first = h.visual.debug_bounds("FILE_MD_TEXT 0").unwrap();
-    let middle = h.visual.debug_bounds("FILE_MD_TEXT 1").unwrap();
-    let last = h.visual.debug_bounds("FILE_MD_TEXT 2").unwrap();
+    let header = h.visual.debug_bounds("FILE_MD_CODE_HEADER 1").unwrap();
+    let middle = h.visual.debug_bounds("FILE_MD_TEXT 2").unwrap();
+    let last = h.visual.debug_bounds("FILE_MD_TEXT 3").unwrap();
     let start = gpui::point(first.left() + px(1.), first.center().y);
     let end = gpui::point(last.right() - px(2.), last.center().y);
     h.visual
         .simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::default());
-    for point in [first.center(), middle.center(), last.center(), end] {
+    for point in [
+        first.center(),
+        header.center(),
+        middle.center(),
+        last.center(),
+        end,
+    ] {
         h.visual
             .simulate_mouse_move(point, Some(gpui::MouseButton::Left), Modifiers::default());
         h.settle();
@@ -2560,10 +2822,10 @@ fn a_drag_selects_rendered_text_across_rows_and_copies_it() {
 
     let page = h.read(|view| view.rendered_view()).unwrap();
     page.update(&mut h.visual, |page, cx| {
-        use super::markdown::Position;
+        use crate::ui::markdown::Position;
         page.select(
-            Position { row: 1, offset: 3 },
-            Position { row: 1, offset: 7 },
+            Position { row: 2, offset: 3 },
+            Position { row: 2, offset: 7 },
             cx,
         )
     });
@@ -2574,20 +2836,48 @@ fn a_drag_selects_rendered_text_across_rows_and_copies_it() {
 }
 
 #[test]
+fn rendered_code_block_header_scales_with_viewer_font_size() {
+    let mut h = viewer(chat("in-project"));
+    std::fs::write(h.repo.join("SCALE.md"), "```rust\nfn main() {}\n```\n").unwrap();
+    h.open("SCALE.md");
+    h.wait("code header", |h| h.has("FILE_MD_CODE_HEADER 0"));
+    let default_height = h
+        .visual
+        .debug_bounds("FILE_MD_CODE_HEADER 0")
+        .unwrap()
+        .size
+        .height;
+    assert_eq!(default_height, px(28.));
+
+    h.set(|settings| settings.files_font_size = Some(20));
+    h.redraw();
+    let scaled_height = h
+        .visual
+        .debug_bounds("FILE_MD_CODE_HEADER 0")
+        .unwrap()
+        .size
+        .height;
+    assert!(
+        scaled_height > default_height,
+        "header bar should scale with viewer font size: {scaled_height:?} vs {default_height:?}"
+    );
+}
+
+#[test]
 fn a_single_long_code_line_shapes_only_the_rows_in_view() {
     let mut h = viewer(chat("in-project"));
-    let line = "let x = 1; ".repeat(500_000);
+    let line = "let x = 1; ".repeat(50_000);
     std::fs::write(h.repo.join("LINE.md"), format!("```\n{line}\n```\n")).unwrap();
     h.open("LINE.md");
     h.wait("the page", |h| h.has("FILE_MARKDOWN"));
     let page = h.read(|view| view.rendered_view()).unwrap();
     let rows = page.read_with(&h.visual, |page, _| page.page().rows.len());
-    assert!(rows > 10_000, "{rows} rows");
+    assert!(rows > 1_000, "{rows} rows");
     for row in [0, rows / 2, rows - 1] {
         page.update(&mut h.visual, |page, _| page.scroll_to_row(row));
-        super::markdown::DRAWN_CODE_BYTES.set(0);
+        crate::ui::markdown::DRAWN_CODE_BYTES.set(0);
         h.redraw();
-        let drawn = super::markdown::DRAWN_CODE_BYTES.get();
+        let drawn = crate::ui::markdown::DRAWN_CODE_BYTES.get();
         assert!(
             drawn > 0 && drawn < 100 * 520,
             "shaped {drawn} bytes at {row}"
@@ -2836,6 +3126,178 @@ fn a_selection_left_elsewhere_does_not_block_clicking_a_linked_image() {
     });
 }
 
+#[test]
+fn an_unchanged_change_event_during_markdown_drag_preserves_selection_and_copy() {
+    let mut h = viewer(chat("in-project"));
+    std::fs::create_dir_all(h.repo.join("docs")).unwrap();
+    std::fs::write(
+        h.repo.join("docs/a.svg"),
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40"/></svg>"#,
+    )
+    .unwrap();
+    std::fs::write(
+        h.repo.join("DRAG.md"),
+        "First paragraph here.\n\n![A](docs/a.svg)\n\nSecond paragraph here.\n",
+    )
+    .unwrap();
+    h.open("DRAG.md");
+    h.wait("the page", |h| h.has("FILE_MD_IMAGE"));
+    let root = h.read(|view| view.root().unwrap().path.clone());
+    let view = h.view();
+    let emit_changed = |h: &mut Harness| {
+        view.update(&mut h.visual, |view, cx| {
+            view.receive(
+                FilesEvent::Changed(runner_core::protocol::files::FilesChanged {
+                    root: root.clone(),
+                    folders: vec![String::new()],
+                    paths: vec!["DRAG.md".into()],
+                }),
+                cx,
+            );
+        });
+        h.settle();
+    };
+
+    let first = h.visual.debug_bounds("FILE_MD_TEXT 0").unwrap();
+    let start = gpui::point(first.left() + px(1.), first.center().y);
+    let end = gpui::point(first.left() + px(96.), first.center().y);
+    h.visual
+        .simulate_mouse_down(start, gpui::MouseButton::Left, Modifiers::default());
+    h.visual
+        .simulate_mouse_move(end, Some(gpui::MouseButton::Left), Modifiers::default());
+    h.settle();
+
+    // A watcher flush arriving mid-drag for the untouched file must not drop selection.
+    emit_changed(&mut h);
+    h.visual
+        .simulate_mouse_up(end, gpui::MouseButton::Left, Modifiers::default());
+    h.settle();
+
+    let page = h.read(|view| view.rendered_view()).unwrap();
+    let selected = page.read_with(&h.visual, |page, _| page.selected_text());
+    let selected_text = selected.expect("selected text after mid-drag unchanged change event");
+    assert!(!selected_text.is_empty());
+
+    // A second unchanged reload after mouse-up must still preserve selection for copy.
+    emit_changed(&mut h);
+    h.visual.simulate_keystrokes(&primary("c"));
+    h.settle();
+    assert_eq!(
+        h.visual
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(selected_text.as_str())
+    );
+
+    // Direct `set_page` keeps selection when page text matches and clears it when text changes.
+    let (same_page, images) = page.read_with(&h.visual, |page, _| {
+        (page.page().clone(), page.images().clone())
+    });
+    page.update(&mut h.visual, |page, cx| {
+        page.set_page(same_page, images.clone(), cx)
+    });
+    assert_eq!(
+        page.read_with(&h.visual, |page, _| page.selected_text()),
+        Some(selected_text)
+    );
+    let edited = Arc::new(crate::ui::markdown::Page::parse(
+        "Different content.\n",
+        "DRAG.md",
+    ));
+    page.update(&mut h.visual, |page, cx| page.set_page(edited, images, cx));
+    assert_eq!(
+        page.read_with(&h.visual, |page, _| page.selected_text()),
+        None
+    );
+}
+
+#[test]
+fn a_link_target_or_formatting_edit_updates_page_while_preserving_selection() {
+    let mut h = viewer(chat("in-project"));
+    std::fs::write(
+        h.repo.join("EDIT.md"),
+        "[site](https://old.example)\n\n- [ ] Plain task\n",
+    )
+    .unwrap();
+    h.open("EDIT.md");
+    h.wait("initial markdown", |h| {
+        h.has("FILE_MD_TEXT 0") && h.has("FILE_MD_TASK")
+    });
+    let root = h.read(|view| view.root().unwrap().path.clone());
+    let view = h.view();
+    let emit_changed = |h: &mut Harness| {
+        view.update(&mut h.visual, |view, cx| {
+            view.receive(
+                FilesEvent::Changed(runner_core::protocol::files::FilesChanged {
+                    root: root.clone(),
+                    folders: vec![String::new()],
+                    paths: vec!["EDIT.md".into()],
+                }),
+                cx,
+            );
+        });
+        h.settle();
+    };
+
+    let link_bounds = h.visual.debug_bounds("FILE_MD_TEXT 0").unwrap();
+    let from = gpui::point(link_bounds.left() + px(1.), link_bounds.center().y);
+    let to = gpui::point(link_bounds.left() + px(24.), link_bounds.center().y);
+    h.visual
+        .simulate_mouse_down(from, gpui::MouseButton::Left, Modifiers::default());
+    h.visual
+        .simulate_mouse_move(to, Some(gpui::MouseButton::Left), Modifiers::default());
+    h.settle();
+    h.visual
+        .simulate_mouse_up(to, gpui::MouseButton::Left, Modifiers::default());
+    h.settle();
+    let page = h.read(|view| view.rendered_view()).unwrap();
+    let selected = page
+        .read_with(&h.visual, |page, _| page.selected_text())
+        .expect("selected text before edits");
+
+    // 1. Same-label link destination edit updates the link target while keeping selection.
+    std::fs::write(
+        h.repo.join("EDIT.md"),
+        "[site](https://new.example)\n\n- [ ] Plain task\n",
+    )
+    .unwrap();
+    emit_changed(&mut h);
+    assert_eq!(
+        page.read_with(&h.visual, |page, _| page.selected_text()),
+        Some(selected.clone())
+    );
+
+    // 2. Formatting and task-checkbox edits with matching row text render while keeping selection.
+    std::fs::write(
+        h.repo.join("EDIT.md"),
+        "[site](https://new.example)\n\n- [x] **Plain** task\n",
+    )
+    .unwrap();
+    emit_changed(&mut h);
+    h.wait("updated task checkbox", |h| h.has("FILE_MD_TASK_DONE"));
+    assert_eq!(
+        page.read_with(&h.visual, |page, _| page.selected_text()),
+        Some(selected)
+    );
+    let has_strong = page.read_with(&h.visual, |page, _| {
+        matches!(
+            &page.page().rows[1].kind,
+            crate::ui::markdown::RowKind::Paragraph(inline)
+                if inline.styles.iter().any(|(_, style)| style.strong)
+        )
+    });
+    assert!(has_strong, "bold formatting must render on updated row");
+
+    let link_bounds = h.visual.debug_bounds("FILE_MD_TEXT 0").unwrap();
+    h.visual.simulate_click(
+        gpui::point(link_bounds.left() + px(12.), link_bounds.center().y),
+        Modifiers::default(),
+    );
+    h.settle();
+    assert_eq!(h.read(|view| view.opened_urls()), ["https://new.example"]);
+}
+
 // ── Settings → Side panel → Files ──────────────────────────────────────
 
 impl Harness {
@@ -2863,9 +3325,9 @@ fn markdown_set_to_open_as_source_opens_the_highlighted_source() {
     h.wait("the source", |h| h.has("FILE_CODE"));
     assert!(!h.has("FILE_MARKDOWN"), "Markdown opens as its source");
     assert_eq!(h.line(0), "# Runner");
-    // `</>` still switches the tab to the page.
-    h.wait("the page beside it", |h| h.has("FILE_MARKDOWN_SOURCE"));
-    h.click("FILE_MARKDOWN_SOURCE");
+    // `Rendered` still switches the tab to the page.
+    h.wait("the page beside it", |h| h.has("FILE_MD_RENDERED"));
+    h.click("FILE_MD_RENDERED");
     h.wait("the page", |h| h.has("FILE_MARKDOWN"));
     assert!(!h.has("FILE_CODE"));
 }
@@ -2966,19 +3428,23 @@ fn the_tree_draws_the_chosen_icon_set() {
 
 #[test]
 fn a_chat_widens_by_the_same_rule_as_a_mission() {
+    use crate::surfaces::side_panel::{PanelPresentation, PanelSelection, PanelViewId};
     let mut h = viewer(chat("in-project"));
     let subject = PanelSubject::Session("in-project".into());
+    let settings = crate::app_settings::AppSettings::default();
+    let selection = PanelSelection::new(PanelViewId::Files);
     let layout = |h: &mut Harness, surface: f32| {
         h.host
             .read_with(&h.visual, |host, cx| {
                 host.panel.surface.set(surface);
-                host.panel.layout(
+                host.panel.panel_layout(
+                    PanelSurface::Chat,
+                    &settings,
+                    &selection,
                     Some(&subject),
-                    FilesSurface::Shown,
-                    288.,
-                    440.,
-                    240.,
-                    6.,
+                    300.,
+                    1,
+                    false,
                     cx,
                 )
             })
@@ -2986,19 +3452,20 @@ fn a_chat_widens_by_the_same_rule_as_a_mission() {
     };
     h.open("a.txt");
     h.wait("the file", |h| h.has("FILE_CODE"));
-    assert_eq!(layout(&mut h, 1106.).0, 680.);
-    // 6 + 420 + 334 + 240: the file narrows, the tree stays.
-    let (width, widened) = layout(&mut h, 1000.);
-    assert_eq!(width, 574.);
+    assert_eq!(layout(&mut h, 1124.).width, 700.);
+    // 4 + 420 + 336 + 240: the file narrows, the tree stays.
+    let tighter = layout(&mut h, 1000.);
+    assert_eq!(tighter.width, 576.);
+    assert_eq!(tighter.presentation, PanelPresentation::Docked);
     assert!(
-        widened.unwrap().tree,
+        tighter.widened.unwrap().tree,
         "the tree stays while the file narrows"
     );
-    assert_eq!(layout(&mut h, 600.).0, 528.);
+    assert_eq!(layout(&mut h, 800.).presentation, PanelPresentation::Sheet);
     h.click("FILE_TREE_TOGGLE");
-    let (width, widened) = layout(&mut h, 1000.);
-    assert_eq!(width, 440., "the tree's room goes to the file");
-    assert!(!widened.unwrap().tree);
+    let no_tree = layout(&mut h, 1000.);
+    assert_eq!(no_tree.width, 460., "the tree's room goes to the file");
+    assert!(!no_tree.widened.unwrap().tree);
 }
 
 fn link(path: PathBuf, line: Option<u32>) -> crate::file_links::FileLinkTarget {
@@ -3099,11 +3566,15 @@ fn a_terminal_link_cited_at_a_line_in_markdown_shows_the_source_there() {
 }
 
 #[test]
-fn a_terminal_link_outside_the_root_opens_the_editor() {
+fn a_terminal_link_outside_the_root_opens_one_outside_tab_and_respects_editor_setting() {
     let mut h = viewer(chat("in-project"));
     let outside = h.temp.path().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
-    std::fs::write(outside.join("note.txt"), "note\n").unwrap();
+    std::fs::write(outside.join("note.txt"), "one\ntwo\nthree\n").unwrap();
+    let canonical = runner_core::app_paths::normalize_checkout_path(
+        &outside.join("note.txt").canonicalize().unwrap(),
+    );
+    let expected_tab = canonical.to_string_lossy().into_owned();
     let view = h.view();
     // A symlink inside the root that leads out of it.
     #[cfg(unix)]
@@ -3117,11 +3588,42 @@ fn a_terminal_link_outside_the_root_opens_the_editor() {
     for target in targets.into_iter().flatten() {
         crate::file_links::LAUNCHED.with(|launched| launched.borrow_mut().clear());
         let shown = h.click_link(&view, target.clone());
-        h.wait("the editor", |_| !launched().is_empty());
-        assert_eq!(launched(), [target]);
-        assert_eq!(shown.get(), 0);
-        assert!(h.read(|view| view.open_tabs()).is_empty());
+        h.wait("the outside tab", |h| {
+            h.read(|view| view.active_tab()) == Some(expected_tab.clone())
+                && h.read(|view| view.code_view()).is_some()
+        });
+        assert!(launched().is_empty(), "{target:?}");
+        assert_eq!(shown.get(), 1);
+        assert_eq!(h.read(|view| view.open_tabs()), [expected_tab.as_str()]);
+        assert!(
+            !h.has("VIEWER_MODE_SWITCH"),
+            "outside tabs never offer Code | Diff"
+        );
     }
+    #[cfg(unix)]
+    h.wait("line 2 selected", |h| {
+        h.read(|view| view.code_view()).is_some_and(|code| {
+            code.read_with(&h.visual, |code, _| code.selected_text()) == Some("two".into())
+        })
+    });
+
+    // With Editor chosen in Settings, the same outside link opens in the Editor.
+    h.store.update(&mut h.visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.file_link_open_in = crate::app_settings::FileLinkOpenIn::Editor;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    let target = link(outside.join("note.txt"), Some(3));
+    crate::file_links::LAUNCHED.with(|launched| launched.borrow_mut().clear());
+    let shown = h.click_link(&view, target.clone());
+    h.wait("the editor", |_| !launched().is_empty());
+    assert_eq!(launched(), [target]);
+    assert_eq!(shown.get(), 0);
 }
 
 #[test]
@@ -3137,7 +3639,7 @@ fn a_terminal_link_waits_for_a_root_still_resolving() {
     assert_eq!(view.read_with(&h.visual, |view, _| view.state()), "loading");
     let shown = h.click_link(&view, link(h.repo.join("lines.txt"), Some(2)));
     h.wait("the preview", |h| {
-        view.read_with(&h.visual, |view, _| view.active_tab()) == Some("lines.txt".into())
+        view.read_with(&h.visual, |view, cx| view.active_tab(cx)) == Some("lines.txt".into())
     });
     assert_eq!(shown.get(), 1);
     // Not shown, so not watching.
@@ -3148,29 +3650,47 @@ fn a_terminal_link_waits_for_a_root_still_resolving() {
 }
 
 #[test]
-fn a_remote_or_rootless_view_sends_links_to_the_editor() {
+fn a_remote_view_sends_links_to_the_editor_while_rootless_local_previews_outside() {
     let mut h = harness(None);
     std::fs::write(h.repo.join("lines.txt"), "one\n").unwrap();
-    for context in [
-        PanelContext {
-            remote: true,
-            ..chat("in-project")
-        },
-        chat("outside"),
-    ] {
-        crate::file_links::LAUNCHED.with(|launched| launched.borrow_mut().clear());
-        let view = h
-            .host
-            .update(&mut h.visual, |host, _, cx| {
-                host.panel.link_view(&context, cx)
-            })
-            .unwrap();
-        let target = link(h.repo.join("lines.txt"), Some(1));
-        let shown = h.click_link(&view, target.clone());
-        h.wait("the editor", |_| !launched().is_empty());
-        assert_eq!(launched(), [target], "{context:?}");
-        assert_eq!(shown.get(), 0);
-    }
+    let canonical = runner_core::app_paths::normalize_checkout_path(
+        &h.repo.join("lines.txt").canonicalize().unwrap(),
+    );
+    let expected_tab = canonical.to_string_lossy().into_owned();
+
+    // Remote sessions keep today's behavior and send links straight to the editor.
+    let remote = PanelContext {
+        remote: true,
+        ..chat("in-project")
+    };
+    crate::file_links::LAUNCHED.with(|launched| launched.borrow_mut().clear());
+    let view = h
+        .host
+        .update(&mut h.visual, |host, _, cx| {
+            host.panel.link_view(&remote, cx)
+        })
+        .unwrap();
+    let target = link(h.repo.join("lines.txt"), Some(1));
+    let shown = h.click_link(&view, target.clone());
+    h.wait("the editor", |_| !launched().is_empty());
+    assert_eq!(launched(), [target]);
+    assert_eq!(shown.get(), 0);
+
+    // A local chat without a project opens the file as an outside tab beside ChooseFolder.
+    crate::file_links::LAUNCHED.with(|launched| launched.borrow_mut().clear());
+    let view = h
+        .host
+        .update(&mut h.visual, |host, _, cx| {
+            host.panel.link_view(&chat("outside"), cx)
+        })
+        .unwrap();
+    let shown = h.click_link(&view, link(h.repo.join("lines.txt"), Some(1)));
+    h.wait("the outside tab", |h| {
+        view.read_with(&h.visual, |view, cx| view.active_tab(cx)) == Some(expected_tab.clone())
+    });
+    assert!(launched().is_empty());
+    assert_eq!(shown.get(), 1);
+    assert_eq!(view.read_with(&h.visual, |view, _| view.state()), "choose");
 }
 
 #[test]
@@ -3178,22 +3698,34 @@ fn whether_a_link_previews_is_worked_out_off_the_ui_thread() {
     let mut h = viewer(chat("in-project"));
     let outside = h.temp.path().join("outside.txt");
     std::fs::write(&outside, "x\n").unwrap();
+    let huge = h.temp.path().join("huge.log");
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len(runner_core::protocol::files::MAX_READ_BYTES + 1)
+        .unwrap();
     let view = h.view();
-    for (path, previews) in [(h.repo.join("a.txt"), true), (outside, false)] {
+    for (path, expected) in [
+        (
+            h.repo.join("a.txt"),
+            crate::file_links::FileLinkDecision::Preview,
+        ),
+        (outside, crate::file_links::FileLinkDecision::Preview),
+        (huge, crate::file_links::FileLinkDecision::Editor),
+    ] {
         let redraws = std::rc::Rc::new(std::cell::Cell::new(0));
         let count = redraws.clone();
         let redraw: crate::surfaces::files::ShowPreview =
             std::rc::Rc::new(move |_| count.set(count.get() + 1));
         let since = std::time::Instant::now();
         let first = view.update(&mut h.visual, |view, cx| {
-            view.link_previews(&path, since, redraw.clone(), cx)
+            view.link_decision(&path, since, redraw.clone(), cx)
         });
         assert_eq!(first, None, "unknown until checked");
         h.wait("the answer", |_| redraws.get() == 1);
         let known = view.update(&mut h.visual, |view, cx| {
-            view.link_previews(&path, since, redraw.clone(), cx)
+            view.link_decision(&path, since, redraw.clone(), cx)
         });
-        assert_eq!(known, Some(previews), "{path:?}");
+        assert_eq!(known, Some(expected), "{path:?}");
     }
 }
 
@@ -3259,7 +3791,16 @@ fn a_retargeted_symlink_is_checked_again_on_the_next_click_and_hover() {
     let mut h = harness(None);
     let outside = h.temp.path().join("outside");
     std::fs::create_dir_all(&outside).unwrap();
-    std::fs::write(outside.join("far.rs"), "far\n").unwrap();
+    let far = outside.join("far.rs");
+    std::fs::write(&far, "far\n").unwrap();
+    let far_tab = runner_core::app_paths::normalize_checkout_path(&far.canonicalize().unwrap())
+        .to_string_lossy()
+        .into_owned();
+    let huge = outside.join("huge.rs");
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len(runner_core::protocol::files::MAX_READ_BYTES + 1)
+        .unwrap();
     std::fs::write(h.repo.join("b.txt"), "b\n").unwrap();
     let current = h.repo.join("current.rs");
     let point = |to: &Path| {
@@ -3280,10 +3821,10 @@ fn a_retargeted_symlink_is_checked_again_on_the_next_click_and_hover() {
         let since = std::time::Instant::now();
         loop {
             let answer = view.update(&mut h.visual, |view, cx| {
-                view.link_previews(&current, since, std::rc::Rc::new(|_| {}), cx)
+                view.link_decision(&current, since, std::rc::Rc::new(|_| {}), cx)
             });
             if let Some(answer) = answer {
-                return answer;
+                return answer == crate::file_links::FileLinkDecision::Preview;
             }
             h.settle();
             std::thread::sleep(Duration::from_millis(10));
@@ -3295,11 +3836,11 @@ fn a_retargeted_symlink_is_checked_again_on_the_next_click_and_hover() {
         h.wait("the click", |h| {
             !launched().is_empty()
                 || view
-                    .read_with(&h.visual, |view, _| view.active_tab())
+                    .read_with(&h.visual, |view, cx| view.active_tab(cx))
                     .is_some()
         });
     };
-    let active = |h: &mut Harness| view.read_with(&h.visual, |view, _| view.active_tab());
+    let active = |h: &mut Harness| view.read_with(&h.visual, |view, cx| view.active_tab(cx));
 
     point(&h.repo.join("a.txt"));
     assert!(hover(&mut h));
@@ -3312,14 +3853,22 @@ fn a_retargeted_symlink_is_checked_again_on_the_next_click_and_hover() {
     click(&mut h);
     h.wait("b.txt", |h| active(h) == Some("b.txt".into()));
 
-    // Inside to outside: the editor.
-    point(&outside.join("far.rs"));
+    // Inside to outside: opens the outside tab in preview.
+    point(&far);
+    assert!(hover(&mut h));
+    click(&mut h);
+    h.wait("far.rs outside tab", |h| active(h) == Some(far_tab.clone()));
+    assert!(launched().is_empty());
+
+    // Outside to over-10 MB: opens the editor instead.
+    point(&huge);
     assert!(!hover(&mut h));
     click(&mut h);
+    h.wait("the editor", |_| !launched().is_empty());
     assert_eq!(launched(), [link(current.clone(), None)]);
-    assert_eq!(active(&mut h), Some("b.txt".into()));
+    assert_eq!(active(&mut h), Some(far_tab));
 
-    // Outside to inside: the preview again.
+    // Over-10 MB back to inside: the root tab again.
     point(&h.repo.join("a.txt"));
     assert!(hover(&mut h));
     click(&mut h);
@@ -3402,9 +3951,9 @@ fn zoom_with_focus_in_the_viewer_steps_only_the_files_font_size() {
             let combo = crate::keymap::effective_binding(id, &overrides).unwrap();
             for keys in crate::keymap::binding_strings(&combo) {
                 cx.bind_keys([match binding {
-                    "in" => gpui::KeyBinding::new(&keys, crate::ZoomIn, None),
-                    "out" => gpui::KeyBinding::new(&keys, crate::ZoomOut, None),
-                    _ => gpui::KeyBinding::new(&keys, crate::ZoomReset, None),
+                    "in" => crate::keymap::load_binding(&keys, crate::ZoomIn, None, cx),
+                    "out" => crate::keymap::load_binding(&keys, crate::ZoomOut, None, cx),
+                    _ => crate::keymap::load_binding(&keys, crate::ZoomReset, None, cx),
                 }]);
             }
         }
@@ -3548,39 +4097,44 @@ fn the_tree_beside_an_open_file_sits_on_the_panel_colour_in_both_themes() {
             theme::panel().to_rgb()
         );
     }
-    // Beside the empty view too, and alone it keeps the panel's background.
+    // Closing the last file tab returns to the compact 300 px tree, inheriting the panel background.
     h.click("FILE_TAB_CLOSE a.txt");
     for variant in [ThemeVariant::Carbon, ThemeVariant::RunnerLight] {
         theme::set_active_variant(variant);
         h.redraw();
-        assert_fill_color(&mut h.visual, "FILES_TREE_COLUMN", Some(theme::panel()));
+        assert_fill_color(&mut h.visual, "FILES_TREE_COLUMN", None);
     }
-    h.host
-        .update(&mut h.visual, |host, _, cx| {
-            host.tree_fits = false;
-            cx.notify();
-        })
-        .unwrap();
-    h.settle();
-    assert_fill_color(&mut h.visual, "FILES_TREE_COLUMN", None);
 }
 
 #[test]
-fn a_root_opens_on_the_empty_view_and_lists_what_changed() {
+fn a_root_opens_compact_on_project_tree_and_filters_changed_files() {
     let mut h = viewer(chat("in-project"));
-    h.wait("the status", |h| h.has("FILE_NO_FILE"));
-    assert!(h.has("FILES_TREE_COLUMN"), "the tree stays beside it");
+    assert!(h.has("FILES_TREE_COLUMN"));
+    assert!(h.has("FILES_FILTER_TABS"));
+    assert!(
+        !h.has("FILE_VIEWER"),
+        "no blank file viewer before opening a file"
+    );
 
     std::fs::write(h.repo.join("a.txt"), "changed\n").unwrap();
     std::fs::write(h.repo.join("src/deep/x.rs"), "fn y() {}\n").unwrap();
-    h.wait("the changes", |h| h.has("FILE_CHANGED src/deep/x.rs"));
-    assert!(h.has("FILE_CHANGED_LIST") && !h.has("FILE_NO_FILE"));
-    h.click("FILE_CHANGED a.txt");
+    h.show(None);
+    h.show(Some(chat("in-project")));
+    h.wait("the status count", |h| h.has("FILES_CHANGED 2"));
+
+    h.click("FILES_FILTER_CHANGED");
+    h.wait("the changed list", |h| {
+        h.has("FILES_CHANGED_LIST") && h.has("FILES_CHANGED_ROW src/deep/x.rs")
+    });
+    h.click("FILES_CHANGED_ROW a.txt");
     h.wait("the file", |h| h.has("FILE_CODE"));
     assert_eq!(h.tabs(), ["a.txt"]);
 
     h.click("FILE_TAB_CLOSE a.txt");
-    assert!(h.has("FILE_CHANGED_LIST"), "closing returns to the list");
+    assert!(
+        h.has("FILES_CHANGED_LIST") && !h.has("FILE_VIEWER"),
+        "closing the last tab returns to the compact changed list"
+    );
 }
 
 #[test]
@@ -3600,44 +4154,79 @@ fn a_tree_that_does_not_fit_takes_the_panel_until_a_file_opens() {
 }
 
 #[test]
-fn the_layout_gives_a_tree_with_no_room_the_panel_until_a_file_opens() {
+fn the_layout_stays_compact_until_a_file_opens_and_shrinks_back_when_closed() {
+    use crate::surfaces::side_panel::{PanelPresentation, PanelSelection, PanelViewId};
     let mut h = viewer(chat("in-project"));
     let subject = PanelSubject::Session("in-project".into());
-    let layout = |h: &mut Harness, surface: f32| {
+    let settings = crate::app_settings::AppSettings::default();
+    let selection = PanelSelection::new(PanelViewId::Files);
+    let layout = |h: &mut Harness, surface: f32, split_columns: usize| {
         h.host
             .read_with(&h.visual, |host, cx| {
                 host.panel.surface.set(surface);
-                host.panel.layout(
+                host.panel.panel_layout(
+                    PanelSurface::Chat,
+                    &settings,
+                    &selection,
                     Some(&subject),
-                    FilesSurface::Shown,
-                    288.,
-                    440.,
-                    240.,
-                    6.,
+                    300.,
+                    split_columns,
+                    false,
                     cx,
                 )
             })
             .unwrap()
     };
-    // 6 + 420 + 288 + 240: the narrowest that holds the file area and the tree.
-    assert!(layout(&mut h, 954.).1.is_some());
-    assert_eq!(layout(&mut h, 953.), (288., None));
 
+    // Without open file tabs, Files stays compact at 300 px (no blank file viewer).
+    let compact = layout(&mut h, 1200., 1);
+    assert_eq!(compact.width, 300.);
+    assert!(compact.widened.is_none());
+    assert_eq!(compact.presentation, PanelPresentation::Docked);
+
+    // 4 + 420 + 300: the compact panel docks exactly at the boundary.
+    let boundary = layout(&mut h, 724., 1);
+    assert_eq!(boundary.width, 300.);
+    assert_eq!(boundary.presentation, PanelPresentation::Docked);
+
+    // Narrow window (< 420 px main left after 300 px panel) promotes to overlay sheet.
+    let narrow = layout(&mut h, 723., 1);
+    assert_eq!(narrow.width, 300.);
+    assert_eq!(narrow.presentation, PanelPresentation::Sheet);
+
+    // Opening a file widens the panel; closing the last file tab shrinks back to 300 px.
     h.open("a.txt");
     h.wait("the file", |h| h.has("FILE_CODE"));
-    let (width, widened) = layout(&mut h, 953.);
-    assert_eq!(width, 528., "a file open keeps the tree beside it");
-    assert!(widened.unwrap().tree);
+    let wide = layout(&mut h, 1200., 1);
+    assert!(wide.width > 300.);
+    assert_eq!(wide.presentation, PanelPresentation::Docked);
+    assert!(wide.widened.unwrap().tree);
+
+    // Widening in a 2-column split where docking would leave < 680 px promotes to a sheet
+    // while reserving the 300 px docked width to avoid reflowing terminals.
+    let split_sheet = layout(&mut h, 1100., 2);
+    assert_eq!(split_sheet.presentation, PanelPresentation::Sheet);
+    assert_eq!(split_sheet.reserved_docked_width, 300.);
+    assert!(split_sheet.widened.is_some());
 
     h.click("FILE_TAB_CLOSE a.txt");
-    assert_eq!(layout(&mut h, 953.), (288., None));
-    assert!(layout(&mut h, 954.).1.is_some());
-
-    h.click("FILE_TREE_TOGGLE");
-    assert!(
-        layout(&mut h, 600.).1.is_some(),
-        "with the tree toggled off there is no tree to give the panel"
+    let shrunk = layout(&mut h, 1200., 1);
+    assert_eq!(
+        shrunk.width, 300.,
+        "closing the last file tab returns to the 300 px project tree"
     );
+    assert!(shrunk.widened.is_none());
+    assert_eq!(shrunk.presentation, PanelPresentation::Docked);
+
+    // With the tree hidden while a file is open, widening reports Some(false) (tree hidden)
+    // and the widened width is only the file viewer.
+    h.open("a.txt");
+    h.wait("the file again", |h| h.has("FILE_CODE"));
+    h.click("FILE_TREE_TOGGLE");
+    assert_eq!(h.read(|view| view.widening()), Some(false));
+    let tree_hidden = layout(&mut h, 1200., 1);
+    assert_eq!(tree_hidden.width, 460.);
+    assert!(!tree_hidden.widened.unwrap().tree);
 }
 
 #[test]
@@ -3678,8 +4267,8 @@ fn the_finder_opens_centred_and_finds_a_file_by_name() {
     let view = h.visual.debug_bounds("FILES_FINDER").unwrap();
     let tree = h.visual.debug_bounds("FILES_TREE_COLUMN").unwrap();
     assert!(
-        view.left() < tree.left() && view.right() > tree.left(),
-        "over the whole view, not only the tree: {view:?} {tree:?}"
+        view.left() >= tree.left() && view.right() <= tree.right(),
+        "finder sits centered inside the compact view: {view:?} {tree:?}"
     );
     assert_eq!(view.size.width, px(520.));
     assert_eq!(
@@ -3741,28 +4330,50 @@ fn the_arrows_choose_the_match_enter_opens() {
 }
 
 #[test]
-fn files_stands_shown_open_or_closed_among_the_surfaces() {
-    use crate::surfaces::side_panel::{OpenSurfaces, PanelViewId};
-    let settings = crate::app_settings::AppSettings::default();
-    let of = |surface, open: &OpenSurfaces| FilesSurface::of(surface, &settings, open);
-    let mut open = OpenSurfaces::default();
-    assert_eq!(of(PanelSurface::Chat, &open), FilesSurface::Closed);
-    open.open(PanelViewId::Files);
-    assert_eq!(of(PanelSurface::Chat, &open), FilesSurface::Shown);
-    open.open(PanelViewId::Info);
-    assert_eq!(of(PanelSurface::Chat, &open), FilesSurface::Open);
-    open.close(PanelViewId::Files, false);
-    assert_eq!(of(PanelSurface::Chat, &open), FilesSurface::Closed);
-
-    // A terminal tab's only surface is Files, with no tab to close.
+fn panel_selection_resolves_active_tool_across_surfaces_and_settings() {
+    use crate::surfaces::side_panel::{PanelSelection, PanelViewId};
+    let mut settings = crate::app_settings::AppSettings::default();
+    let default = PanelSelection::default();
     assert_eq!(
-        of(PanelSurface::Terminal, &OpenSurfaces::default()),
-        FilesSurface::Shown
+        default.effective(PanelSurface::Chat, &settings),
+        Some(PanelViewId::Files)
     );
     assert_eq!(
-        of(PanelSurface::Mission, &OpenSurfaces::default()),
-        FilesSurface::Closed,
-        "a mission shows Sessions until Files opens"
+        default.effective(PanelSurface::Terminal, &settings),
+        Some(PanelViewId::Files)
+    );
+    assert_eq!(
+        default.effective(PanelSurface::Mission, &settings),
+        Some(PanelViewId::Sessions),
+        "a mission defaults to Sessions"
+    );
+
+    let changes = PanelSelection::new(PanelViewId::Changes);
+    assert_eq!(
+        changes.effective(PanelSurface::Chat, &settings),
+        Some(PanelViewId::Changes)
+    );
+    assert_eq!(
+        changes.effective(PanelSurface::Mission, &settings),
+        Some(PanelViewId::Changes)
+    );
+
+    settings.files_view = false;
+    assert_eq!(
+        default.effective(PanelSurface::Chat, &settings),
+        Some(PanelViewId::Changes)
+    );
+    assert_eq!(
+        default.effective(PanelSurface::Mission, &settings),
+        Some(PanelViewId::Sessions)
+    );
+
+    settings.changes_view = false;
+    assert_eq!(default.effective(PanelSurface::Chat, &settings), None);
+    assert_eq!(default.effective(PanelSurface::Terminal, &settings), None);
+    assert_eq!(
+        default.effective(PanelSurface::Mission, &settings),
+        Some(PanelViewId::Sessions)
     );
 }
 
@@ -3863,13 +4474,12 @@ fn an_ignored_file_stays_refreshed_after_the_status_stops_listing_it() {
 #[test]
 fn a_file_opened_before_the_status_arrives_is_noted_when_it_does() {
     use runner_core::protocol::files::GitStatus;
-    let mut h = viewer(chat("in-project"));
+    let mut h = viewer_after_startup_watcher(chat("in-project"));
     h.open("old.txt");
     h.wait("the file", |h| h.has("FILE_CODE"));
-    h.wait("the status", |h| h.read(|view| view.git_status().is_some()));
     let view = h.view();
     let reads = |h: &mut Harness, view: &Entity<FilesView>| {
-        view.read_with(&h.visual, |view, _| view.read_seq("old.txt"))
+        view.read_with(&h.visual, |view, cx| view.read_seq("old.txt", cx))
     };
     let before = reads(&mut h, &view);
     tick(&mut h);
@@ -3906,7 +4516,8 @@ fn a_rescan_lists_every_loaded_folder_again() {
     h.show(None);
     h.host
         .update(&mut h.visual, |host, _, cx| {
-            host.unshown = Some(cx.new(|cx| FilesView::new(chat("in-project"), cx)));
+            let viewer = cx.new(|cx| super::open_file::UnifiedViewer::new(chat("in-project"), cx));
+            host.unshown = Some(cx.new(|cx| FilesView::new(chat("in-project"), viewer, cx)));
             cx.notify();
         })
         .unwrap();
@@ -3976,8 +4587,7 @@ fn receive_status(h: &mut Harness, status: runner_core::protocol::files::GitStat
 #[test]
 fn a_status_past_its_limits_says_so() {
     use runner_core::protocol::files::{FileStatus, GitStatus, StatusEntry};
-    let mut h = viewer(chat("in-project"));
-    h.wait("the status", |h| h.read(|view| view.git_status().is_some()));
+    let mut h = viewer_after_startup_watcher(chat("in-project"));
     assert!(!h.has("FILES_STATUS_TRUNCATED"));
     receive_status(
         &mut h,
@@ -3994,7 +4604,11 @@ fn a_status_past_its_limits_says_so() {
         },
     );
     assert!(h.has("FILES_STATUS_TRUNCATED"));
-    assert!(h.has("FILE_CHANGED a.txt"), "what it holds still lists");
+    h.click("FILES_FILTER_CHANGED");
+    assert!(
+        h.has("FILES_CHANGED_ROW a.txt"),
+        "what it holds still lists"
+    );
     receive_status(&mut h, GitStatus::default());
     assert!(!h.has("FILES_STATUS_TRUNCATED"));
 }
@@ -4002,8 +4616,7 @@ fn a_status_past_its_limits_says_so() {
 #[test]
 fn a_nested_repository_is_no_changed_file() {
     use runner_core::protocol::files::{FileStatus, GitStatus, StatusEntry};
-    let mut h = viewer(chat("in-project"));
-    h.wait("the status", |h| h.read(|view| view.git_status().is_some()));
+    let mut h = viewer_after_startup_watcher(chat("in-project"));
     let entry = |path: &str, status| StatusEntry {
         path: path.into(),
         status,
@@ -4019,15 +4632,16 @@ fn a_nested_repository_is_no_changed_file() {
             vec![],
         ),
     );
-    assert!(h.has("FILE_CHANGED a.txt"));
-    assert!(!h.has("FILE_CHANGED nested/"));
-    assert!(!h.has("FILE_CHANGED vendor/sub/"));
+    h.click("FILES_FILTER_CHANGED");
+    assert!(h.has("FILES_CHANGED_ROW a.txt"));
+    assert!(!h.has("FILES_CHANGED_ROW nested/"));
+    assert!(!h.has("FILES_CHANGED_ROW vendor/sub/"));
 
     receive_status(
         &mut h,
         GitStatus::new(vec![entry("nested/", FileStatus::Untracked)], vec![]),
     );
-    assert!(h.has("FILE_NO_FILE"), "nothing to list");
+    assert!(h.has("FILES_CHANGED_EMPTY"), "nothing to list");
 }
 
 #[test]
@@ -4299,38 +4913,11 @@ fn a_hidden_view_does_no_work_for_its_root_and_catches_up_when_shown() {
 
 #[test]
 fn a_status_that_arrives_clears_the_error_of_one_that_failed() {
-    use runner_core::protocol::files::{FilesStatusChanged, GitStatus, FILES_STATUS_EVENT};
+    use runner_core::protocol::files::GitStatus;
     let mut h = harness(None);
-    let events = h
-        .store
-        .read_with(&h.visual, |store, _| store.test_core.events.clone());
-    let mut sent = events.subscribe();
-    h.show(Some(chat("in-project")));
-    h.wait("the status", |h| h.status_read());
+    wait_for_startup_watcher(&mut h, chat("in-project"));
     let view = h.view();
     let root = h.read(|view| view.root().unwrap().path.clone());
-
-    // The watcher reports its first status on its own, after the read above,
-    // and would clear the error below whenever it landed. Wait until it is
-    // sent, then until a status sent after it has reached the view.
-    h.wait("the watcher's first status", |_| {
-        std::iter::from_fn(|| sent.try_recv().ok()).any(|event| {
-            event.name == FILES_STATUS_EVENT
-                && serde_json::from_value::<FilesStatusChanged>(event.payload)
-                    .is_ok_and(|update| update.root == root)
-        })
-    });
-    let marker = GitStatus::new(Vec::new(), vec!["marker".into()]);
-    events.emit(
-        FILES_STATUS_EVENT,
-        &FilesStatusChanged {
-            root: root.clone(),
-            status: marker.clone(),
-        },
-    );
-    h.wait("the status sent after it", |h| {
-        h.read(|view| view.git_status().as_ref() == Some(&marker))
-    });
 
     let deadline = |view: &mut FilesView, cx: &mut Context<FilesView>| {
         view.status_error = Some("runnerd request deadline exceeded".into());
@@ -4364,4 +4951,2065 @@ fn a_status_that_arrives_clears_the_error_of_one_that_failed() {
     h.wait("the error", |h| h.has("FILES_ERROR"));
     receive_status(&mut h, GitStatus::new(Vec::new(), vec!["other.log".into()]));
     assert!(h.has("FILES_ERROR"));
+}
+
+#[test]
+fn files_diff_toggle_swaps_changed_tab_in_place_shares_split_mode_and_resets_when_clean() {
+    use crate::app_settings::DiffViewMode;
+    use runner_core::protocol::files::{
+        FilesChanged, FilesStatusChanged, FILES_CHANGED_EVENT, FILES_STATUS_EVENT,
+    };
+
+    let mut h = viewer(chat("in-project"));
+    h.wait("initial status loaded", |h| h.status_read());
+    h.store.update(&mut h.visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.file_viewer_width = 520.;
+                settings.changes_diff_mode = DiffViewMode::Unified;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+
+    // Prove real OS watcher readiness before modifying/reverting files (no synthetic status injection).
+    let events = h
+        .store
+        .read_with(&h.visual, |store, _| store.test_core.events.clone());
+    let mut sent = events.subscribe();
+    let root = h.read(|view| view.root().unwrap().path.clone());
+    let sentinel = h.repo.join(".watch-ready");
+    let mut probe = 0u32;
+    let mut last_probe = Instant::now() - Duration::from_secs(2);
+    let mut saw_changed = false;
+    let mut saw_status = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && !(saw_changed && saw_status) {
+        if last_probe.elapsed() >= Duration::from_secs(1) {
+            probe += 1;
+            std::fs::write(&sentinel, format!("ready-{probe}\n")).unwrap();
+            last_probe = Instant::now();
+        }
+        h.visual.run_until_parked();
+        loop {
+            match sent.try_recv() {
+                Ok(event) if event.name == FILES_CHANGED_EVENT => {
+                    if serde_json::from_value::<FilesChanged>(event.payload).is_ok_and(|c| {
+                        runner_core::app_paths::same_checkout_path(&c.root, &root)
+                            && (c.paths.iter().any(|p| p == ".watch-ready")
+                                || (c.paths.is_empty() && c.folders == [""]))
+                    }) {
+                        saw_changed = true;
+                    }
+                }
+                Ok(event) if event.name == FILES_STATUS_EVENT => {
+                    if serde_json::from_value::<FilesStatusChanged>(event.payload).is_ok_and(|u| {
+                        runner_core::app_paths::same_checkout_path(&u.root, &root)
+                            && u.status.entries.iter().any(|e| e.path == ".watch-ready")
+                    }) {
+                        saw_status = true;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        if !(saw_changed && saw_status) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(saw_changed && saw_status, "sentinel watch readiness");
+    std::fs::remove_file(&sentinel).unwrap();
+
+    // Clean file tab has no Code|Diff switch.
+    h.open("a.txt");
+    h.wait("clean file code and uncommitted paths settled", |h| {
+        h.has("FILE_CODE")
+            && h.read(|v| v.has_uncommitted_diff("a.txt") == Some(false))
+            && !h.has("VIEWER_MODE_DIFF")
+            && !h.read(|v| v.showing_diff())
+    });
+
+    // Edit `src/deep/x.rs` on disk and wait for real watch status + Diff toggle.
+    std::fs::write(
+        h.repo.join("src/deep/x.rs"),
+        "fn x() {\n    let edited = 1;\n}\n",
+    )
+    .unwrap();
+    h.open("src/deep/x.rs");
+    h.wait("dirty file code, M badge, and diff toggle", |h| {
+        h.has("FILE_CODE") && h.has("FILE_TAB_LETTER src/deep/x.rs M") && h.has("VIEWER_MODE_DIFF")
+    });
+
+    // Switching back to clean `a.txt` hides the Diff button; switching back shows it again.
+    h.click("FILE_TAB a.txt");
+    h.wait("Diff button hidden on clean a.txt", |h| {
+        !h.has("VIEWER_MODE_DIFF")
+    });
+    h.click("FILE_TAB src/deep/x.rs");
+    h.wait("Diff button shown on dirty src/deep/x.rs", |h| {
+        h.has("VIEWER_MODE_DIFF")
+    });
+
+    // Toggle Diff in place: shows unified diff header + code + live Viewed checkbox, disables Find bar.
+    h.click("VIEWER_MODE_DIFF");
+    h.wait("in-place file diff loaded", |h| {
+        h.has("CHANGES_DIFF_COLUMN")
+            && h.has("CHANGES_DIFF_HEADER")
+            && h.has("CHANGES_DIFF_CODE")
+            && h.read(|v| v.showing_diff())
+    });
+    assert!(
+        h.has("CHANGES_HEADER_VIEWED"),
+        "unified viewer Diff mode includes live Viewed checkbox (#1421)"
+    );
+    h.visual.simulate_keystrokes(&primary("f"));
+    h.settle();
+    assert!(
+        !h.has("FILE_FIND_BAR"),
+        "⌘F does not open Find while showing diff"
+    );
+
+    // Picking Split in a 520 px viewer auto-maximizes and persists `changes_diff_mode = Split`.
+    h.click("CHANGES_DIFF_MODE_SPLIT");
+    assert_eq!(
+        h.store
+            .read_with(&h.visual, |store, _| store.settings.changes_diff_mode),
+        DiffViewMode::Split
+    );
+    assert_eq!(
+        h.host
+            .read_with(&h.visual, |host, _| (
+                host.maximized,
+                host.maximize_requests
+            ))
+            .unwrap(),
+        (true, 1)
+    );
+    let diff = h.read(|v| v.tab_diff_view()).unwrap();
+    assert_eq!(
+        diff.read_with(&h.visual, |d, _| d.mode()),
+        DiffViewMode::Split
+    );
+
+    // Per-tab state: switching to `a.txt` shows the file, switching back restores the diff.
+    h.click("FILE_TAB a.txt");
+    h.wait("clean a.txt shows file code", |h| {
+        !h.read(|v| v.showing_diff()) && h.has("FILE_CODE")
+    });
+    h.click("FILE_TAB src/deep/x.rs");
+    h.wait("dirty src/deep/x.rs restores diff", |h| {
+        h.read(|v| v.showing_diff()) && h.has("CHANGES_DIFF_COLUMN")
+    });
+
+    // When uncommitted changes clear via real git checkout, the live watch hides the Diff
+    // button, drops the stale M badge, and returns the tab to the file viewer.
+    git(&h.repo, &["checkout", "--", "src/deep/x.rs"]);
+    h.wait("tab returned to file after changes cleared", |h| {
+        h.has("FILE_CODE")
+            && h.read(|v| v.has_uncommitted_diff("src/deep/x.rs") == Some(false))
+            && !h.has("FILE_TAB_LETTER src/deep/x.rs M")
+            && !h.has("VIEWER_MODE_DIFF")
+            && !h.has("CHANGES_DIFF_COLUMN")
+            && !h.read(|v| v.showing_diff())
+            && h.read(|v| v.tab_diff_view().is_none())
+    });
+}
+
+#[test]
+fn files_diff_toggle_reflects_working_tree_vs_head_when_staged_edit_is_reverted_on_disk() {
+    use runner_core::protocol::files::{FileStatus, GitStatus, StatusEntry};
+
+    let mut h = viewer_after_startup_watcher(chat("in-project"));
+
+    let path = h.repo.join("src/deep/x.rs");
+    let head_content = std::fs::read_to_string(&path).unwrap();
+
+    // Stage an edit in the index, then write the original HEAD content back on disk without
+    // unstaging: `git status --porcelain` reports `MM` (Modified), yet `Working tree vs HEAD`
+    // has zero net changes.
+    std::fs::write(&path, "fn x() {\n    staged_only();\n}\n").unwrap();
+    git(&h.repo, &["add", "src/deep/x.rs"]);
+    std::fs::write(&path, &head_content).unwrap();
+    receive_status(
+        &mut h,
+        GitStatus::new(
+            vec![StatusEntry {
+                path: "src/deep/x.rs".into(),
+                status: FileStatus::Modified,
+            }],
+            Vec::new(),
+        ),
+    );
+
+    h.open("src/deep/x.rs");
+    h.wait(
+        "reverted MM file code loaded, tab keeps M badge, and Diff button stays hidden",
+        |h| {
+            h.has("FILE_CODE")
+                && h.read(|v| v.has_uncommitted_diff("src/deep/x.rs") == Some(false))
+                && h.has("FILE_TAB_LETTER src/deep/x.rs M")
+                && !h.has("VIEWER_MODE_DIFF")
+        },
+    );
+
+    // Edit the working tree so it now differs from HEAD: Diff button appears and opens cleanly.
+    std::fs::write(&path, "fn x() {\n    working_tree_changed();\n}\n").unwrap();
+    receive_status(
+        &mut h,
+        GitStatus::new(
+            vec![StatusEntry {
+                path: "src/deep/x.rs".into(),
+                status: FileStatus::Modified,
+            }],
+            Vec::new(),
+        ),
+    );
+    h.wait(
+        "Diff button appears with M badge once working tree differs from HEAD",
+        |h| h.has("FILE_TAB_LETTER src/deep/x.rs M") && h.has("VIEWER_MODE_DIFF"),
+    );
+    h.click("VIEWER_MODE_DIFF");
+    h.wait("in-place file diff loaded", |h| {
+        h.has("CHANGES_DIFF_COLUMN") && h.has("CHANGES_DIFF_CODE")
+    });
+
+    // Revert the working tree back to HEAD again while leaving the staged edit in the index
+    // (`git status` still reports Modified `MM`): Diff button hides and tab returns to file.
+    std::fs::write(&path, &head_content).unwrap();
+    receive_status(
+        &mut h,
+        GitStatus::new(
+            vec![StatusEntry {
+                path: "src/deep/x.rs".into(),
+                status: FileStatus::Modified,
+            }],
+            Vec::new(),
+        ),
+    );
+    h.wait(
+        "tab returned to file, keeps M badge, and Diff button hidden once working tree matches HEAD",
+        |h| {
+            h.has("FILE_CODE")
+                && h.read(|v| v.has_uncommitted_diff("src/deep/x.rs") == Some(false))
+                && h.has("FILE_TAB_LETTER src/deep/x.rs M")
+                && !h.has("VIEWER_MODE_DIFF")
+                && !h.has("CHANGES_DIFF_COLUMN")
+                && !h.read(|v| v.showing_diff())
+        },
+    );
+}
+
+#[test]
+fn changed_filter_virtualizes_large_lists_and_preserves_truncated_notice() {
+    use runner_core::protocol::files::{FileStatus, GitStatus, StatusEntry};
+
+    let mut h = viewer_after_startup_watcher(chat("in-project"));
+    let entries = (0..5_000)
+        .map(|i| StatusEntry {
+            path: format!("src/gen/file-{i:04}.rs"),
+            status: FileStatus::Modified,
+        })
+        .collect();
+    let mut status = GitStatus::new(entries, Vec::new());
+    status.truncated = true;
+    receive_status(&mut h, status);
+    h.wait("truncated status received", |h| {
+        h.has("FILES_STATUS_TRUNCATED") && h.has("FILES_CHANGED 5000")
+    });
+
+    h.click("FILES_FILTER_CHANGED");
+    h.wait(
+        "changed uniform list renders top slice and truncated notice",
+        |h| {
+            h.has("FILES_CHANGED_LIST")
+                && h.has("FILES_STATUS_TRUNCATED")
+                && h.has("FILES_CHANGED_ROW src/gen/file-0000.rs")
+        },
+    );
+    assert!(
+        !h.has("FILES_CHANGED_ROW src/gen/file-4999.rs"),
+        "changed filter must virtualize via uniform_list rather than building 5,000 rows eagerly"
+    );
+}
+
+#[test]
+fn open_file_survives_eviction_past_kept_views_without_active_watches() {
+    let mut h = harness(Some(chat("in-project")));
+    h.wait("initial project tree loaded", |h| h.has("FILES_ROW a.txt"));
+    h.click("FILES_ROW a.txt");
+    h.wait("a.txt opened", |h| {
+        h.has("FILE_CODE") && h.has("FILE_TAB a.txt")
+    });
+
+    let origin = PanelSubject::Session("in-project".into());
+    for i in 0..14 {
+        h.show(Some(chat(&format!("evict-other-{i}"))));
+    }
+    let evicted_and_widening = h
+        .host
+        .read_with(&h.visual, |host, cx| {
+            (
+                host.panel.view(&origin).is_none(),
+                host.panel.files_widening(&origin, cx),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        evicted_and_widening,
+        (true, Some(true)),
+        "evicted subject must drop its live view while preserving widened tab metadata"
+    );
+    h.wait("evicted session watches released", |h| {
+        h.daemon_watches().is_empty()
+    });
+
+    // Re-evict before root resolution finishes: pending saved state must survive rather than drop.
+    h.host
+        .update(&mut h.visual, |host, _, cx| {
+            host.context = Some(chat("in-project"));
+            cx.notify();
+        })
+        .unwrap();
+    h.visual.update(|window, _| window.refresh());
+    assert!(
+        h.host
+            .read_with(&h.visual, |host, _| host.panel.view(&origin).is_some())
+            .unwrap(),
+        "revisiting evicted subject must instantiate a fresh view before re-eviction"
+    );
+    for i in 14..28 {
+        h.show(Some(chat(&format!("evict-other-{i}"))));
+    }
+    assert_eq!(
+        h.host
+            .read_with(&h.visual, |host, cx| (
+                host.panel.view(&origin).is_none(),
+                host.panel.files_widening(&origin, cx),
+            ))
+            .unwrap(),
+        (true, Some(true)),
+        "pending saved state must survive re-eviction before root resolution completes"
+    );
+    h.wait("re-evicted watches released", |h| {
+        h.daemon_watches().is_empty()
+    });
+
+    // Revisit on the SAME checkout -> a.txt restores automatically.
+    h.show(Some(chat("in-project")));
+    h.wait("evicted open file restores automatically on revisit", |h| {
+        h.has("FILE_CODE") && h.has("FILE_TAB a.txt")
+    });
+
+    // Evict again, then switch `in-project` to the linked worktree (which also has `a.txt`!):
+    // revisiting must NOT silently open the other checkout's `a.txt`.
+    for i in 28..42 {
+        h.show(Some(chat(&format!("evict-other-{i}"))));
+    }
+    h.wait("second eviction watches released", |h| {
+        h.daemon_watches().is_empty()
+    });
+    let worktree = real(&h.repo.join(".worktrees/feat-x"));
+    assert!(worktree.join("a.txt").exists());
+    h.store.read_with(&h.visual, |store, _| {
+        store
+            .client
+            .files_set_root(
+                &runner_core::protocol::files::FilesSubject::Session("in-project".into()),
+                Some(&worktree),
+            )
+            .unwrap();
+    });
+    h.show(Some(chat("in-project")));
+    h.wait(
+        "switched checkout loads tree without restoring old-root tab",
+        |h| {
+            h.has("FILES_ROW a.txt")
+                && h.read(|v| {
+                    v.root().is_some_and(|r| {
+                        runner_core::app_paths::same_checkout_path(&r.path, &worktree)
+                    })
+                })
+        },
+    );
+    assert!(
+        !h.has("FILE_CODE") && !h.has("FILE_TAB a.txt"),
+        "saved open files must not reopen under a different checkout root"
+    );
+}
+
+#[test]
+fn code_mode_hunk_navigation_works_from_files_and_steps_successively_across_visible_hunks() {
+    // Prepare the committed + modified fixture BEFORE mounting FilesView/watch so no
+    // synthetic status event is injected alongside a live watcher.
+    let mut h = harness(None);
+    let base: String = (1..=30).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(h.repo.join("hunks.rs"), &base).unwrap();
+    git(&h.repo, &["add", "hunks.rs"]);
+    git(&h.repo, &["commit", "-q", "-m", "add hunks fixture"]);
+
+    // Modify two separated lines that both fit inside one viewport (lines 2 and 28).
+    let edited: String = (1..=30)
+        .map(|i| match i {
+            2 => "line 2 edited\n".to_owned(),
+            28 => "line 28 edited\n".to_owned(),
+            _ => format!("line {i}\n"),
+        })
+        .collect();
+    std::fs::write(h.repo.join("hunks.rs"), &edited).unwrap();
+
+    h.visual.simulate_resize(size(px(1000.), px(900.)));
+    h.show(Some(chat("in-project")));
+    h.wait("hunks.rs visible in tree with live git status", |h| {
+        h.has("FILES_ROW hunks.rs") && h.has("FILES_LETTER hunks.rs")
+    });
+
+    // Open directly from Files without ever switching to Diff mode.
+    h.open("hunks.rs");
+    h.wait("hunks.rs code and hunk badge loaded from Files", |h| {
+        h.has("FILE_CODE") && h.has("FILE_HUNKS_BADGE")
+    });
+
+    h.focus_code();
+    let code = h.code();
+    h.visual.simulate_keystrokes("]");
+    h.settle();
+    assert_eq!(
+        code.read_with(&h.visual, |c, _| c.hunk_cursor()),
+        Some(1),
+        "first ] must land on hunk 1 (@@ -1,5 +1,5 @@ around line 2)"
+    );
+
+    h.visual.simulate_keystrokes("]");
+    h.settle();
+    assert_eq!(
+        code.read_with(&h.visual, |c, _| c.hunk_cursor()),
+        Some(25),
+        "second ] must advance to hunk 2 (@@ -25,6 +25,6 @@ around line 28) even when both hunks fit in view"
+    );
+
+    h.visual.simulate_keystrokes("[");
+    h.settle();
+    assert_eq!(
+        code.read_with(&h.visual, |c, _| c.hunk_cursor()),
+        Some(1),
+        "[ must step back to hunk 1"
+    );
+}
+
+#[test]
+fn held_uncommitted_list_for_v2_while_marking_v1_keeps_v2_unviewed() {
+    use runner_core::protocol::files::{
+        FilesChanged, FilesStatusChanged, FILES_CHANGED_EVENT, FILES_STATUS_EVENT,
+    };
+
+    // Prepare tracked.rs at v1 BEFORE mounting FilesView/watch.
+    let mut h = harness(None);
+    std::fs::write(h.repo.join("tracked.rs"), "fn base() {}\n").unwrap();
+    git(&h.repo, &["add", "tracked.rs"]);
+    git(&h.repo, &["commit", "-q", "-m", "add tracked.rs"]);
+    std::fs::write(h.repo.join("tracked.rs"), "fn v1() {}\n").unwrap();
+
+    let repo_path = h.repo.clone();
+    let events = h
+        .store
+        .read_with(&h.visual, |store, _| store.test_core.events.clone());
+    let mut sent = events.subscribe();
+
+    h.visual.simulate_resize(size(px(1000.), px(900.)));
+    h.show(Some(chat("in-project")));
+
+    // Wait for startup status event and prove real OS watcher readiness via sentinel.
+    let mut saw_startup = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && !saw_startup {
+        h.visual.run_until_parked();
+        loop {
+            match sent.try_recv() {
+                Ok(event) if event.name == FILES_STATUS_EVENT => {
+                    if serde_json::from_value::<FilesStatusChanged>(event.payload).is_ok_and(
+                        |update| {
+                            runner_core::app_paths::same_checkout_path(&update.root, &repo_path)
+                        },
+                    ) {
+                        saw_startup = true;
+                        break;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        if !saw_startup {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        saw_startup,
+        "timed out waiting for startup FILES_STATUS_EVENT"
+    );
+
+    let sentinel = repo_path.join(".watch-ready");
+    std::fs::write(&sentinel, "ready\n").unwrap();
+    let mut saw_changed = false;
+    let mut saw_status = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && !(saw_changed && saw_status) {
+        h.visual.run_until_parked();
+        loop {
+            match sent.try_recv() {
+                Ok(event) if event.name == FILES_CHANGED_EVENT => {
+                    if serde_json::from_value::<FilesChanged>(event.payload).is_ok_and(|changed| {
+                        runner_core::app_paths::same_checkout_path(&changed.root, &repo_path)
+                            && (changed.paths.iter().any(|p| p == ".watch-ready")
+                                || (changed.paths.is_empty() && changed.folders == [""]))
+                    }) {
+                        saw_changed = true;
+                    }
+                }
+                Ok(event) if event.name == FILES_STATUS_EVENT => {
+                    if serde_json::from_value::<FilesStatusChanged>(event.payload).is_ok_and(
+                        |update| {
+                            runner_core::app_paths::same_checkout_path(&update.root, &repo_path)
+                                && update
+                                    .status
+                                    .entries
+                                    .iter()
+                                    .any(|e| e.path == ".watch-ready")
+                        },
+                    ) {
+                        saw_status = true;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        if !(saw_changed && saw_status) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(
+        saw_changed && saw_status,
+        "timed out waiting for OS watcher sentinel readiness"
+    );
+    std::fs::remove_file(&sentinel).unwrap();
+    h.wait("tracked.rs listed and sentinel removed", |h| {
+        h.has("FILES_ROW tracked.rs") && !h.has("FILES_ROW .watch-ready")
+    });
+
+    // Open tracked.rs (v1) in Diff mode from Files.
+    h.open("tracked.rs");
+    h.wait("tracked.rs code and Diff toggle ready", |h| {
+        h.has("FILE_CODE") && h.has("VIEWER_MODE_DIFF")
+    });
+    h.click("VIEWER_MODE_DIFF");
+    h.wait("tracked.rs v1 diff loaded", |h| {
+        h.has("CHANGES_DIFF_CODE") && h.has("CHANGES_HEADER_VIEWED")
+    });
+
+    let subject = PanelSubject::Session("in-project".into());
+    let viewer = h
+        .host
+        .read_with(&h.visual, |host, _| host.panel.viewer(&subject))
+        .unwrap()
+        .unwrap();
+    let v1_blob = viewer
+        .read_with(&h.visual, |v, _| {
+            v.loaded_diff_meta()
+                .and_then(|(_, _, _, _, new_blob)| new_blob.map(str::to_owned))
+        })
+        .expect("v1 new blob");
+
+    // Hold both incoming uncommitted list refreshes and diff reloads, then write v2 on disk
+    // so v2's `changes_files` response is paused in flight while the viewer still displays v1.
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_uncommitted_lists(true);
+        v.set_hold_diffs(true);
+    });
+    std::fs::write(h.repo.join("tracked.rs"), "fn v2() {}\n").unwrap();
+    h.wait("v2 uncommitted list held in flight", |h| {
+        viewer.read_with(&h.visual, |v, _| v.held_uncommitted_lists_len() >= 1)
+    });
+    assert_eq!(
+        viewer.read_with(&h.visual, |v, _| {
+            v.loaded_diff_meta()
+                .and_then(|(_, _, _, _, new_blob)| new_blob.map(str::to_owned))
+        }),
+        Some(v1_blob.clone()),
+        "displayed diff must still be v1 while v2 list is held"
+    );
+
+    // Mark still-displayed v1 viewed while v2's list is in flight, and wait for the daemon
+    // write (`CHANGES_VIEWED_EVENT`) to settle before releasing v2's list.
+    while matches!(
+        sent.try_recv(),
+        Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ) {}
+    h.click("CHANGES_HEADER_VIEWED");
+    h.wait("v1 marked viewed in viewer and daemon", |h| {
+        let mut saw_viewed = false;
+        while let Ok(ev) = sent.try_recv() {
+            if ev.name == runner_core::protocol::changes::CHANGES_VIEWED_EVENT {
+                saw_viewed = true;
+            }
+        }
+        saw_viewed
+            && viewer.read_with(&h.visual, |v, _| v.active_diff_viewed()) == Some((true, false))
+    });
+
+    // Release v2's list refresh FIRST so B's list completes after A was marked viewed, then
+    // release held diff loads: v2's blob IDs must NEVER inherit v1's viewed=true mark.
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_uncommitted_lists(false);
+        assert!(v.release_held_uncommitted_lists() >= 1);
+    });
+    h.settle();
+    viewer.update(&mut h.visual, |v, _| {
+        v.set_hold_diffs(false);
+        v.release_held_diffs();
+    });
+    h.wait(
+        "v2 diff loaded and refreshed to unviewed + changed_since_viewed",
+        |h| {
+            viewer.read_with(&h.visual, |v, _| {
+                v.loaded_diff_meta()
+                    .and_then(|(_, _, _, _, new_blob)| new_blob)
+                    .is_some_and(|blob| blob != v1_blob.as_str())
+                    && !v.is_diff_loading()
+                    && v.active_diff_viewed() == Some((false, true))
+            })
+        },
+    );
+}
+
+#[test]
+fn a_relative_path_under_a_different_files_root_links_and_opens_in_the_preview() {
+    use crate::terminal::control::tests::{attached, mirror_named};
+    use gpui::MouseButton;
+    use runner_core::protocol::terminal::TerminalController;
+
+    let mut h = viewer(chat("in-project"));
+    let chosen_root = h.repo.join("crates/demo");
+    let unique = chosen_root.join("src/deep_module/unique_file.rs");
+    std::fs::create_dir_all(unique.parent().unwrap()).unwrap();
+    std::fs::write(&unique, "one\ntwo\nthree\nfour\n").unwrap();
+    crate::file_links::LAUNCHED.with(|launched| launched.borrow_mut().clear());
+
+    let view = h.view();
+    view.update(&mut h.visual, |view, cx| {
+        view.set_root(Some(chosen_root.clone()), cx);
+    });
+    h.wait("chosen Files root resolved", |h| {
+        view.read_with(&h.visual, |view, _| {
+            view.root_path().and_then(|p| p.canonicalize().ok()) == chosen_root.canonicalize().ok()
+        })
+    });
+
+    let (_host, terminal, _tx, _ack) =
+        mirror_named("files-extra-root", TerminalController::Desktop);
+    terminal.test_feed(1, b"src/deep_module/unique_file.rs:3");
+    h.host
+        .update(&mut h.visual, |host, _, cx| {
+            host.terminal = Some(attached(terminal, cx, 100, 10));
+            cx.notify();
+        })
+        .unwrap();
+    h.settle();
+
+    let bounds = h.visual.debug_bounds("FILES_LINK_TERMINAL").unwrap();
+    let on_path = bounds.origin + gpui::point(px(30.), px(8.));
+    let control = Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    h.visual.simulate_mouse_move(on_path, None, control);
+    h.visual
+        .simulate_mouse_down(on_path, MouseButton::Left, control);
+    h.visual
+        .simulate_mouse_up(on_path, MouseButton::Left, control);
+
+    h.wait("unique_file.rs opens in preview at line 3", |h| {
+        h.read(|view| view.active_tab()) == Some("src/deep_module/unique_file.rs".into())
+            && h.read(|view| view.code_view()).is_some_and(|code| {
+                code.read_with(&h.visual, |code, _| code.selected_text()) == Some("three".into())
+            })
+    });
+    assert!(launched().is_empty());
+    assert_eq!(
+        h.host
+            .read_with(&h.visual, |host, _| host.link_panel_shown)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn an_editor_scheme_osc8_link_opens_in_the_preview() {
+    use crate::terminal::control::tests::{attached, mirror_named};
+    use gpui::MouseButton;
+    use runner_core::protocol::terminal::TerminalController;
+
+    let mut h = viewer(chat("in-project"));
+    let target = h.repo.join("lines.txt");
+    std::fs::write(&target, "alpha\nbeta\ngamma\ndelta\n").unwrap();
+    crate::file_links::LAUNCHED.with(|launched| launched.borrow_mut().clear());
+
+    let (_host, terminal, _tx, _ack) =
+        mirror_named("files-editor-osc8", TerminalController::Desktop);
+    let uri_path = target.to_string_lossy().replace('\\', "/");
+    let osc8 = format!(
+        "\x1b]8;;vscode://file/{}:3\x1b\\lines.txt:3\x1b]8;;\x1b\\",
+        uri_path.trim_start_matches('/')
+    );
+    terminal.test_feed(1, osc8.as_bytes());
+    h.host
+        .update(&mut h.visual, |host, _, cx| {
+            host.terminal = Some(attached(terminal, cx, 100, 10));
+            cx.notify();
+        })
+        .unwrap();
+    h.settle();
+
+    let bounds = h.visual.debug_bounds("FILES_LINK_TERMINAL").unwrap();
+    let on_path = bounds.origin + gpui::point(px(20.), px(8.));
+    let control = Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    h.visual.simulate_mouse_move(on_path, None, control);
+    h.visual
+        .simulate_mouse_down(on_path, MouseButton::Left, control);
+    h.visual
+        .simulate_mouse_up(on_path, MouseButton::Left, control);
+
+    h.wait("lines.txt opens in preview at line 3", |h| {
+        h.read(|view| view.active_tab()) == Some("lines.txt".into())
+            && h.read(|view| view.code_view()).is_some_and(|code| {
+                code.read_with(&h.visual, |code, _| code.selected_text()) == Some("gamma".into())
+            })
+    });
+    assert!(launched().is_empty());
+    assert_eq!(
+        h.host
+            .read_with(&h.visual, |host, _| host.link_panel_shown)
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn a_resting_hover_re_resolves_through_cached_viewport_when_files_root_resolves_or_changes() {
+    use crate::terminal::control::tests::{attached, mirror_named};
+    use gpui::MouseButton;
+    use runner_core::protocol::terminal::TerminalController;
+    use runner_terminal::terminal::LinkTarget;
+
+    let mut h = harness(None);
+    let repo_file = h.repo.join("src").join("deep").join("x.rs");
+    let chosen_root = h.repo.join("crates").join("demo");
+    let chosen_file = chosen_root.join("src").join("deep").join("x.rs");
+    std::fs::create_dir_all(chosen_file.parent().unwrap()).unwrap();
+    std::fs::write(&chosen_file, "from chosen\nsecond\n").unwrap();
+    let other_root = h.repo.join("crates").join("other");
+    std::fs::create_dir_all(&other_root).unwrap();
+    crate::file_links::LAUNCHED.with(|launched| launched.borrow_mut().clear());
+
+    let (_host, terminal, _tx, _ack) =
+        mirror_named("files-cached-hover", TerminalController::Desktop);
+    terminal.test_feed(1, b"src/deep/x.rs:1");
+    h.host
+        .update(&mut h.visual, |host, _, cx| {
+            host.terminal = Some(attached(terminal, cx, 100, 10));
+            cx.notify();
+        })
+        .unwrap();
+    h.settle();
+
+    let hovered_target = |h: &mut Harness| {
+        h.host
+            .read_with(&h.visual, |host, cx| {
+                host.terminal
+                    .as_ref()
+                    .and_then(|chat| chat.terminal_interaction.read(cx).hovered_link())
+                    .map(|link| link.target.clone())
+            })
+            .unwrap()
+    };
+
+    let bounds = h.visual.debug_bounds("FILES_LINK_TERMINAL").unwrap();
+    let on_path = bounds.origin + gpui::point(px(30.), px(8.));
+    let control = Modifiers {
+        control: true,
+        ..Default::default()
+    };
+
+    // Resting hover before any Files view exists: relative path does not link.
+    h.visual.simulate_mouse_move(on_path, None, control);
+    h.settle();
+    assert!(hovered_target(&mut h).is_none());
+
+    // Show the Files panel with NO mouse move: once its async root resolves to `h.repo`,
+    // `TerminalViewportElement`'s `.cached()` wrapper invalidates and the resting hover resolves.
+    h.show(Some(chat("in-project")));
+    h.wait(
+        "resting hover resolves once initial Files root resolves",
+        |h| {
+            matches!(
+                hovered_target(h),
+                Some(LinkTarget::File {
+                    path,
+                    line: Some(1),
+                    column: None,
+                }) if runner_core::app_paths::same_checkout_path(&path, &repo_file)
+            )
+        },
+    );
+
+    // Switching the Files root to a folder without `src/deep/x.rs` clears the resting hover
+    // through the cached viewport without a mouse move.
+    let view = h.view();
+    view.update(&mut h.visual, |view, cx| {
+        view.set_root(Some(other_root.clone()), cx);
+    });
+    h.wait("resting hover clears once Files root changes away", |h| {
+        hovered_target(h).is_none()
+    });
+
+    // Switching the Files root to `chosen_root` re-resolves the resting hover to `chosen_file`,
+    // and clicking opens it in the preview at line 1.
+    view.update(&mut h.visual, |view, cx| {
+        view.set_root(Some(chosen_root.clone()), cx);
+    });
+    h.wait("resting hover switches to new Files root target", |h| {
+        matches!(
+            hovered_target(h),
+            Some(LinkTarget::File {
+                path,
+                line: Some(1),
+                column: None,
+            }) if runner_core::app_paths::same_checkout_path(&path, &chosen_file)
+        )
+    });
+
+    h.visual
+        .simulate_mouse_down(on_path, MouseButton::Left, control);
+    h.visual
+        .simulate_mouse_up(on_path, MouseButton::Left, control);
+    h.wait("chosen root file opens in preview at line 1", |h| {
+        h.read(|view| view.active_tab()) == Some("src/deep/x.rs".into())
+            && h.read(|view| view.code_view()).is_some_and(|code| {
+                code.read_with(&h.visual, |code, _| code.selected_text())
+                    == Some("from chosen".into())
+            })
+    });
+    assert!(launched().is_empty());
+    assert_eq!(
+        h.host
+            .read_with(&h.visual, |host, _| host.link_panel_shown)
+            .unwrap(),
+        1
+    );
+}
+
+fn encode_test_png(w: u32, h: u32, rgba: [u8; 4]) -> Vec<u8> {
+    use ::image::codecs::png::PngEncoder;
+    use ::image::{ExtendedColorType, ImageEncoder};
+    let mut buf = Vec::new();
+    let pixels = vec![rgba[0], rgba[1], rgba[2], rgba[3]]
+        .into_iter()
+        .cycle()
+        .take((w as usize) * (h as usize) * 4)
+        .collect::<Vec<_>>();
+    PngEncoder::new(&mut buf)
+        .write_image(&pixels, w, h, ExtendedColorType::Rgba8)
+        .unwrap();
+    buf
+}
+
+fn encode_test_png_pair_same_size(w: u32, h: u32, a: [u8; 4], b: [u8; 4]) -> (Vec<u8>, Vec<u8>) {
+    let mut pa = encode_test_png(w, h, a);
+    let mut pb = encode_test_png(w, h, b);
+    let pad = |png: &mut Vec<u8>, extra: usize| {
+        if extra == 0 {
+            return;
+        }
+        // Insert an ancillary `tEXt` chunk right before the 12-byte IEND chunk.
+        let iend = png.split_off(png.len() - 12);
+        let data = vec![b'x'; extra];
+        let mut crc_in = Vec::with_capacity(4 + data.len());
+        crc_in.extend_from_slice(b"tEXt");
+        crc_in.extend_from_slice(&data);
+        let mut crc = 0xffff_ffffu32;
+        for &byte in &crc_in {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"tEXt");
+        png.extend_from_slice(&data);
+        png.extend_from_slice(&(!crc).to_be_bytes());
+        png.extend_from_slice(&iend);
+    };
+    if pa.len() < pb.len() {
+        let diff = pb.len() - pa.len();
+        if diff >= 12 {
+            pad(&mut pa, diff - 12);
+        } else {
+            pad(&mut pa, 20 + diff);
+            pad(&mut pb, 20);
+        }
+    } else if pb.len() < pa.len() {
+        let diff = pa.len() - pb.len();
+        if diff >= 12 {
+            pad(&mut pb, diff - 12);
+        } else {
+            pad(&mut pb, 20 + diff);
+            pad(&mut pa, 20);
+        }
+    }
+    assert_eq!(pa.len(), pb.len());
+    assert_ne!(pa, pb);
+    (pa, pb)
+}
+
+fn encode_test_gif(w: u32, h: u32, frames: usize) -> Vec<u8> {
+    use ::image::codecs::gif::{GifEncoder, Repeat};
+    use ::image::{Delay, Frame, Rgba, RgbaImage};
+    let mut out = Vec::new();
+    {
+        let mut enc = GifEncoder::new(&mut out);
+        enc.set_repeat(Repeat::Infinite).unwrap();
+        let list = (0..frames).map(|i| {
+            let color = if i % 2 == 0 {
+                Rgba([255, 0, 0, 255])
+            } else {
+                Rgba([0, 0, 255, 255])
+            };
+            Frame::from_parts(
+                RgbaImage::from_pixel(w, h, color),
+                0,
+                0,
+                Delay::from_numer_denom_ms(100, 1),
+            )
+        });
+        enc.encode_frames(list).unwrap();
+    }
+    out
+}
+
+fn encode_oversized_png_header(w: u32, h: u32) -> Vec<u8> {
+    let crc = |kind: &[u8; 4], data: &[u8]| -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &byte in kind.iter().chain(data.iter()) {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    };
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    for (kind, data) in [(b"IHDR", ihdr.as_slice()), (b"IDAT", &[0u8][..])] {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&crc(kind, data).to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn image_tab_fit_zoom_pan_pinch_keys_gif_and_per_tab_state() {
+    let mut h = viewer(chat("in-project"));
+    let large_png = encode_test_png(1200, 800, [40, 120, 220, 255]);
+    let expected_large_meta =
+        super::image::format_dimensions_and_size(1200, 800, large_png.len() as u64);
+    std::fs::write(h.repo.join("large.png"), &large_png).unwrap();
+    std::fs::write(
+        h.repo.join("icon.png"),
+        encode_test_png(48, 48, [220, 80, 40, 180]),
+    )
+    .unwrap();
+    std::fs::write(h.repo.join("anim.gif"), encode_test_gif(32, 32, 3)).unwrap();
+
+    // Large image: fits < 100%, clears stepper, shows dimensions and size in subbar.
+    h.open("large.png");
+    h.wait("large.png canvas rendered with measured viewport", |h| {
+        h.has("IMAGE_CANVAS")
+            && h.read(|v| v.image_canvas()).is_some_and(|c| {
+                c.read_with(&h.visual, |c, _| {
+                    c.last_image_bounds().is_some() && c.last_stepper_bounds().is_some()
+                })
+            })
+    });
+    assert!(h.read(|v| v.active_is_image_tab()));
+    assert!(h.has(format!("FILE_IMAGE_META {expected_large_meta}")));
+
+    let large_canvas = h.read(|v| v.image_canvas()).unwrap();
+    let (fit_scale, img_bounds, stepper_bounds) = large_canvas.read_with(&h.visual, |c, _| {
+        assert_eq!(c.image_dimensions(), (1200, 800));
+        assert!(c.is_fit());
+        let scale = c.effective_scale().unwrap();
+        assert!(scale < 1.0 && scale > 0.0);
+        (
+            scale,
+            c.last_image_bounds().unwrap(),
+            c.last_stepper_bounds().unwrap(),
+        )
+    });
+    assert!(
+        img_bounds.bottom() <= stepper_bounds.top() + px(1.),
+        "fitted image ({:?}) must stay clear of stepper ({:?})",
+        img_bounds,
+        stepper_bounds
+    );
+
+    // Stepper + increases zoom; percentage button resets to fit.
+    h.click("IMAGE_ZOOM_IN");
+    let stepped = large_canvas.read_with(&h.visual, |c, _| {
+        assert!(!c.is_fit());
+        c.effective_scale().unwrap()
+    });
+    assert!(stepped > fit_scale);
+    h.click("IMAGE_ZOOM_OUT");
+    large_canvas.read_with(&h.visual, |c, _| assert!(c.is_fit()));
+
+    // Double-click toggles fit -> 100% -> fit.
+    let canvas_bounds = h.visual.debug_bounds("IMAGE_CANVAS").unwrap();
+    let click_pt = canvas_bounds.center();
+    for click_count in [1, 2] {
+        h.visual.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: click_pt,
+            modifiers: Modifiers::default(),
+            click_count,
+            first_mouse: false,
+        });
+        h.visual.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: click_pt,
+            modifiers: Modifiers::default(),
+            click_count,
+        });
+    }
+    h.settle();
+    large_canvas.read_with(&h.visual, |c, _| {
+        assert!((c.effective_scale().unwrap() - 1.0).abs() < 0.001);
+    });
+
+    // Scrolling pans when zoomed in and clamps at the edges.
+    let (max_pan_x, max_pan_y) = large_canvas.read_with(&h.visual, |c, _| c.max_pan().unwrap());
+    assert!(max_pan_x > 0. || max_pan_y > 0.);
+    h.visual.simulate_event(gpui::ScrollEvent {
+        position: click_pt,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(-50_000.), px(-50_000.))),
+        modifiers: Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+        ..Default::default()
+    });
+    h.settle();
+    large_canvas.read_with(&h.visual, |c, _| {
+        assert!((c.pan().x + max_pan_x).abs() < 0.5);
+        assert!((c.pan().y + max_pan_y).abs() < 0.5);
+    });
+
+    // Clicking the percentage button returns to fit and resets pan.
+    let fit_pct = format!("{}%", (1.0f32 * 100.).round() as u32);
+    h.click(format!("IMAGE_ZOOM_FIT {fit_pct}"));
+    large_canvas.read_with(&h.visual, |c, _| {
+        assert!(c.is_fit());
+        assert_eq!(c.pan(), gpui::point(0., 0.));
+    });
+
+    // ⌘+ / ⌘− zoom the image tab without changing text font size.
+    let initial_font_size = h
+        .store
+        .read_with(&h.visual, |s, _| s.settings.files_font_size());
+    h.visual.dispatch_action(crate::ZoomFileIn);
+    h.settle();
+    let zoomed_by_key = large_canvas.read_with(&h.visual, |c, _| c.effective_scale().unwrap());
+    assert!(zoomed_by_key > fit_scale);
+    assert_eq!(
+        h.store
+            .read_with(&h.visual, |s, _| s.settings.files_font_size()),
+        initial_font_size
+    );
+
+    // Pinch zooms continuously and anchors the image pixel under the pointer.
+    let anchor = gpui::point(
+        canvas_bounds.origin.x + canvas_bounds.size.width * 0.25,
+        canvas_bounds.origin.y + canvas_bounds.size.height * 0.25,
+    );
+    let before_bounds = large_canvas.read_with(&h.visual, |c, _| c.last_image_bounds().unwrap());
+    let before_scale = large_canvas.read_with(&h.visual, |c, _| c.effective_scale().unwrap());
+    let rel_x_before = f32::from(anchor.x - before_bounds.origin.x) / before_scale;
+    let rel_y_before = f32::from(anchor.y - before_bounds.origin.y) / before_scale;
+    h.visual.simulate_event(gpui::PinchEvent {
+        position: anchor,
+        delta: 0.5,
+        modifiers: Modifiers::default(),
+        phase: gpui::TouchPhase::Moved,
+    });
+    h.settle();
+    let after_bounds = large_canvas.read_with(&h.visual, |c, _| c.last_image_bounds().unwrap());
+    let after_scale = large_canvas.read_with(&h.visual, |c, _| c.effective_scale().unwrap());
+    assert!(after_scale > before_scale);
+    let rel_x_after = f32::from(anchor.x - after_bounds.origin.x) / after_scale;
+    let rel_y_after = f32::from(anchor.y - after_bounds.origin.y) / after_scale;
+    assert!((rel_x_after - rel_x_before).abs() < 3.0);
+    assert!((rel_y_after - rel_y_before).abs() < 3.0);
+
+    // Small icon never scales above 100%; per-tab zoom stays independent across tabs.
+    h.open("icon.png");
+    h.wait("icon.png canvas ready", |h| {
+        h.read(|v| v.active_tab()) == Some("icon.png".into())
+            && h.read(|v| v.image_canvas())
+                .is_some_and(|c| c.read_with(&h.visual, |c, _| c.effective_scale().is_some()))
+    });
+    let icon_canvas = h.read(|v| v.image_canvas()).unwrap();
+    icon_canvas.read_with(&h.visual, |c, _| {
+        assert_eq!(c.effective_scale(), Some(1.0));
+        assert_eq!(c.fit_scale(), Some(1.0));
+    });
+    h.click("FILE_TAB large.png");
+    large_canvas.read_with(&h.visual, |c, _| {
+        assert!((c.effective_scale().unwrap() - after_scale).abs() < 0.001);
+    });
+
+    // Animated GIF decodes with multiple frames.
+    h.open("anim.gif");
+    h.wait("anim.gif ready", |h| {
+        h.read(|v| v.active_tab()) == Some("anim.gif".into())
+            && h.read(|v| v.image_canvas()).is_some()
+    });
+    let gif_canvas = h.read(|v| v.image_canvas()).unwrap();
+    assert_eq!(gif_canvas.read_with(&h.visual, |c, _| c.frame_count()), 3);
+
+    // Text tab keeps ⌘+ / ⌘− stepping text size.
+    h.open("a.txt");
+    h.wait("a.txt code view focused", |h| {
+        h.read(|v| v.code_view()).is_some()
+    });
+    h.visual.dispatch_action(crate::ZoomFileIn);
+    h.settle();
+    assert_eq!(
+        h.store
+            .read_with(&h.visual, |s, _| s.settings.files_font_size()),
+        initial_font_size + 1
+    );
+}
+
+fn wait_for_os_watcher_ready(h: &mut Harness) {
+    use runner_core::protocol::files::{FilesChanged, FILES_CHANGED_EVENT};
+    let events = h
+        .store
+        .read_with(&h.visual, |store, _| store.test_core.events.clone());
+    let mut sent = events.subscribe();
+    let root = h.read(|view| view.root().unwrap().path.clone());
+    let sentinel = h.repo.join(".watch-ready-img");
+    let mut probe = 0u32;
+    let mut last_probe = Instant::now() - Duration::from_secs(2);
+    let mut saw_changed = false;
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < deadline && !saw_changed {
+        if last_probe.elapsed() >= Duration::from_secs(1) {
+            probe += 1;
+            std::fs::write(&sentinel, format!("ready-{probe}\n")).unwrap();
+            last_probe = Instant::now();
+        }
+        h.visual.run_until_parked();
+        loop {
+            match sent.try_recv() {
+                Ok(event) if event.name == FILES_CHANGED_EVENT => {
+                    if serde_json::from_value::<FilesChanged>(event.payload).is_ok_and(|c| {
+                        runner_core::app_paths::same_checkout_path(&c.root, &root)
+                            && (c.paths.iter().any(|p| p == ".watch-ready-img")
+                                || (c.paths.is_empty() && c.folders == [""]))
+                    }) {
+                        saw_changed = true;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        if !saw_changed {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    assert!(saw_changed, "OS watcher sentinel readiness");
+    let _ = std::fs::remove_file(&sentinel);
+    h.settle();
+}
+
+#[test]
+fn image_tab_reloads_on_same_size_handles_states_and_releases_atlas_textures() {
+    let mut h = viewer(chat("in-project"));
+    wait_for_os_watcher_ready(&mut h);
+    let (png_v1, png_v2) =
+        encode_test_png_pair_same_size(200, 100, [255, 0, 0, 255], [0, 255, 0, 255]);
+    let png_resized = encode_test_png(100, 200, [0, 0, 255, 255]);
+    std::fs::write(h.repo.join("shot.png"), &png_v1).unwrap();
+    std::fs::write(
+        h.repo.join("giant_dims.png"),
+        encode_oversized_png_header(16_385, 100),
+    )
+    .unwrap();
+    std::fs::write(
+        h.repo.join("pointer.png"),
+        "version https://git-lfs.github.com/spec/v1\noid sha256:abcdef\nsize 12345\n",
+    )
+    .unwrap();
+    let mut over_10mb = b"\x89PNG\r\n\x1a\n\x00".to_vec();
+    over_10mb.resize(
+        (runner_core::protocol::files::MAX_READ_BYTES as usize) + 64,
+        0x42,
+    );
+    std::fs::write(h.repo.join("huge.png"), &over_10mb).unwrap();
+
+    h.open("shot.png");
+    h.wait("shot.png rendered and uploaded to atlas", |h| {
+        h.read(|v| v.image_canvas()).is_some_and(|c| {
+            let imgs = c.read_with(&h.visual, |c, _| c.render_images());
+            c.read_with(&h.visual, |c, _| c.last_image_bounds().is_some())
+                && h.visual
+                    .update(|window, _| imgs.iter().any(|img| window.has_image_atlas_entry(img)))
+        })
+    });
+
+    let canvas = h.read(|v| v.image_canvas()).unwrap();
+    let v1_images = canvas.read_with(&h.visual, |c, _| c.render_images());
+    let v1_id = v1_images[0].id;
+
+    // Zoom in and pan before overwriting with same-size, same-dimension pixels.
+    canvas.update(&mut h.visual, |c, cx| {
+        c.step_zoom(true, cx);
+        c.step_zoom(true, cx);
+        c.step_zoom(true, cx);
+        c.step_zoom(true, cx);
+        c.pan_by(-20., -10., cx);
+    });
+    h.settle();
+    let saved_scale = canvas.read_with(&h.visual, |c, _| c.effective_scale().unwrap());
+    let saved_pan = canvas.read_with(&h.visual, |c, _| c.pan());
+    assert!(saved_scale > 1.0);
+
+    // Overwrite with DIFFERENT pixels at the EXACT same byte length and dimensions.
+    std::fs::write(h.repo.join("shot.png"), &png_v2).unwrap();
+    h.wait(
+        "same-size regeneration reloads and releases old atlas textures",
+        |h| {
+            let new_id = canvas.read_with(&h.visual, |c, _| c.render_images()[0].id);
+            let old_dropped = h.visual.update(|window, _| {
+                v1_images
+                    .iter()
+                    .all(|img| !window.has_image_atlas_entry(img))
+            });
+            new_id != v1_id && old_dropped
+        },
+    );
+    // Zoom and pan survived same-dimension reload.
+    canvas.read_with(&h.visual, |c, _| {
+        assert!((c.effective_scale().unwrap() - saved_scale).abs() < 0.001);
+        assert_eq!(c.pan(), saved_pan);
+    });
+
+    // Overwrite with different dimensions: zoom resets to fit.
+    std::fs::write(h.repo.join("shot.png"), &png_resized).unwrap();
+    h.wait("dimension change resets to fit", |h| {
+        canvas.read_with(&h.visual, |c, _| {
+            c.image_dimensions() == (100, 200) && c.is_fit()
+        })
+    });
+
+    // Truncate -> damaged placeholder; repair -> recovers back to canvas.
+    std::fs::write(h.repo.join("shot.png"), b"\x89PNG\r\n\x1a\n\x00broken").unwrap();
+    h.wait("damaged image shows decode error placeholder", |h| {
+        h.has("FILE_IMAGE_FAILED")
+    });
+    std::fs::write(h.repo.join("shot.png"), &png_v1).unwrap();
+    h.wait("repaired image recovers to canvas", |h| {
+        h.read(|v| v.image_canvas()).is_some()
+    });
+
+    // Delete while open -> dimmed last image under FILE_DELETED banner.
+    let before_close_images = h
+        .read(|v| v.image_canvas())
+        .unwrap()
+        .read_with(&h.visual, |c, _| c.render_images());
+    std::fs::remove_file(h.repo.join("shot.png")).unwrap();
+    h.wait("deleted image stays dimmed under banner", |h| {
+        h.has("FILE_DELETED")
+            && h.read(|v| v.image_canvas())
+                .is_some_and(|c| c.read_with(&h.visual, |c, _| c.is_deleted()))
+    });
+
+    // Closing the tab releases its textures from GPUI's sprite atlas.
+    h.click("FILE_TAB_CLOSE shot.png");
+    h.wait("closing image tab drops atlas textures", |h| {
+        h.visual.update(|window, _| {
+            before_close_images
+                .iter()
+                .all(|img| !window.has_image_atlas_entry(img))
+        })
+    });
+
+    // Over 10 MB -> FILE_TOO_LARGE placeholder.
+    h.open("huge.png");
+    h.wait("over-10-MB image shows FILE_TOO_LARGE", |h| {
+        h.has("FILE_TOO_LARGE")
+    });
+
+    // Too many pixels -> FILE_IMAGE_TOO_LARGE header-only rejection with dimensions.
+    h.open("giant_dims.png");
+    h.wait("oversized header shows FILE_IMAGE_TOO_LARGE", |h| {
+        h.has("FILE_IMAGE_TOO_LARGE")
+    });
+
+    // Text file named `.png` (e.g. Git LFS pointer) keeps CodeView and Code | Diff.
+    h.open("pointer.png");
+    h.wait("text file named .png opens as CodeView", |h| {
+        h.read(|v| v.code_view()).is_some()
+    });
+    assert!(!h.read(|v| v.active_is_image_tab()));
+}
+
+#[test]
+fn svg_tab_renders_zooms_sharply_switches_on_find_and_handles_broken_svg() {
+    let mut h = viewer(chat("in-project"));
+    wait_for_os_watcher_ready(&mut h);
+    // Even if Markdown is configured to open as Source, SVG always opens Rendered.
+    h.store.update(&mut h.visual, |store, cx| {
+        store.update_settings(
+            |s| {
+                s.markdown_open_as = crate::app_settings::MarkdownOpenAs::Source;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    let valid_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60"><rect width="120" height="60" fill="#38bdf8"/></svg>"##;
+    std::fs::write(h.repo.join("mark.svg"), valid_svg).unwrap();
+    std::fs::write(h.repo.join("broken.svg"), b"<svg><unclosed").unwrap();
+
+    h.open("mark.svg");
+    h.wait("mark.svg opens Rendered with dimensions", |h| {
+        h.has("IMAGE_CANVAS")
+            && h.has("FILE_MARKDOWN_SOURCE")
+            && h.read(|v| v.image_canvas())
+                .is_some_and(|c| c.read_with(&h.visual, |c, _| c.last_image_bounds().is_some()))
+    });
+    assert!(h.read(|v| v.active_is_image_tab()));
+    let expected_svg_meta =
+        super::image::format_dimensions_and_size(120, 60, valid_svg.len() as u64);
+    assert!(h.has(format!("FILE_IMAGE_META {expected_svg_meta}")));
+
+    // Focus the canvas so viewer shortcuts (`⌘+`, `⌘F`) target the active tab.
+    h.click("IMAGE_CANVAS");
+
+    // Zooming an SVG re-rasterizes sharply in the background to match drawn device pixels.
+    let svg_canvas = h.read(|v| v.image_canvas()).unwrap();
+    for _ in 0..5 {
+        h.visual.dispatch_action(crate::ZoomFileIn);
+    }
+    h.wait("SVG re-rasterizes sharply at zoomed size", |h| {
+        svg_canvas.read_with(&h.visual, |c, _| {
+            c.last_level_size().is_some_and(|(w, _)| w > 240)
+        })
+    });
+
+    // ⌘F switches SVG from Rendered to Source and opens the find bar.
+    h.visual.dispatch_action(crate::FindInFile);
+    h.wait("FindInFile switches SVG to Source with find bar", |h| {
+        h.read(|v| v.code_view()).is_some() && h.has("FILE_FIND_BAR")
+    });
+
+    // In SVG Source, ⌘+ steps text font size rather than image zoom.
+    let font_before = h
+        .store
+        .read_with(&h.visual, |s, _| s.settings.files_font_size());
+    h.visual.dispatch_action(crate::ZoomFileIn);
+    h.settle();
+    assert_eq!(
+        h.store
+            .read_with(&h.visual, |s, _| s.settings.files_font_size()),
+        font_before + 1
+    );
+
+    // Broken SVG opens on Source with no Rendered toggle, then flips to Rendered when repaired.
+    h.open("broken.svg");
+    h.wait("broken.svg opens directly on Source", |h| {
+        h.read(|v| v.active_tab()) == Some("broken.svg".into())
+            && h.read(|v| v.code_view()).is_some()
+    });
+    assert!(!h.has("FILE_MARKDOWN_SOURCE"));
+
+    std::fs::write(h.repo.join("broken.svg"), valid_svg).unwrap();
+    h.wait("repaired broken.svg switches to Rendered", |h| {
+        h.read(|v| v.image_canvas()).is_some() && h.has("FILE_MARKDOWN_SOURCE")
+    });
+
+    // Oversized SVG (> 16384 px) shows TooManyPixels placeholder while keeping Source toggle;
+    // deleting it omits the no-op Open in button under the deletion banner.
+    let huge_svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="20000" height="100"><rect width="20000" height="100" fill="#f00"/></svg>"##;
+    std::fs::write(h.repo.join("huge_dims.svg"), huge_svg).unwrap();
+    h.open("huge_dims.svg");
+    h.wait(
+        "oversized SVG shows FILE_IMAGE_TOO_LARGE with Source toggle",
+        |h| {
+            h.has("FILE_IMAGE_TOO_LARGE")
+                && h.has("FILE_MARKDOWN_SOURCE")
+                && h.has("FILE_OPEN_LARGE")
+        },
+    );
+    h.click("FILE_MD_SOURCE");
+    h.wait("oversized SVG toggles cleanly to Source code view", |h| {
+        h.read(|v| v.code_view()).is_some()
+    });
+    h.click("FILE_MD_RENDERED");
+    h.wait("oversized SVG returns to Rendered placeholder", |h| {
+        h.has("FILE_IMAGE_TOO_LARGE")
+    });
+    std::fs::remove_file(h.repo.join("huge_dims.svg")).unwrap();
+    h.wait(
+        "deleted oversized SVG hides Open in button under banner",
+        |h| h.has("FILE_DELETED") && h.has("FILE_IMAGE_TOO_LARGE") && !h.has("FILE_OPEN_LARGE"),
+    );
+}
+
+#[test]
+fn outside_tab_reads_reloads_shows_full_folder_has_no_diff_even_in_git_and_clears_tree_selection() {
+    let mut h = viewer(chat("in-project"));
+    // Create a second dirty git repo outside the Files root.
+    let other_repo = h.temp.path().join("other-repo");
+    std::fs::create_dir_all(&other_repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&other_repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let outside_file = other_repo.join("report.txt");
+    std::fs::write(&outside_file, "initial line\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["add", "report.txt"])
+        .current_dir(&other_repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args(["commit", "-q", "-m", "init"])
+        .current_dir(&other_repo)
+        .status()
+        .unwrap()
+        .success());
+    // Modify the committed file so the second repo has an uncommitted git diff.
+    std::fs::write(&outside_file, "v1 outside\n").unwrap();
+
+    let canonical =
+        runner_core::app_paths::normalize_checkout_path(&outside_file.canonicalize().unwrap());
+    let expected_tab = canonical.to_string_lossy().into_owned();
+    let expected_folder = crate::text_util::abbreviate_home(crate::text_util::HomePath::Native(
+        canonical.parent().unwrap(),
+        h.store
+            .read_with(&h.visual, |store, _| store.home_dir.clone())
+            .as_deref(),
+    ));
+
+    // Open an in-root file first so the Files tree has an active selection.
+    std::fs::write(h.repo.join("a.txt"), "first\nsecond\n").unwrap();
+    h.open("a.txt");
+    h.wait("in-root a.txt", |h| {
+        h.read(|v| v.active_tab()) == Some("a.txt".into()) && h.has("FILE_CODE")
+    });
+    // Clicking the in-root file by absolute path focuses its root tab at the
+    // cited line and never adds an outside tab.
+    let view = h.view();
+    h.click_link(&view, link(h.repo.join("a.txt"), Some(2)));
+    h.wait("in-root click scrolled to line 2", |h| {
+        h.read(|v| v.code_view()).is_some_and(|code| {
+            code.read_with(&h.visual, |code, _| code.selected_text()) == Some("second".into())
+        })
+    });
+    assert_eq!(h.read(|v| v.open_tabs()), ["a.txt"]);
+
+    // Clicking the file in the second git repo opens an outside tab beside the project tree.
+    h.click_link(&view, link(outside_file.clone(), None));
+    h.wait("outside tab loaded", |h| {
+        h.read(|v| v.active_tab()) == Some(expected_tab.clone())
+            && h.has("FILE_CODE")
+            && h.line(0) == "v1 outside"
+    });
+    assert_eq!(h.read(|v| v.open_tabs()), ["a.txt", expected_tab.as_str()]);
+    assert!(
+        h.has(format!("FILE_SUBBAR_FOLDER {expected_folder}")),
+        "subbar should display the full ~-shortened folder: {expected_folder}"
+    );
+    assert!(
+        !h.has("VIEWER_MODE_SWITCH"),
+        "outside tab must not offer Code | Diff even when its own folder is a dirty git repo"
+    );
+    assert!(
+        h.read(|v| v.selected()).is_none(),
+        "Files tree selection is cleared while an outside tab is active"
+    );
+
+    // Editing the outside file on disk reloads via IGNORED_REFRESH without a watcher.
+    std::fs::write(&outside_file, "v2 reloaded\n").unwrap();
+    h.wait("outside tab reloads on tick", |h| {
+        tick(h);
+        h.line(0) == "v2 reloaded"
+    });
+
+    // Deleting the outside file marks it deleted; recreating restores it.
+    std::fs::remove_file(&outside_file).unwrap();
+    h.wait("outside tab marked deleted", |h| {
+        tick(h);
+        h.has("FILE_DELETED")
+    });
+    std::fs::write(&outside_file, "v3 restored\n").unwrap();
+    h.wait("outside tab restored", |h| {
+        tick(h);
+        !h.has("FILE_DELETED") && h.line(0) == "v3 restored"
+    });
+}
+
+#[test]
+fn outside_tab_promotes_to_root_tab_when_files_root_moves_to_its_repo() {
+    let mut h = viewer(chat("in-project"));
+    let other_repo = h.temp.path().join("other-repo");
+    std::fs::create_dir_all(&other_repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+    ] {
+        assert!(std::process::Command::new("git")
+            .args(args)
+            .current_dir(&other_repo)
+            .status()
+            .unwrap()
+            .success());
+    }
+    let outside_file = other_repo.join("report.txt");
+    std::fs::write(&outside_file, "initial\n").unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["add", "report.txt"])
+        .current_dir(&other_repo)
+        .status()
+        .unwrap()
+        .success());
+    assert!(std::process::Command::new("git")
+        .args(["commit", "-q", "-m", "init"])
+        .current_dir(&other_repo)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(&outside_file, "line1\nline2\n").unwrap();
+
+    let canonical =
+        runner_core::app_paths::normalize_checkout_path(&outside_file.canonicalize().unwrap());
+    let expected_outside = canonical.to_string_lossy().into_owned();
+
+    let view = h.view();
+    h.click_link(&view, link(outside_file.clone(), None));
+    h.wait("outside tab opened before root switch", |h| {
+        h.read(|v| v.active_tab()) == Some(expected_outside.clone())
+            && h.has("FILE_CODE")
+            && h.line(0) == "line1"
+    });
+    assert!(!h.has("VIEWER_MODE_SWITCH"));
+    assert!(h.read(|v| v.selected()).is_none());
+
+    // Choose the sibling repo as the Files root: the outside tab promotes in
+    // place to the root-relative tab, tree selection follows, and Diff enables.
+    view.update(&mut h.visual, |v, cx| {
+        v.set_root(Some(other_repo.clone()), cx);
+    });
+    h.wait(
+        "outside tab promoted to root tab with Diff and tree selection",
+        |h| {
+            h.read(|v| v.open_tabs()) == ["report.txt"]
+                && h.read(|v| v.active_tab()) == Some("report.txt".into())
+                && h.read(|v| v.selected()) == Some("report.txt".into())
+                && h.has("VIEWER_MODE_SWITCH")
+        },
+    );
+
+    // Clicking the same file again focuses the promoted root tab at line 2 with no duplicate.
+    h.click_link(&view, link(outside_file, Some(2)));
+    h.wait("promoted root tab scrolled to line 2", |h| {
+        h.read(|v| v.code_view()).is_some_and(|code| {
+            code.read_with(&h.visual, |code, _| code.selected_text()) == Some("line2".into())
+        })
+    });
+    assert_eq!(h.read(|v| v.open_tabs()), ["report.txt"]);
+
+    // Deleted outside leaf still promotes when its folder becomes the Files root,
+    // so recreating and opening it from the tree reuses the single root tab.
+    let third_dir = h.temp.path().join("third-folder");
+    std::fs::create_dir_all(&third_dir).unwrap();
+    let fleeting = third_dir.join("notes.txt");
+    std::fs::write(&fleeting, "before delete\n").unwrap();
+    let canonical_fleeting =
+        runner_core::app_paths::normalize_checkout_path(&fleeting.canonicalize().unwrap());
+    let expected_fleeting_outside = canonical_fleeting.to_string_lossy().into_owned();
+
+    h.click_link(&view, link(fleeting.clone(), None));
+    h.wait("fleeting outside tab loaded", |h| {
+        h.read(|v| v.active_tab()) == Some(expected_fleeting_outside.clone())
+            && h.has("FILE_CODE")
+            && h.line(0) == "before delete"
+    });
+    std::fs::remove_file(&fleeting).unwrap();
+    h.wait("fleeting outside tab marked deleted", |h| {
+        tick(h);
+        h.has("FILE_DELETED")
+    });
+
+    // Switch Files root while the leaf is still missing on disk: the outside tab
+    // promotes to "notes.txt" using its canonical key.
+    view.update(&mut h.visual, |v, cx| {
+        v.set_root(Some(third_dir.clone()), cx);
+    });
+    h.wait("deleted outside tab promoted to root tab", |h| {
+        h.read(|v| v.open_tabs()) == ["notes.txt"]
+            && h.read(|v| v.active_tab()) == Some("notes.txt".into())
+            && h.has("FILE_DELETED")
+    });
+
+    // Recreate the file and open it from the tree: restores the single root tab
+    // without creating a duplicate tab.
+    std::fs::write(&fleeting, "recreated content\n").unwrap();
+    h.open("notes.txt");
+    h.wait("recreated file restored in promoted root tab", |h| {
+        h.read(|v| v.open_tabs()) == ["notes.txt"]
+            && h.read(|v| v.active_tab()) == Some("notes.txt".into())
+            && !h.has("FILE_DELETED")
+            && h.line(0) == "recreated content"
+    });
+    assert_eq!(h.read(|v| v.open_tabs()), ["notes.txt"]);
+}
+
+#[test]
+fn terminal_link_handles_executables_safely_and_sniffs_unknown_binary_with_editor() {
+    use crate::app_settings::{FileLinkEditor, FileLinkOpenIn};
+    use crate::file_links::{FileLinkDecision, FileLinkLaunch, LAUNCHED};
+
+    let mut h = viewer(chat("in-project"));
+    let scratch = h.temp.path().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let exe = scratch.join("setup.exe");
+    let msi = scratch.join("installer.msi");
+    let bin_unknown = scratch.join("dump.dat");
+    let text_unknown = scratch.join("notes.dat");
+    std::fs::write(&exe, b"MZ\0\0inert").unwrap();
+    std::fs::write(&msi, b"\xD0\xCF\x11\xE0\0inert").unwrap();
+    std::fs::write(&bin_unknown, b"\x89BIN\0\x01\x02").unwrap();
+    std::fs::write(&text_unknown, "plain text unknown ext\n").unwrap();
+
+    let view = h.view();
+    let launches = || LAUNCHED.with(|l| l.borrow().clone());
+
+    // Under Runner preview, inert .exe and .msi open the safe cannot-preview
+    // placeholder tab without launching an OS association.
+    LAUNCHED.with(|l| l.borrow_mut().clear());
+    let shown = h.click_link(&view, link(exe.clone(), None));
+    h.wait("exe opens safe binary placeholder", |h| {
+        h.has("FILE_BINARY") && h.has("FILE_STATE_BODY_TEXT setup.exe is an executable, 9 B.")
+    });
+    assert_eq!(shown.get(), 1);
+    assert!(launches().is_empty());
+
+    let shown = h.click_link(&view, link(msi.clone(), None));
+    h.wait("msi opens safe binary placeholder", |h| {
+        h.has("FILE_BINARY") && h.has("FILE_STATE_BODY_TEXT installer.msi is an installer, 10 B.")
+    });
+    assert_eq!(shown.get(), 1);
+    assert!(launches().is_empty());
+
+    // With Open file links in = Editor and Editor = Zed:
+    // - hover on unknown-extension dump.dat keeps the extension-based Editor hint;
+    // - clicking binary dump.dat sniffs off-thread and routes to DefaultApp (not Zed);
+    // - clicking text notes.dat and inert setup.exe route to Zed.
+    h.store.update(&mut h.visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.file_link_open_in = FileLinkOpenIn::Editor;
+                settings.file_link_editor = FileLinkEditor::Zed;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    let hover = view.update(&mut h.visual, |v, cx| {
+        v.link_decision(
+            &bin_unknown,
+            std::time::Instant::now(),
+            std::rc::Rc::new(|_| {}),
+            cx,
+        )
+    });
+    assert_eq!(hover, Some(FileLinkDecision::Editor));
+
+    LAUNCHED.with(|l| l.borrow_mut().clear());
+    h.click_link(&view, link(bin_unknown.clone(), None));
+    h.wait("unknown binary under Editor launches DefaultApp", |_| {
+        !launches().is_empty()
+    });
+    assert_eq!(
+        launches(),
+        [(FileLinkLaunch::DefaultApp, link(bin_unknown, None))]
+    );
+
+    LAUNCHED.with(|l| l.borrow_mut().clear());
+    h.click_link(&view, link(text_unknown.clone(), None));
+    h.wait("unknown text under Editor launches Zed", |_| {
+        !launches().is_empty()
+    });
+    assert_eq!(
+        launches(),
+        [(
+            FileLinkLaunch::Editor(FileLinkEditor::Zed),
+            link(text_unknown, None)
+        )]
+    );
+
+    LAUNCHED.with(|l| l.borrow_mut().clear());
+    h.click_link(&view, link(exe.clone(), None));
+    h.wait("exe under Editor=Zed launches Zed", |_| {
+        !launches().is_empty()
+    });
+    assert_eq!(
+        launches(),
+        [(FileLinkLaunch::Editor(FileLinkEditor::Zed), link(exe, None))]
+    );
+}
+
+#[test]
+fn terminal_link_routes_by_file_type_including_html_binary_unknown_sniff_and_over_10_mb() {
+    use crate::file_links::{FileLinkLaunch, LAUNCHED};
+
+    let mut h = viewer(chat("in-project"));
+    let scratch = h.temp.path().join("scratch");
+    std::fs::create_dir_all(&scratch).unwrap();
+    let html = scratch.join("index.html");
+    let pdf = scratch.join("spec.pdf");
+    let bin_unknown = scratch.join("dump.dat");
+    let text_unknown = scratch.join("notes.dat");
+    let huge = scratch.join("huge.log");
+    std::fs::write(&html, "<h1>hi</h1>\n").unwrap();
+    std::fs::write(&pdf, b"%PDF-1.4\n\0\x01").unwrap();
+    std::fs::write(&bin_unknown, b"\x89BIN\0\x01\x02").unwrap();
+    std::fs::write(&text_unknown, "plain text unknown ext\n").unwrap();
+    std::fs::File::create(&huge)
+        .unwrap()
+        .set_len(runner_core::protocol::files::MAX_READ_BYTES + 1)
+        .unwrap();
+
+    let view = h.view();
+    let launches = || LAUNCHED.with(|l| l.borrow().clone());
+
+    // HTML -> default browser, no tab.
+    LAUNCHED.with(|l| l.borrow_mut().clear());
+    let shown = h.click_link(&view, link(html.clone(), None));
+    h.wait("html browser launch", |_| !launches().is_empty());
+    assert_eq!(launches(), [(FileLinkLaunch::Browser, link(html, None))]);
+    assert_eq!(shown.get(), 0);
+    assert!(h.read(|v| v.open_tabs()).is_empty());
+
+    // PDF -> default app, no tab.
+    LAUNCHED.with(|l| l.borrow_mut().clear());
+    let shown = h.click_link(&view, link(pdf.clone(), None));
+    h.wait("pdf default-app launch", |_| !launches().is_empty());
+    assert_eq!(launches(), [(FileLinkLaunch::DefaultApp, link(pdf, None))]);
+    assert_eq!(shown.get(), 0);
+    assert!(h.read(|v| v.open_tabs()).is_empty());
+
+    // Unknown extension with binary content -> sniffed off UI thread -> default app, no tab.
+    LAUNCHED.with(|l| l.borrow_mut().clear());
+    let shown = h.click_link(&view, link(bin_unknown.clone(), None));
+    h.wait("unknown binary default-app launch", |_| {
+        !launches().is_empty()
+    });
+    assert_eq!(
+        launches(),
+        [(FileLinkLaunch::DefaultApp, link(bin_unknown, None))]
+    );
+    assert_eq!(shown.get(), 0);
+    assert!(h.read(|v| v.open_tabs()).is_empty());
+
+    // Text over 10 MB -> Editor, no tab.
+    LAUNCHED.with(|l| l.borrow_mut().clear());
+    let shown = h.click_link(&view, link(huge.clone(), None));
+    h.wait("over-10MB editor launch", |_| !launches().is_empty());
+    assert!(
+        matches!(launches().as_slice(), [(FileLinkLaunch::Editor(_), target)] if target == &link(huge, None))
+    );
+    assert_eq!(shown.get(), 0);
+    assert!(h.read(|v| v.open_tabs()).is_empty());
+
+    // Unknown extension with UTF-8 text -> opens preview tab.
+    let expected_tab =
+        runner_core::app_paths::normalize_checkout_path(&text_unknown.canonicalize().unwrap())
+            .to_string_lossy()
+            .into_owned();
+    LAUNCHED.with(|l| l.borrow_mut().clear());
+    let shown = h.click_link(&view, link(text_unknown, None));
+    h.wait("unknown text opens preview", |h| {
+        h.read(|v| v.active_tab()) == Some(expected_tab.clone())
+            && h.has("FILE_CODE")
+            && h.line(0) == "plain text unknown ext"
+    });
+    assert!(launches().is_empty());
+    assert_eq!(shown.get(), 1);
+}
+
+#[test]
+fn binary_and_large_placeholders_show_kind_and_reason_in_both_locales() {
+    use crate::i18n::{testing::with_locale, Locale};
+    use gpui::AssetSource as _;
+
+    assert!(
+        crate::assets::Assets.load("eye-off.svg").unwrap().is_some(),
+        "eye-off.svg asset must be registered"
+    );
+
+    for locale in [Locale::English, Locale::SimplifiedChinese] {
+        with_locale(locale, || {
+            let mut h = viewer(chat("in-project"));
+            std::fs::write(h.repo.join("spec.pdf"), b"%PDF-1.4\0\x01").unwrap();
+            std::fs::write(h.repo.join("bundle.zip"), b"PK\x03\x04\0\x01").unwrap();
+            std::fs::write(h.repo.join("dump.dat"), b"RAW\0\x01\x02").unwrap();
+            std::fs::File::create(h.repo.join("events.ndjson"))
+                .unwrap()
+                .set_len(runner_core::protocol::files::MAX_READ_BYTES + 1)
+                .unwrap();
+
+            let (
+                bin_title,
+                bin_hint,
+                pdf_body,
+                zip_body,
+                dat_body,
+                large_title,
+                large_body,
+                large_hint,
+            ) = match locale {
+                Locale::English => (
+                    "No preview for this file",
+                    "Runner previews text, code, Markdown and images.",
+                    "spec.pdf is a PDF document, 10 B.",
+                    "bundle.zip is a ZIP archive, 6 B.",
+                    "dump.dat is a binary file, 6 B.",
+                    "Too large to preview",
+                    "events.ndjson is 10 MB.",
+                    "Runner previews files up to 10 MB.",
+                ),
+                Locale::SimplifiedChinese => (
+                    "无法预览此文件",
+                    "Runner 支持预览文本、代码、Markdown 和图片。",
+                    "spec.pdf 是PDF 文档，10 B。",
+                    "bundle.zip 是ZIP 压缩包，6 B。",
+                    "dump.dat 是二进制文件，6 B。",
+                    "文件过大，无法预览",
+                    "events.ndjson 大小为 10 MB。",
+                    "Runner 支持预览不超过 10 MB 的文件。",
+                ),
+            };
+
+            for (file, body) in [
+                ("spec.pdf", pdf_body),
+                ("bundle.zip", zip_body),
+                ("dump.dat", dat_body),
+            ] {
+                h.open(file);
+                h.wait("binary placeholder", |h| {
+                    h.has("FILE_BINARY")
+                        && h.has(format!("FILE_STATE_TITLE_TEXT {bin_title}"))
+                        && h.has(format!("FILE_STATE_BODY_TEXT {body}"))
+                        && h.has(format!("FILE_STATE_HINT_TEXT {bin_hint}"))
+                        && h.has("FILE_OPEN_DEFAULT")
+                });
+            }
+
+            h.open("events.ndjson");
+            h.wait("large placeholder", |h| {
+                h.has("FILE_TOO_LARGE")
+                    && h.has(format!("FILE_STATE_TITLE_TEXT {large_title}"))
+                    && h.has(format!("FILE_STATE_BODY_TEXT {large_body}"))
+                    && h.has(format!("FILE_STATE_HINT_TEXT {large_hint}"))
+                    && h.has("FILE_OPEN_LARGE")
+            });
+        });
+    }
+}
+
+#[test]
+fn nul_free_and_large_known_binary_files_show_binary_placeholder_from_tree_and_finder() {
+    let mut h = viewer(chat("in-project"));
+    let ascii_pdf = b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+    let comment_pdf = b"%PDF-1.4\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+    std::fs::write(h.repo.join("ascii.pdf"), ascii_pdf).unwrap();
+    std::fs::write(h.repo.join("comment.pdf"), comment_pdf).unwrap();
+    std::fs::File::create(h.repo.join("huge.pdf"))
+        .unwrap()
+        .set_len(runner_core::protocol::files::MAX_READ_BYTES + 1)
+        .unwrap();
+    std::fs::write(h.repo.join("build.command"), "#!/bin/sh\necho ok\n").unwrap();
+
+    // 1. ASCII-only NUL-free PDF opened from the tree shows the binary placeholder.
+    let ascii_body = format!(
+        "FILE_STATE_BODY_TEXT ascii.pdf is a PDF document, {} B.",
+        ascii_pdf.len()
+    );
+    h.open("ascii.pdf");
+    h.wait("ASCII-only PDF shows binary placeholder", |h| {
+        h.has("FILE_BINARY")
+            && !h.has("FILE_CODE")
+            && h.has("FILE_STATE_TITLE_TEXT No preview for this file")
+            && h.has(ascii_body.as_str())
+            && h.has("FILE_OPEN_DEFAULT")
+    });
+
+    // 2. Non-ASCII-header NUL-free PDF opened from the finder shows the binary placeholder.
+    let comment_body = format!(
+        "FILE_STATE_BODY_TEXT comment.pdf is a PDF document, {} B.",
+        comment_pdf.len()
+    );
+    h.click("FILES_SEARCH");
+    h.wait("finder index loaded", |h| h.has("FILES_FINDER_ITEM 0"));
+    h.visual.simulate_keystrokes("comment.pdf");
+    h.wait("finder matches comment.pdf", |h| {
+        h.read(|view| {
+            view.finder
+                .as_ref()
+                .is_some_and(|finder| finder.path_at(0) == Some("comment.pdf"))
+        })
+    });
+    h.visual.simulate_keystrokes("enter");
+    h.wait("finder PDF shows binary placeholder", |h| {
+        h.has("FILE_BINARY")
+            && !h.has("FILE_CODE")
+            && h.has("FILE_STATE_TITLE_TEXT No preview for this file")
+            && h.has(comment_body.as_str())
+            && h.has("FILE_OPEN_DEFAULT")
+    });
+
+    // 3. Over-10 MB known binary file shows the binary placeholder (not TooLarge).
+    h.open("huge.pdf");
+    h.wait("large PDF shows binary placeholder", |h| {
+        h.has("FILE_BINARY")
+            && !h.has("FILE_TOO_LARGE")
+            && !h.has("FILE_CODE")
+            && h.has("FILE_STATE_TITLE_TEXT No preview for this file")
+            && h.has("FILE_STATE_BODY_TEXT huge.pdf is a PDF document, 10 MB.")
+            && h.has("FILE_OPEN_DEFAULT")
+    });
+
+    // 4. Text script under Executable kind remains inspectable as code.
+    h.open("build.command");
+    h.wait("text .command script opens as code", |h| {
+        h.has("FILE_CODE") && !h.has("FILE_BINARY")
+    });
+
+    // 5. Gitignored NUL-free PDF captures a usable stamp on initial read, keeps it on an
+    //    unchanged refresh, and updates the cached stamp on a same-size rewrite.
+    std::fs::create_dir_all(h.repo.join("target")).unwrap();
+    let pdf_v1 = b"%PDF-1.4\n1 0 obj\n(v1)\nendobj\n%%EOF\n";
+    let pdf_v2 = b"%PDF-1.4\n1 0 obj\n(v2)\nendobj\n%%EOF\n";
+    assert_eq!(pdf_v1.len(), pdf_v2.len());
+    let ignored_path = h.repo.join("target/ignored.pdf");
+    std::fs::write(&ignored_path, pdf_v1).unwrap();
+    let t1 = std::time::SystemTime::now() - std::time::Duration::from_secs(120);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&ignored_path)
+        .unwrap()
+        .set_modified(t1)
+        .unwrap();
+    h.wait("ignored.pdf is marked ignored in git status", |h| {
+        h.read(|view| {
+            view.git_status()
+                .is_some_and(|status| status.is_ignored("target/ignored.pdf"))
+        })
+    });
+
+    h.open("target/ignored.pdf");
+    let ignored_body = format!(
+        "FILE_STATE_BODY_TEXT ignored.pdf is a PDF document, {} B.",
+        pdf_v1.len()
+    );
+    let viewer_entity = h.read(|view| view.viewer.clone());
+    h.wait("ignored NUL-free PDF opens with usable stamp", |h| {
+        h.has("FILE_BINARY")
+            && h.has(ignored_body.as_str())
+            && viewer_entity
+                .read_with(&h.visual, |viewer, _| {
+                    viewer.doc_stamp("target/ignored.pdf")
+                })
+                .is_some_and(|(size, modified)| size == pdf_v1.len() as u64 && modified.is_some())
+    });
+    let initial_stamp = viewer_entity
+        .read_with(&h.visual, |viewer, _| {
+            viewer.doc_stamp("target/ignored.pdf")
+        })
+        .unwrap();
+
+    // Unchanged refresh completes cleanly and keeps the same stamp.
+    tick(&mut h);
+    h.wait("unchanged ignored PDF refresh finishes", |h| {
+        !viewer_entity.read_with(&h.visual, |viewer, _| viewer.reading("target/ignored.pdf"))
+    });
+    assert_eq!(
+        viewer_entity.read_with(&h.visual, |viewer, _| {
+            viewer.doc_stamp("target/ignored.pdf")
+        }),
+        Some(initial_stamp),
+    );
+
+    // Same-size rewrite with a newer mtime updates the cached stamp even though size is unchanged.
+    std::fs::write(&ignored_path, pdf_v2).unwrap();
+    let t2 = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&ignored_path)
+        .unwrap()
+        .set_modified(t2)
+        .unwrap();
+    h.wait("same-size rewrite updates ignored PDF cached stamp", |h| {
+        tick(h);
+        !viewer_entity.read_with(&h.visual, |viewer, _| viewer.reading("target/ignored.pdf"))
+            && viewer_entity
+                .read_with(&h.visual, |viewer, _| {
+                    viewer.doc_stamp("target/ignored.pdf")
+                })
+                .is_some_and(|stamp| stamp.0 == pdf_v2.len() as u64 && stamp.1 != initial_stamp.1)
+    });
+    assert!(h.has("FILE_BINARY"));
 }

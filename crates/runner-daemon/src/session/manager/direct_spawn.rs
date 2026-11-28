@@ -1,11 +1,37 @@
 use super::*;
 use crate::model::CodexSpeed;
 
+/// Options for spawning a direct session (role-backed chat, runtime-direct
+/// chat, or terminal shell) through [`SessionManager::spawn_direct`].
+#[derive(Debug, Default, Clone)]
+pub struct DirectLaunch {
+    /// Chat-level engine override (feature 41): `None` uses the role's own
+    /// runtime unchanged; a differing registry runtime spawns that engine with
+    /// registry command / default args while the role's persona fields carry
+    /// over.
+    pub runtime_override: Option<String>,
+    pub model_override: Option<String>,
+    pub effort_override: Option<String>,
+    pub speed_override: Option<CodexSpeed>,
+    pub project_id: Option<String>,
+    pub cwd: Option<String>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+    /// Composed persona body for a role-backed direct chat (no worker
+    /// preamble).
+    pub first_turn: Option<String>,
+    /// Optional first user turn sent once the direct session starts.
+    pub initial_prompt: Option<String>,
+    /// True for role-free runtime-direct or terminal shell launches: leaves
+    /// `sessions.role_id` null, skips role-activity emission, and uses the
+    /// synthetic `Role` as-is.
+    pub runtime_direct: bool,
+}
+
 impl SessionManager {
-    /// Spawn a "direct chat" PTY: a role process with **no parent
-    /// mission**. Schema-supported since C5.5a (`sessions.mission_id` is
-    /// nullable); C8.5 surfaces it as the "Chat now" affordance on the
-    /// Role Detail page.
+    /// Spawn a "direct chat" PTY: a session with **no parent mission**.
+    /// Schema-supported since C5.5a (`sessions.mission_id` is nullable);
+    /// C8.5 surfaces it as the "Chat now" affordance on the Role Detail page.
     ///
     /// Differences vs. the mission-flavored `spawn`:
     ///   - No `RUNNER_MISSION_ID`, `RUNNER_EVENT_LOG`, or
@@ -19,138 +45,69 @@ impl SessionManager {
     ///   - The session does not show up in `kill_all_for_mission` for any
     ///     mission_id, so a `mission_stop` on some unrelated crew never
     ///     yanks the user's open chat.
-    ///
-    /// `first_turn` is the composed persona body for the direct chat
-    /// (no preamble — direct chats are off-bus). When the runtime
-    /// supports argv-based delivery the persona lands as the
-    /// trailing positional at spawn. Pass `None` when there's no
-    /// persona to deliver, or for tests that don't care about boot
-    /// context.
-    /// `runtime_override` is the chat-level engine choice (feature 41):
-    /// `None` spawns the role's own runtime unchanged; a differing
-    /// registry runtime spawns that engine with registry command /
-    /// default args while the role's persona fields carry over.
-    /// `model_override` / `effort_override` apply after runtime
-    /// resolution and can also customize the role's own engine.
-    #[allow(clippy::too_many_arguments)]
     pub fn spawn_direct(
         self: &Arc<Self>,
         role: &Role,
-        runtime_override: Option<&str>,
-        model_override: Option<&str>,
-        effort_override: Option<&str>,
-        project_id: Option<&str>,
-        cwd: Option<&str>,
-        cols: Option<u16>,
-        rows: Option<u16>,
+        launch: DirectLaunch,
         app_data_dir: &Path,
         pool: Arc<DbPool>,
         events: Arc<dyn SessionEvents>,
-        first_turn: Option<String>,
     ) -> Result<SpawnedSession> {
-        self.spawn_direct_with_speed(
-            role,
-            runtime_override,
-            model_override,
-            effort_override,
-            None,
-            project_id,
-            cwd,
-            cols,
-            rows,
-            app_data_dir,
-            pool,
-            events,
-            first_turn,
-        )
+        self.spawn_direct_after_insert(role, launch, app_data_dir, pool, events, || {})
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_direct_with_speed(
+    pub(crate) fn spawn_direct_after_insert(
         self: &Arc<Self>,
         role: &Role,
-        runtime_override: Option<&str>,
-        model_override: Option<&str>,
-        effort_override: Option<&str>,
-        speed_override: Option<CodexSpeed>,
-        project_id: Option<&str>,
-        cwd: Option<&str>,
-        cols: Option<u16>,
-        rows: Option<u16>,
+        launch: DirectLaunch,
         app_data_dir: &Path,
         pool: Arc<DbPool>,
         events: Arc<dyn SessionEvents>,
-        first_turn: Option<String>,
+        after_row_insert: impl FnOnce(),
     ) -> Result<SpawnedSession> {
-        self.spawn_direct_inner(
-            role,
+        let DirectLaunch {
             runtime_override,
             model_override,
             effort_override,
             speed_override,
-            Some(role.id.as_str()),
             project_id,
             cwd,
             cols,
             rows,
-            app_data_dir,
-            pool,
-            events,
             first_turn,
-            true,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn spawn_runtime_direct(
-        self: &Arc<Self>,
-        role: &Role,
-        project_id: Option<&str>,
-        cwd: Option<&str>,
-        cols: Option<u16>,
-        rows: Option<u16>,
-        app_data_dir: &Path,
-        pool: Arc<DbPool>,
-        events: Arc<dyn SessionEvents>,
-    ) -> Result<SpawnedSession> {
-        self.spawn_direct_inner(
-            role,
-            None,
-            None,
-            None,
-            None,
-            None,
-            project_id,
-            cwd,
-            cols,
-            rows,
-            app_data_dir,
-            pool,
-            events,
-            None,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn spawn_direct_inner(
-        self: &Arc<Self>,
-        role: &Role,
-        runtime_override: Option<&str>,
-        model_override: Option<&str>,
-        effort_override: Option<&str>,
-        speed_override: Option<CodexSpeed>,
-        persisted_role_id: Option<&str>,
-        project_id: Option<&str>,
-        cwd: Option<&str>,
-        cols: Option<u16>,
-        rows: Option<u16>,
-        app_data_dir: &Path,
-        pool: Arc<DbPool>,
-        events: Arc<dyn SessionEvents>,
-        first_turn: Option<String>,
-        emit_activity: bool,
-    ) -> Result<SpawnedSession> {
+            initial_prompt,
+            runtime_direct,
+        } = launch;
+        debug_assert!(
+            !runtime_direct
+                || (runtime_override.is_none()
+                    && model_override.is_none()
+                    && effort_override.is_none()
+                    && speed_override.is_none()
+                    && first_turn.is_none()),
+            "runtime_direct launches carry overrides on the synthetic Role, not on DirectLaunch"
+        );
+        let (
+            runtime_override,
+            model_override,
+            effort_override,
+            speed_override,
+            first_turn,
+            persisted_role_id,
+            emit_activity,
+        ) = if runtime_direct {
+            (None, None, None, None, None, None, false)
+        } else {
+            (
+                runtime_override.as_deref(),
+                model_override.as_deref(),
+                effort_override.as_deref(),
+                speed_override,
+                first_turn,
+                Some(role.id.as_str()),
+                true,
+            )
+        };
         // Chat-level runtime override (feature 41) — same resolution
         // rule as mission spawns.
         let effective =
@@ -168,22 +125,9 @@ impl SessionManager {
             .permissions()
             .strip(&role.args);
 
-        launch_definition.claude_account = crate::claude_accounts::launch_account(
-            &pool,
-            &mut role,
-            &self.shell_env.read().unwrap().vars,
-            None,
-            true,
-        )?;
-        if let Some(account) = &mut launch_definition.claude_account {
-            let options = crate::db::runtime_launch_options(&pool)?
-                .get(&role.runtime)
-                .cloned()
-                .unwrap_or_default();
-            let effective = crate::runtimes::apply_launch_options(&role, false, &options);
-            account.permission_mode = crate::runtimes::for_key(&role.runtime)
-                .native_permission_mode(&effective.args)
-                .expect("account runtime has a native permission mode");
+        if let Some(accounts) = crate::runtimes::for_key(&role.runtime).accounts() {
+            let shell_env = self.shell_env.read().unwrap().vars.clone();
+            accounts.prepare_spawn(&pool, &mut role, &shell_env, &mut launch_definition, false)?;
         }
 
         // Agent-native session resume: `spawn_direct` always opens a *new*
@@ -192,7 +136,7 @@ impl SessionManager {
         let plan = crate::runtimes::for_key(&role.runtime).resume_plan(None);
 
         // Reject explicitly missing folders before portable-pty can substitute another cwd.
-        let resolved_cwd = resolve_spawn_cwd(cwd, role.working_dir.as_deref());
+        let resolved_cwd = resolve_spawn_cwd(cwd.as_deref(), role.working_dir.as_deref());
         let Some(chat_cwd) = resolved_cwd.as_deref() else {
             return Err(Error::msg(
                 "home directory is unavailable; select a working directory before starting a chat",
@@ -218,9 +162,18 @@ impl SessionManager {
             manager: Arc::downgrade(self),
             session_id: session_id.clone(),
         };
-        let (system_prompt, first_turn) = crate::runtimes::for_key(&role.runtime)
+        let (system_prompt, persona_first_turn) = crate::runtimes::for_key(&role.runtime)
             .prompt_channels()
             .split(router::prompt::SessionPromptKind::Direct, first_turn);
+        let initial_prompt = initial_prompt
+            .map(|prompt| prompt.trim().to_string())
+            .filter(|prompt| !prompt.is_empty());
+        let first_turn = match (persona_first_turn, initial_prompt) {
+            (Some(persona), Some(initial)) => Some(format!("{persona}\n\n{initial}")),
+            (Some(persona), None) => Some(persona),
+            (None, Some(initial)) => Some(initial),
+            (None, None) => None,
+        };
         let system_prompt_path = system_prompt
             .as_deref()
             .map(|body| crate::session::system_prompt::write(app_data_dir, &session_id, body))
@@ -250,12 +203,9 @@ impl SessionManager {
             None,
             Some(&pool),
         );
-        crate::claude_accounts::sharing::launch(
-            &pool,
-            launch_definition.claude_account.as_ref(),
-            &role,
-            &mut spec,
-        )?;
+        if let Some(accounts) = crate::runtimes::for_key(&role.runtime).accounts() {
+            accounts.apply_spawn_spec(&pool, &launch_definition, &role, &mut spec)?;
+        }
 
         // Insert the row first so a fast-failing spawn doesn't leave
         // a half-row. Every chat carries its spawned engine on the row
@@ -273,7 +223,7 @@ impl SessionManager {
             |effect| {
                 let conn = pool.get()?;
                 let mut row = crate::repo::session::SessionRowDb::new_running(session_id.clone());
-                row.project_id = project_id.map(str::to_string);
+                row.project_id = project_id;
                 row.role_id = persisted_role_id.map(str::to_string);
                 row.cwd = resolved_cwd.clone();
                 row.started_at = Some(started_at_dt);
@@ -291,6 +241,7 @@ impl SessionManager {
             crate::session::system_prompt::remove(app_data_dir, &session_id);
             return Err(error);
         }
+        after_row_insert();
 
         // Same gate as the mission spawn path — direct chats are
         // also fresh claude-code spawns and proactively refresh the
@@ -319,12 +270,11 @@ impl SessionManager {
             role.env.get("COPILOT_HOME").map(String::as_str),
             crate::runtimes::claude_code::spawned_config_dir(&spec.env),
         );
-        let starts_trusted = first_turn.is_none()
-            && crate::runtimes::for_key(&role.runtime).starts_trusted(
-                spec.cwd.as_deref(),
-                &spec.args,
-                &spec.env,
-            );
+        let starts_trusted = crate::runtimes::for_key(&role.runtime).starts_trusted(
+            spec.cwd.as_deref(),
+            &spec.args,
+            &spec.env,
+        );
         let capture_root =
             match crate::runtimes::for_key(&role.runtime).key_capture_for_spawn(&spec) {
                 crate::runtimes::KeyCapture::RolloutScan { sessions_root } => sessions_root,
@@ -427,6 +377,7 @@ impl SessionManager {
                 runtime_session: rt_session.clone(),
                 rollout_capture: rollout_capture.clone(),
                 forwarder: None,
+                input: Default::default(),
                 stop: output.stop_flag(),
             },
             None,

@@ -141,6 +141,8 @@ fn codex_resume_skips_first_prompt_injection() {
         "check_for_update_on_startup=false".into(),
         "-c".into(),
         crate::runtimes::codex::CODEX_TERMINAL_TITLE.into(),
+        "-c".into(),
+        "features.tui_workspace=false".into(),
     ];
     expected.extend(crate::runtimes::codex::codex_status_args(
         &[],
@@ -197,17 +199,13 @@ fn resume_reuses_row_and_preserves_agent_session_key() {
     let spawned = mgr
         .spawn_direct(
             &role,
-            None,
-            None,
-            None,
-            None,
-            Some(fixture_tmp_dir().to_str().unwrap()),
-            None,
-            None,
+            DirectLaunch {
+                cwd: Some(fixture_tmp_dir().to_str().unwrap().into()),
+                ..Default::default()
+            },
             fixture_tmp_dir(),
             Arc::clone(&pool),
             Arc::clone(&cap) as Arc<dyn SessionEvents>,
-            None,
         )
         .unwrap();
     let session_id = spawned.id.clone();
@@ -610,7 +608,7 @@ fn claude_config_pin_folds_config_dir_name_case_like_windows() {
         configured.env = named_env(role_env);
         let shell = named_env(shell);
         crate::golden::with_config_env(base_env(base_value), || {
-            crate::claude_accounts::config_pin(&configured, &shell)
+            crate::runtimes::claude_code::accounts::config_pin(&configured, &shell)
         })
     };
     let (upper, mixed, lower) = (
@@ -637,7 +635,7 @@ fn claude_config_pin_follows_the_environment_the_agent_launches_with() {
         configured.env.extend(config_var(role_value));
         let shell = config_var(shell_value).into_iter().collect();
         crate::golden::with_config_env(base_env(base_value), || {
-            crate::claude_accounts::config_pin(&configured, &shell)
+            crate::runtimes::claude_code::accounts::config_pin(&configured, &shell)
         })
     };
     assert_eq!(
@@ -683,17 +681,13 @@ fn assert_claude_resume_uses_config_folder(variable: &str) {
     let chat = mgr
         .spawn_direct(
             &configured,
-            None,
-            None,
-            None,
-            None,
-            cwd.to_str(),
-            None,
-            None,
+            DirectLaunch {
+                cwd: cwd.to_str().map(str::to_owned),
+                ..Default::default()
+            },
             root.path(),
             pool.clone(),
             capture(),
-            None,
         )
         .unwrap();
     mgr.kill(&chat.id).unwrap();

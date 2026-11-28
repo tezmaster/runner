@@ -25,7 +25,10 @@ impl NativeRoot {
                 .collect()
         };
         // Keep the full-size footer sample when zoom leaves little room for page gutters.
-        let available = f32::from(window.viewport_size().width) - width - 8. * zoom - 4.;
+        let available = f32::from(window.viewport_size().width)
+            - width
+            - runner_app::ui::work_card::ISLAND_MARGIN * zoom
+            - 4.;
         let horizontal_padding = if active == SettingsPane::Usage {
             let preview_width = super::super::usage::USAGE_PREVIEW_WIDTH
                 + 2. * super::super::usage::USAGE_PREVIEW_PADDING;
@@ -51,41 +54,58 @@ impl NativeRoot {
             .debug_selector(|| "SETTINGS_CHROME".into())
             .key_context("Settings")
             .track_focus(&self.settings_page.focus)
-            .when(
-                matches!(active, SettingsPane::Agents | SettingsPane::Appearance),
-                |settings| {
-                    settings.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key != "tab"
-                            || this.settings_page.search.read(cx).is_composing()
-                        {
-                            return;
-                        }
-                        let modifiers = event.keystroke.modifiers;
-                        let allowed = match this.settings_page.pane {
-                            SettingsPane::Agents => !this
-                                .settings_page
-                                .agents
-                                .as_ref()
-                                .is_some_and(|pane| pane.read(cx).is_composing(cx)),
-                            SettingsPane::Appearance => {
-                                !(modifiers.control
-                                    || modifiers.platform
-                                    || modifiers.alt
-                                    || modifiers.function)
-                            }
-                            _ => false,
-                        };
-                        if allowed {
-                            cx.stop_propagation();
-                            if modifiers.shift {
-                                window.focus_prev(cx);
-                            } else {
-                                window.focus_next(cx);
-                            }
-                        }
-                    }))
-                },
-            )
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.handle_settings_escape(event, window, cx);
+                    return;
+                }
+                if event.keystroke.key != "tab"
+                    || !matches!(
+                        this.settings_page.pane,
+                        SettingsPane::Agents
+                            | SettingsPane::Appearance
+                            | SettingsPane::Archived
+                            | SettingsPane::Shortcuts
+                    )
+                    || this.settings_page.search.read(cx).is_composing()
+                {
+                    return;
+                }
+                let modifiers = event.keystroke.modifiers;
+                let plain_tab = !(modifiers.control
+                    || modifiers.platform
+                    || modifiers.alt
+                    || modifiers.function);
+                let allowed = match this.settings_page.pane {
+                    SettingsPane::Agents => !this
+                        .settings_page
+                        .agents
+                        .as_ref()
+                        .is_some_and(|pane| pane.read(cx).is_composing(cx)),
+                    SettingsPane::Appearance => plain_tab,
+                    SettingsPane::Archived => {
+                        plain_tab
+                            && !this.settings_page.archived.as_ref().is_some_and(|pane| {
+                                let pane = pane.read(cx);
+                                pane.is_composing(cx) || pane.confirm_open()
+                            })
+                    }
+                    SettingsPane::Shortcuts => {
+                        plain_tab
+                            && !this.shortcut_recording_active()
+                            && !this.settings_page.shortcut_search.read(cx).is_composing()
+                    }
+                    _ => false,
+                };
+                if allowed {
+                    cx.stop_propagation();
+                    if modifiers.shift {
+                        window.focus_prev(cx);
+                    } else {
+                        window.focus_next(cx);
+                    }
+                }
+            }))
             .inset_0()
             .flex()
             .overflow_hidden()
@@ -417,6 +437,11 @@ impl NativeRoot {
                 .clone()
                 .map(IntoElement::into_any_element),
             SettingsPane::Skills | SettingsPane::Mcp => None,
+            SettingsPane::Privacy => self
+                .settings_page
+                .privacy
+                .clone()
+                .map(IntoElement::into_any_element),
             SettingsPane::Updates => self
                 .settings_page
                 .updates

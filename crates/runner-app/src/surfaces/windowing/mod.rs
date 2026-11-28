@@ -11,7 +11,7 @@ use runner_core::protocol::window::Subject;
 impl NativeRoot {
     pub(crate) fn current_subjects(&self) -> Vec<Subject> {
         if self.remote_client.is_active() {
-            return Vec::new();
+            return self.remote_client.current_subjects();
         }
         match &self.route {
             AppRoute::Mission(mission_id) => vec![Subject::Mission(mission_id.clone())],
@@ -29,41 +29,94 @@ impl NativeRoot {
         if self.closing {
             return;
         }
-        if let Err(error) = self.core(cx).report_subjects(
-            &self.window_label,
-            self.current_subjects(),
-            self.tabs
-                .active()
-                .filter(|_| self.route == AppRoute::Chat && self.remote_client.is_local())
-                .and_then(PaneLayout::focused_session_id),
-        ) {
-            self.error = Some(error.to_string().into());
+        self.report_current_subjects_and_focus(None, None, cx);
+    }
+
+    pub(crate) fn report_current_subjects_and_focus(
+        &mut self,
+        focus: Option<bool>,
+        viewed_tab: Option<(String, Vec<String>, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing {
+            return;
         }
+        let subjects = self.current_subjects();
+        self.remote_client
+            .record_reported_subjects(subjects.clone());
+        let focused_session_id = self
+            .tabs
+            .active()
+            .filter(|_| self.route == AppRoute::Chat && self.remote_client.is_local())
+            .and_then(PaneLayout::focused_session_id)
+            .map(str::to_owned);
+        let label = self.window_label.clone();
+        self.app_store.update(cx, |store, store_cx| {
+            store.enqueue_window_state(
+                &label,
+                subjects,
+                focused_session_id,
+                focus,
+                viewed_tab,
+                store_cx,
+            );
+        });
+        checkpoint_window_layout_deferred(cx);
+        crate::notifications::view_changed(cx);
+    }
+
+    pub(crate) fn enqueue_tab_viewed(
+        &mut self,
+        tab_id: String,
+        member_ids: Vec<String>,
+        viewed_session_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing {
+            return;
+        }
+        let label = self.window_label.clone();
+        self.app_store.update(cx, |store, store_cx| {
+            store.enqueue_window_tab_viewed(
+                &label,
+                tab_id,
+                member_ids,
+                viewed_session_id,
+                store_cx,
+            );
+        });
         checkpoint_window_layout_deferred(cx);
         crate::notifications::view_changed(cx);
     }
 
     pub(crate) fn sync_window_activation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let _turn = crate::stall_watchdog::enter_turn("window.sync_activation");
         if self.closing {
             return;
         }
-        self.window_active = window.is_window_active();
-        self.report_current_subjects(cx);
-        if window.is_window_active() {
-            if let Err(error) = self.core(cx).mark_focused(&self.window_label) {
-                self.error = Some(error.to_string().into());
-            }
-            crate::notifications::refresh_permission(cx);
-            if self.remote_client.is_active() {
-                self.mark_remote_sessions_viewed_if_unobstructed(cx);
-            } else if self.route == AppRoute::Chat {
-                self.mark_active_tab_viewed(window, cx);
-            }
+        let active = window.is_window_active();
+        self.window_active = active;
+        let viewed_tab = if active && self.remote_client.is_local() && self.route == AppRoute::Chat
+        {
+            self.tabs.active().map(|layout| {
+                (
+                    layout.id.clone(),
+                    layout.session_ids(),
+                    layout.focused_session_id().map(str::to_owned),
+                )
+            })
         } else {
-            let _ = self.core(cx).mark_blurred(&self.window_label);
+            None
+        };
+        self.report_current_subjects_and_focus(Some(active), viewed_tab, cx);
+        if active {
+            crate::notifications::refresh_permission(cx);
         }
         crate::notifications::view_changed(cx);
         self.sync_subject_ownership(window, cx);
+        if active && self.remote_client.is_active() {
+            self.mark_remote_sessions_viewed_if_unobstructed(cx);
+        }
         if self.remote_client.is_local() && matches!(self.route, AppRoute::Mission(_)) {
             self.mission_workspace.update(cx, |workspace, cx| {
                 workspace.mark_active_session_viewed(window, cx);
@@ -75,7 +128,7 @@ impl NativeRoot {
     pub(crate) fn start_focus_map_listener(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (focus_tx, mut focus_rx) = futures::channel::mpsc::unbounded::<bool>();
         let mut events = self.core(cx).subscribe();
-        cx.background_spawn(async move {
+        let bg_events = cx.background_spawn(async move {
             loop {
                 match events.recv().await {
                     Ok(event)
@@ -95,49 +148,64 @@ impl NativeRoot {
                     Err(runner_core::protocol::EventError::Closed) => break,
                 }
             }
-        })
-        .detach();
-        cx.spawn_in(window, async move |weak, cx| {
+        });
+        let fg_events = cx.spawn_in(window, async move |weak, cx| {
             while let Some(mut reconnected) = focus_rx.next().await {
                 while let Ok(next) = focus_rx.try_recv() {
                     reconnected |= next;
                 }
                 if weak
                     .update_in(cx, |this, window, cx| {
-                        if reconnected && !this.closing {
-                            if let Err(error) = this.core(cx).window_register(&this.window_label) {
-                                this.error = Some(error.to_string().into());
-                            }
+                        if this.closing {
+                            return;
+                        }
+                        let label = this.window_label.clone();
+                        this.app_store.update(cx, |store, store_cx| {
+                            store.enqueue_window_focus_event(&label, reconnected, store_cx);
+                        });
+                        if reconnected {
                             this.sync_window_activation(window, cx);
                         }
-                        this.app_store.update(cx, |store, cx| {
-                            store.window_entries =
-                                store.client.window_snapshot().unwrap_or_default();
-                            cx.notify();
-                        });
-                        this.sync_subject_ownership(window, cx)
                     })
                     .is_err()
                 {
                     break;
                 }
             }
-        })
-        .detach();
+        });
+        self._focus_map_tasks = Some([bg_events, fg_events]);
     }
 
     pub(crate) fn sync_subject_ownership(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.closing {
             return;
         }
-        if self.remote_client.is_active() {
-            return;
-        }
         self.sync_chat_subject_ownership(window, cx);
-        self.sync_mission_subject_ownership(window, cx);
+        if self.remote_client.is_local() {
+            self.sync_mission_subject_ownership(window, cx);
+        }
     }
 
     fn sync_chat_subject_ownership(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.remote_client.is_active() {
+            self.refresh_chat_secondaries(cx);
+            self.release_demoted_remote_terminal_focus(window, cx);
+            self.remote_client.attach_remote_panes(cx);
+            if let Some(focused_id) = self
+                .remote_client
+                .active_tab_layout()
+                .and_then(PaneLayout::focused_session_id)
+                .map(str::to_owned)
+            {
+                self.restore_remote_terminal_focus_if_eligible(&focused_id, window, cx);
+            }
+            self.remote_client.reconcile_auto_take(cx);
+            if self.window_active && self.remote_unobstructed() {
+                self.remote_client.mark_remote_sessions_viewed_on_sync(cx);
+            }
+            cx.notify();
+            return;
+        }
         if self.route == AppRoute::Chat {
             if let Err(error) = self.ensure_owned_active_tab_attached(window, cx) {
                 self.chat_error = Some(error.to_string().into());
@@ -149,21 +217,133 @@ impl NativeRoot {
         cx.notify();
     }
 
-    pub(crate) fn refresh_chat_secondaries(&mut self, cx: &App) {
-        let active_ids = self
-            .tabs
-            .active()
-            .filter(|_| self.route == AppRoute::Chat && self.remote_client.is_local())
-            .map(PaneLayout::session_ids)
-            .unwrap_or_default();
-        let entries = self.core(cx).window_snapshot().unwrap_or_default();
+    fn release_demoted_remote_terminal_focus(&mut self, window: &mut Window, cx: &mut App) {
+        let Some(focused) = window.focused(cx) else {
+            return;
+        };
+        if self
+            .remote_client
+            .release_demoted_terminal_focus(&self.chat_secondaries, &focused)
+        {
+            self.chat_focus.focus(window, cx);
+        }
+    }
+
+    pub(crate) fn allows_remote_terminal_auto_focus_window(&self, cx: &App) -> bool {
+        !(self.closing
+            || !self.remote_client.is_active()
+            || self.route == AppRoute::Settings
+            || self.command_palette.read(cx).is_open()
+            || self.start_chat_modal.is_some()
+            || self.project_modal.is_some()
+            || self.project_delete_confirm.is_some()
+            || self.panes.is_renaming()
+            || self.panes.has_close_confirm()
+            || self.chat_lifecycle.is_fork_confirm_open()
+            || self.quit_dialog.is_some()
+            || self.agent_update.is_some()
+            || self.usage.open)
+    }
+
+    pub(crate) fn can_auto_focus_remote_terminal(&self, window: &Window, cx: &App) -> bool {
+        if !self.allows_remote_terminal_auto_focus_window(cx) {
+            return false;
+        }
+        if let Some(workspace) = self.remote_client.remote_mission_workspace() {
+            if !workspace
+                .read(cx)
+                .allows_remote_center_auto_focus(window, cx)
+            {
+                return false;
+            }
+        }
+        let focused = window.focused(cx);
+        let neutral = focused.as_ref().is_some_and(|current| {
+            current == &self.root_focus
+                || current == &self.chat_focus
+                || self
+                    .remote_client
+                    .remote_mission_workspace()
+                    .is_some_and(|ws| ws.read(cx).has_neutral_remote_focus(Some(current)))
+        });
+        if neutral {
+            return self.remote_client.allows_auto_terminal_focus(None);
+        }
+        self.remote_client
+            .allows_auto_terminal_focus(focused.as_ref())
+    }
+
+    pub(crate) fn restore_remote_terminal_focus_if_eligible(
+        &mut self,
+        session_id: &str,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if let Some(workspace) = self.remote_client.remote_mission_workspace() {
+            let Some(drawer) = workspace
+                .read(cx)
+                .remote_auto_focus_target(session_id, window, cx)
+            else {
+                return;
+            };
+            let eligible = if drawer {
+                self.allows_remote_terminal_auto_focus_window(cx)
+                    && self.remote_client.allows_auto_terminal_focus(None)
+            } else {
+                self.can_auto_focus_remote_terminal(window, cx)
+            };
+            if eligible {
+                self.remote_client
+                    .focus_terminal_and_clear_dropped(session_id, window, cx);
+            }
+            return;
+        }
+        if !self.can_auto_focus_remote_terminal(window, cx) {
+            return;
+        }
+        let Some(focused_id) = self
+            .remote_client
+            .active_tab_layout()
+            .and_then(PaneLayout::focused_session_id)
+        else {
+            return;
+        };
+        if focused_id != session_id || self.cached_chat_secondary_state(session_id).secondary {
+            return;
+        }
+        self.remote_client
+            .focus_terminal_and_clear_dropped(session_id, window, cx);
+    }
+
+    pub(crate) fn refresh_chat_secondaries(&mut self, cx: &mut Context<Self>) {
+        let active_ids = if self.remote_client.is_active() {
+            self.remote_client
+                .active_tab_layout()
+                .map(PaneLayout::session_ids)
+                .unwrap_or_default()
+        } else {
+            self.tabs
+                .active()
+                .filter(|_| self.route == AppRoute::Chat)
+                .map(PaneLayout::session_ids)
+                .unwrap_or_default()
+        };
+        let remote_computer = self.remote_client.computer_id().map(str::to_owned);
+        let entries = &self.app_store.read(cx).window_entries;
         let next = active_ids
             .iter()
             .filter_map(|session_id| {
+                let subject = match &remote_computer {
+                    Some(computer) => Subject::RemoteChat {
+                        computer: computer.clone(),
+                        session: session_id.clone(),
+                    },
+                    None => Subject::DirectChat(session_id.clone()),
+                };
                 let state = runner_core::protocol::window::is_secondary_for(
-                    &entries,
+                    entries,
                     &self.window_label,
-                    &Subject::DirectChat(session_id.clone()),
+                    &subject,
                 );
                 state
                     .primary_label
@@ -180,6 +360,8 @@ impl NativeRoot {
             }
             self.chat_secondaries = next;
         }
+        self.remote_client
+            .set_secondaries(self.chat_secondaries.keys().cloned().collect());
     }
 
     pub(crate) fn chat_secondary_state(
@@ -187,14 +369,18 @@ impl NativeRoot {
         session_id: &str,
         cx: &App,
     ) -> runner_core::protocol::window::SecondaryState {
-        if self.remote_client.is_active() {
-            return Default::default();
-        }
+        let subject = match self.remote_client.computer_id() {
+            Some(computer) => Subject::RemoteChat {
+                computer: computer.to_owned(),
+                session: session_id.to_owned(),
+            },
+            None => Subject::DirectChat(session_id.to_owned()),
+        };
 
         runner_core::protocol::window::is_secondary_for(
-            &self.app_store.read(cx).window_entries.clone(),
+            &self.app_store.read(cx).window_entries,
             &self.window_label,
-            &Subject::DirectChat(session_id.to_owned()),
+            &subject,
         )
     }
 
@@ -202,10 +388,6 @@ impl NativeRoot {
         &self,
         session_id: &str,
     ) -> runner_core::protocol::window::SecondaryState {
-        if self.remote_client.is_active() {
-            return Default::default();
-        }
-
         let primary_label = self.chat_secondaries.get(session_id).cloned();
         runner_core::protocol::window::SecondaryState {
             secondary: primary_label.is_some(),
@@ -250,16 +432,20 @@ impl NativeRoot {
             return;
         }
         self.closing = true;
+        self._focus_map_tasks = None;
         self.save_main_window_state(window, cx);
         self.save_settings(cx);
         self.attached.clear();
         self.remote_client.disconnect();
-        self.chat_files.release(cx);
+        self.side_panel.files.release(cx);
         self.mission_workspace
             .update(cx, |workspace, workspace_cx| {
                 workspace.release_window(workspace_cx)
             });
-        let _ = self.core(cx).unregister(&self.window_label);
+        let label = self.window_label.clone();
+        self.app_store.update(cx, |store, store_cx| {
+            store.close_window_queue(&label, store_cx);
+        });
         checkpoint_window_layout_deferred(cx);
     }
 }

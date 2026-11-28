@@ -90,7 +90,7 @@ impl NativeRoot {
         let visible = self.route == AppRoute::Chat
             && layout.drawer_open()
             && !self.chat_secondary_state(session_id, cx).secondary
-            && !self.chat_transitions.contains_key(session_id);
+            && !self.chat_lifecycle.has_transition(session_id);
         let core = self.core(cx);
         if chat_lifecycle::take_visible_drawer_launch_claim(visible, status, || {
             core.session_take_resume_on_launch(session_id)
@@ -117,10 +117,16 @@ impl NativeRoot {
         {
             return Ok(());
         }
-        let status = self
-            .session_entry(session_id, cx)
-            .map(|entry| entry.status)
-            .with_context(|| format!("direct chat not found: {session_id}"))?;
+        let Some(status) = self.session_entry(session_id, cx).map(|entry| entry.status) else {
+            if self.chat_lifecycle.has_exit_code(session_id)
+                || self.chat_lifecycle.is_stopping(session_id)
+                || self.sidebar.read(cx).session_archiving(session_id)
+            {
+                self.attached.remove(session_id);
+                return Ok(());
+            }
+            anyhow::bail!("direct chat not found: {session_id}");
+        };
         if self.attached.contains_key(session_id) {
             return Ok(());
         }
@@ -155,16 +161,26 @@ impl NativeRoot {
         } else {
             self.front_page_sidebar_width(cx) * self.settings(cx).app_zoom
         };
-        let chat_panel_width = if self.settings(cx).chat_panel_shown() {
-            self.settings(cx).chat_panel_width * self.settings(cx).app_zoom
+        let settings = self.settings(cx);
+        let available_px = (f32::from(bounds.width) - sidebar_width).max(0.) / settings.app_zoom;
+        let split_columns =
+            side_panel::split_columns_for_layout(Some(layout), self.panes.is_maximized(layout));
+        let (_, panel_available) = self.active_chat_panel_surface(cx);
+        let chat_panel_width = if panel_available
+            && self.chat_panel_is_open(cx)
+            && !side_panel::is_narrow(available_px, settings.chat_panel_width, split_columns)
+        {
+            settings.chat_panel_width * settings.app_zoom
         } else {
             0.
         };
         let pane_width =
             (f32::from(bounds.width) - sidebar_width - chat_panel_width).max(200.) * width_fraction;
-        let pane_height = (f32::from(bounds.height) - 16. * self.settings(cx).app_zoom).max(160.)
-            * height_fraction
-            - (PANE_HEADER_HEIGHT + 8.) * self.settings(cx).app_zoom;
+        let island_area_height = f32::from(bounds.height)
+            - (platform_ui::ISLAND_AREA_TOP + runner_app::ui::work_card::ISLAND_MARGIN)
+                * settings.app_zoom;
+        let pane_height = island_area_height.max(160.) * height_fraction
+            - (PANE_HEADER_HEIGHT + 8.) * settings.app_zoom;
         let font_size = self.settings(cx).terminal_font_size as f32 * self.settings(cx).app_zoom;
         let cell_width = font_size * 0.6;
         let line_height =
@@ -187,8 +203,16 @@ impl NativeRoot {
         } else {
             self.front_page_sidebar_width(cx) * self.settings(cx).app_zoom
         };
-        let chat_panel_width = if self.settings(cx).chat_panel_shown() {
-            self.settings(cx).chat_panel_width * self.settings(cx).app_zoom
+        let settings = self.settings(cx);
+        let available_px = (f32::from(bounds.width) - sidebar_width).max(0.) / settings.app_zoom;
+        let split_columns =
+            side_panel::split_columns_for_layout(Some(layout), self.panes.is_maximized(layout));
+        let (_, panel_available) = self.active_chat_panel_surface(cx);
+        let chat_panel_width = if panel_available
+            && self.chat_panel_is_open(cx)
+            && !side_panel::is_narrow(available_px, settings.chat_panel_width, split_columns)
+        {
+            settings.chat_panel_width * settings.app_zoom
         } else {
             0.
         };
@@ -245,17 +269,18 @@ impl NativeRoot {
             return self.remote_client.session_pending(session_id);
         }
 
-        self.stopping_sessions.contains(session_id)
+        self.chat_lifecycle.is_stopping(session_id)
             || self.sidebar_archiving_session(session_id, cx)
-            || fork_materializing(&self.forking_sessions, session_id)
-            || self.chat_transitions.contains_key(session_id)
+            || self.chat_lifecycle.is_fork_materializing(session_id)
+            || self.chat_lifecycle.has_transition(session_id)
     }
 
     pub(crate) fn session_is_interactive(&self, session_id: &str, cx: &App) -> bool {
         if self.remote_client.is_active() {
-            return self
-                .remote_client
-                .remote_terminal_interactive(session_id, cx);
+            return !self.chat_secondary_state(session_id, cx).secondary
+                && self
+                    .remote_client
+                    .remote_terminal_interactive(session_id, cx);
         }
 
         self.route == AppRoute::Chat
@@ -276,9 +301,10 @@ impl NativeRoot {
 
     pub(crate) fn cached_session_is_interactive(&self, session_id: &str, cx: &App) -> bool {
         if self.remote_client.is_active() {
-            return self
-                .remote_client
-                .remote_terminal_interactive(session_id, cx);
+            return !self.cached_chat_secondary_state(session_id).secondary
+                && self
+                    .remote_client
+                    .remote_terminal_interactive(session_id, cx);
         }
 
         self.route == AppRoute::Chat
@@ -305,8 +331,13 @@ impl NativeRoot {
             if let Some(id) = self
                 .front_page_layout()
                 .and_then(PaneLayout::focused_session_id)
+                .filter(|id| !self.chat_secondary_state(id, cx).secondary)
             {
-                self.remote_client.focus_remote_terminal(id, window, cx);
+                if !self.remote_client.focus_remote_terminal(id, window, cx) {
+                    self.chat_focus.focus(window, cx);
+                }
+            } else {
+                self.chat_focus.focus(window, cx);
             }
             return;
         }
@@ -345,10 +376,15 @@ impl NativeRoot {
         match self.ensure_active_tab_attached(window, cx) {
             Ok(()) => {
                 self.chat_error = None;
+                self.chat_restore_fallback = None;
                 self.remember_active_role(cx);
                 self.sync_active_chat_detail(cx);
                 self.mark_active_tab_viewed(window, cx);
-                self.focus_active_terminal(window, cx);
+                if self.chat_panel_effectively_maximized(cx) {
+                    self.focus_chat_panel_shown(window, cx);
+                } else {
+                    self.focus_active_terminal(window, cx);
+                }
             }
             Err(error) => self.chat_error = Some(error.to_string().into()),
         }
@@ -360,6 +396,7 @@ impl NativeRoot {
             if let Some(layout) = self.front_page_layout_mut() {
                 layout.focus_pane(pane_id);
             }
+            let _ = self.panel_session_id(cx);
             self.remote_client.mark_remote_sessions_viewed(cx);
             cx.notify();
             return;
@@ -439,6 +476,7 @@ impl NativeRoot {
             return;
         };
         let (pane_id, session_id) = &leaves[next];
+        self.side_panel.maximized = false;
         if let Some(session_id) = session_id {
             self.focus_terminal(pane_id, session_id, window, cx);
         } else {
@@ -455,8 +493,12 @@ impl NativeRoot {
     ) {
         if self.remote_client.is_active() {
             self.focus_pane(pane_id, cx);
-            self.remote_client
-                .focus_remote_terminal(session_id, window, cx);
+            if !self.chat_secondary_state(session_id, cx).secondary {
+                self.remote_client
+                    .focus_remote_terminal(session_id, window, cx);
+            } else {
+                self.chat_focus.focus(window, cx);
+            }
             return;
         }
 
@@ -551,6 +593,7 @@ impl NativeRoot {
         ) {
             Ok(true) => {
                 self.chat_error = None;
+                self.chat_restore_fallback = None;
                 cx.stop_propagation();
                 cx.notify();
             }
@@ -644,11 +687,39 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.resume_chat_with_restore(pane_id, session_id, false, window, cx);
+    }
+
+    pub(crate) fn dismiss_chat_restore_fallback(&mut self, cx: &mut Context<Self>) {
+        if self.chat_restore_fallback.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_chat_restore_in_main(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(fallback) = self.chat_restore_fallback.take() else {
+            return;
+        };
+        self.resume_chat_with_restore(&fallback.pane_id, &fallback.session_id, true, window, cx);
+    }
+
+    fn resume_chat_with_restore(
+        &mut self,
+        pane_id: &str,
+        session_id: &str,
+        restore_in_main: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let remote = self.front_page_client(cx).is_remote();
-        if !remote && self.chat_secondary_state(session_id, cx).secondary {
+        if self.chat_secondary_state(session_id, cx).secondary {
             return;
         }
-        if !remote && self.chat_transitions.contains_key(session_id) {
+        if !remote && self.chat_lifecycle.has_transition(session_id) {
             return;
         }
         let layout = self.front_page_layout().cloned();
@@ -685,30 +756,56 @@ impl NativeRoot {
                 cx,
             );
             self.chat_error = None;
+            self.chat_restore_fallback = None;
             self.app_store.update(cx, |store, store_cx| {
                 store.remove_session_activity(session_id, store_cx)
             });
-            self.session_exit_codes.remove(session_id);
+            self.chat_lifecycle.clear_exit_code(session_id);
         }
         let Some(operation) =
             WorkspaceAction::prepare(self, format!("session:{session_id}"), &["resume"], cx)
         else {
             return;
         };
+        let fallback_meta = self
+            .front_page_session(session_id, cx)
+            .map(|session| (session.cwd.clone(), session.project_id.clone()));
         let core = operation.client.clone();
+        let pane_owned = pane_id.to_owned();
         let target = session_id.to_owned();
         let resume_target = target.clone();
         let resume = cx.background_spawn(async move {
-            let result = core.resume(&resume_target, size);
+            let result = core.resume_session_with_options(
+                &resume_target,
+                size,
+                false,
+                restore_in_main && !remote,
+            );
             let gate = result
                 .as_ref()
                 .err()
                 .and_then(|error| error.version_gate.clone());
-            (result.map_err(|error| error.to_string()), gate)
+            let fallback = if !remote && !restore_in_main {
+                result.as_ref().err().and_then(|error| {
+                    let (cwd, project_id) = fallback_meta
+                        .as_ref()
+                        .map(|(cwd, pid)| (cwd.as_deref(), pid.as_deref()))
+                        .unwrap_or((None, None));
+                    crate::surfaces::worktree_restore::classify_restore_failure(
+                        core.local_daemon(),
+                        cwd,
+                        project_id,
+                        &error.message,
+                    )
+                })
+            } else {
+                None
+            };
+            (result.map_err(|error| error.to_string()), gate, fallback)
         });
         let origin_epoch = self.remote_client.ui.epoch;
         cx.spawn_in(window, async move |weak, cx| {
-            let (result, gate) = resume.await;
+            let (result, gate, fallback) = resume.await;
             let _ = weak.update_in(cx, |this, window, cx| {
                 let Some(result) = WorkspaceAction::complete_observed(
                     this,
@@ -734,22 +831,39 @@ impl NativeRoot {
                 let result = result.map(drop);
                 let layout = layout.as_ref().unwrap();
                 if this.remote_client.ui.epoch != origin_epoch {
-                    this.chat_transitions.remove(&target);
+                    this.chat_lifecycle.clear_transition(&target);
                     cx.notify();
                     return;
                 }
                 match result {
                     Ok(()) => {
+                        this.chat_restore_fallback = None;
                         this.refresh_sessions(cx);
+                        if restore_in_main {
+                            this.app_store.update(cx, |store, cx| {
+                                store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+                                store.sync_worktree_checkouts(cx);
+                            });
+                        }
                         if let Err(error) = this.ensure_attached(layout, &target, window, cx) {
-                            this.chat_transitions.remove(&target);
+                            this.chat_lifecycle.clear_transition(&target);
                             this.chat_error = Some(error.to_string().into());
                         }
                         this.sync_active_chat_detail(cx);
                     }
                     Err(error) => {
-                        this.chat_transitions.remove(&target);
-                        this.chat_error = Some(error.into());
+                        this.chat_lifecycle.clear_transition(&target);
+                        if let Some(prompt) = fallback {
+                            this.chat_restore_fallback =
+                                Some(crate::surfaces::root::ChatRestoreFallback {
+                                    pane_id: pane_owned,
+                                    session_id: target.clone(),
+                                    prompt,
+                                });
+                            this.chat_error = None;
+                        } else {
+                            this.chat_error = Some(error.into());
+                        }
                         this.refresh_sessions(cx);
                         this.sync_active_chat_detail(cx);
                         if this.route == AppRoute::Chat
@@ -783,7 +897,7 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) {
         let remote = self.front_page_client(cx).is_remote();
-        if !remote && self.chat_transitions.contains_key(session_id) {
+        if !remote && self.chat_lifecycle.has_transition(session_id) {
             return;
         }
         let layout = self.front_page_layout().cloned();
@@ -813,7 +927,8 @@ impl NativeRoot {
                 cx,
             );
             self.chat_error = None;
-            self.session_exit_codes.remove(session_id);
+            self.chat_restore_fallback = None;
+            self.chat_lifecycle.clear_exit_code(session_id);
         }
         let Some(operation) =
             WorkspaceAction::prepare(self, format!("session:{session_id}"), &["resume"], cx)
@@ -846,7 +961,7 @@ impl NativeRoot {
                 let result = result.map(drop);
                 let layout = layout.as_ref().unwrap();
                 if this.remote_client.ui.epoch != origin_epoch {
-                    this.chat_transitions.remove(&target);
+                    this.chat_lifecycle.clear_transition(&target);
                     cx.notify();
                     return;
                 }
@@ -854,13 +969,13 @@ impl NativeRoot {
                     Ok(()) => {
                         this.refresh_sessions(cx);
                         if let Err(error) = this.ensure_attached(layout, &target, window, cx) {
-                            this.chat_transitions.remove(&target);
+                            this.chat_lifecycle.clear_transition(&target);
                             this.chat_error = Some(error.to_string().into());
                         }
                         this.focus_drawer_terminal(&target, window, cx);
                     }
                     Err(error) => {
-                        this.chat_transitions.remove(&target);
+                        this.chat_lifecycle.clear_transition(&target);
                         this.chat_error = Some(error.into());
                         this.refresh_sessions(cx);
                     }

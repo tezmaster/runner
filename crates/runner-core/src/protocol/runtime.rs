@@ -7,6 +7,7 @@ use std::collections::HashSet;
 pub struct RuntimeLaunchOptions {
     pub bypass: bool,
     pub remote_plugin_catalog: bool,
+    pub tui_workspace: bool,
     pub status_hooks: bool,
     #[serde(default)]
     pub custom_flags: String,
@@ -17,6 +18,7 @@ impl Default for RuntimeLaunchOptions {
         Self {
             bypass: false,
             remote_plugin_catalog: true,
+            tui_workspace: false,
             status_hooks: true,
             custom_flags: String::new(),
         }
@@ -28,6 +30,7 @@ impl Default for RuntimeLaunchOptions {
 pub enum RuntimeLaunchOption {
     Bypass,
     RemotePluginCatalog,
+    TuiWorkspace,
     StatusHooks,
 }
 
@@ -38,17 +41,8 @@ impl RuntimeLaunchOption {
                 runtime,
                 Runtime::Codex | Runtime::ClaudeCode | Runtime::Antigravity
             ),
-            Self::RemotePluginCatalog => runtime == Runtime::Codex,
-            Self::StatusHooks => {
-                matches!(
-                    runtime,
-                    Runtime::Codex
-                        | Runtime::ClaudeCode
-                        | Runtime::Pi
-                        | Runtime::Copilot
-                        | Runtime::OpenCode
-                ) || (runtime == Runtime::Grok && !cfg!(windows))
-            }
+            Self::RemotePluginCatalog | Self::TuiWorkspace => runtime == Runtime::Codex,
+            Self::StatusHooks => runtime == Runtime::Copilot,
         }
     }
 }
@@ -58,6 +52,7 @@ impl RuntimeLaunchOptions {
         match option {
             RuntimeLaunchOption::Bypass => self.bypass,
             RuntimeLaunchOption::RemotePluginCatalog => self.remote_plugin_catalog,
+            RuntimeLaunchOption::TuiWorkspace => self.tui_workspace,
             RuntimeLaunchOption::StatusHooks => self.status_hooks,
         }
     }
@@ -65,6 +60,7 @@ impl RuntimeLaunchOptions {
         match option {
             RuntimeLaunchOption::Bypass => self.bypass = enabled,
             RuntimeLaunchOption::RemotePluginCatalog => self.remote_plugin_catalog = enabled,
+            RuntimeLaunchOption::TuiWorkspace => self.tui_workspace = enabled,
             RuntimeLaunchOption::StatusHooks => self.status_hooks = enabled,
         }
     }
@@ -86,6 +82,7 @@ pub enum RuntimeCommandNote {
     ClaudeBypass,
     AntigravityBypass,
     CatalogOff,
+    TuiWorkspaceOff,
     CustomFlags,
     StatusHooks,
     HooksBypass,
@@ -128,6 +125,15 @@ pub enum RuntimeRowState {
     InvalidOverride,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeSignInStatus {
+    SignedIn,
+    SignInNeeded,
+    #[default]
+    Unknown,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShellDiscoveryStatus {
     pub shell: Option<String>,
@@ -162,12 +168,16 @@ pub struct RuntimeExecutableStatus {
     pub min_version: Option<String>,
     #[serde(default)]
     pub below_minimum: bool,
+    #[serde(default)]
+    pub sign_in: RuntimeSignInStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeStatusResponse {
     pub shell: ShellDiscoveryStatus,
     pub runtimes: Vec<RuntimeExecutableStatus>,
+    #[serde(default)]
+    pub npm_available: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -438,10 +448,28 @@ impl RuntimeUpdateState {
         }
     }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeTaskKind {
+    #[default]
+    Update,
+    Install,
+}
+
+pub const NODEJS_DOWNLOAD_URL: &str = "https://nodejs.org";
+
+pub fn npm_install_command(runtime: Runtime) -> Option<String> {
+    super::runtime_metadata::catalog_for(runtime)
+        .and_then(|catalog| catalog.npm_package)
+        .map(|package| format!("npm install -g {package}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeUpdateTask {
     pub id: String,
     pub runtime: Runtime,
+    #[serde(default)]
+    pub kind: RuntimeTaskKind,
     pub from_version: Option<String>,
     pub to_version: Option<String>,
     pub state: RuntimeUpdateState,

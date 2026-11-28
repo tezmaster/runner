@@ -1,6 +1,6 @@
 pub(crate) mod antigravity;
 pub(crate) mod catalog;
-pub(crate) mod claude_code;
+pub mod claude_code;
 pub(crate) mod codex;
 pub(crate) mod copilot;
 pub(crate) mod cursor_agent;
@@ -82,6 +82,7 @@ pub struct LaunchContext<'a> {
     pub model: Option<&'a str>,
     pub effort: Option<&'a str>,
     pub codex_speed: Option<CodexSpeed>,
+    pub codex_tui_workspace: bool,
     pub system_prompt: Option<&'a str>,
     pub first_turn: Option<&'a str>,
 }
@@ -174,16 +175,14 @@ pub struct CaptureContext {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalEvent {
-    CodexAttention(bool),
     Activity(crate::session::runtime::SessionActivityState),
     Title(crate::session::runtime::SessionActivityState),
     Ready(crate::session::runtime::SessionActivityState),
 }
 impl TerminalEvent {
-    pub(crate) fn state(self) -> Option<crate::session::runtime::SessionActivityState> {
+    pub(crate) fn state(self) -> crate::session::runtime::SessionActivityState {
         match self {
-            Self::CodexAttention(_) => None,
-            Self::Activity(state) | Self::Title(state) | Self::Ready(state) => Some(state),
+            Self::Activity(state) | Self::Title(state) | Self::Ready(state) => state,
         }
     }
 }
@@ -195,11 +194,6 @@ pub struct TerminalInput {
 }
 pub trait TerminalAdapter: Send {
     fn on_output(&mut self, bytes: &[u8]) -> Option<TerminalEvent>;
-    /// Drain the latest native wait-state change after `on_output`, independently of activity.
-    /// `true` holds delivery for human attention; `false` releases that native hold.
-    fn take_attention(&mut self) -> Option<bool> {
-        None
-    }
     // Called after on_output; adapters may release deferred byte evidence here.
     fn output_activity_bytes(&self, bytes: &[u8]) -> usize {
         bytes.len()
@@ -324,6 +318,132 @@ pub struct UsageSource {
     ) -> Result<crate::usage::UsageReading, crate::usage::UnavailableReason>,
 }
 
+pub type AccountUsageResult = (
+    String,
+    std::result::Result<crate::usage::UsageReading, crate::usage::UnavailableReason>,
+);
+
+pub struct AccountResumeContext<'a> {
+    pub pool: &'a crate::db::DbPool,
+    pub shell_env: &'a std::collections::BTreeMap<String, String>,
+    pub previous: Option<&'a crate::model::LaunchDefinition>,
+    pub prior_key: Option<&'a str>,
+    pub cwd: Option<&'a str>,
+    pub fresh: bool,
+}
+
+pub struct AccountForkContext<'a> {
+    pub pool: &'a crate::db::DbPool,
+    pub shell_env: &'a std::collections::BTreeMap<String, String>,
+    pub source: &'a crate::model::LaunchDefinition,
+    pub source_key: &'a str,
+    pub cwd: Option<&'a str>,
+}
+
+pub trait UsageAccountsSnapshot: Send + Sync {
+    fn active_account_id(&self) -> &str;
+
+    fn prepare_refresh(&self, _core: &crate::AppCore) {}
+
+    fn fetch_usage(
+        &self,
+        _core: &crate::AppCore,
+        _env: &crate::shell_path::LoginShellEnv,
+        _is_denied: &dyn Fn(&str, bool) -> bool,
+    ) -> Option<Vec<AccountUsageResult>> {
+        None
+    }
+}
+
+pub trait RuntimeAccounts: Send + Sync {
+    fn prepare_spawn(
+        &self,
+        _pool: &crate::db::DbPool,
+        _role: &mut crate::model::Role,
+        _shell_env: &std::collections::BTreeMap<String, String>,
+        _definition: &mut crate::model::LaunchDefinition,
+        _mission: bool,
+    ) -> crate::error::Result<()> {
+        Ok(())
+    }
+
+    fn prepare_resume(
+        &self,
+        _ctx: &AccountResumeContext<'_>,
+        _role: &mut crate::model::Role,
+        _definition: &mut Option<crate::model::LaunchDefinition>,
+    ) -> crate::error::Result<()> {
+        Ok(())
+    }
+
+    fn apply_resume_plan(
+        &self,
+        _definition: Option<&mut crate::model::LaunchDefinition>,
+        _role: &mut crate::model::Role,
+        _plan: &mut ResumePlan,
+        _prior_key: Option<&str>,
+        _cwd: Option<&str>,
+    ) {
+    }
+
+    fn prepare_fork(
+        &self,
+        _ctx: &AccountForkContext<'_>,
+        _role: &mut crate::model::Role,
+        _fork_definition: &mut crate::model::LaunchDefinition,
+        _plan: &mut ForkPlan,
+    ) -> crate::error::Result<()> {
+        Ok(())
+    }
+
+    fn apply_spawn_spec(
+        &self,
+        _pool: &crate::db::DbPool,
+        _definition: &crate::model::LaunchDefinition,
+        _role: &crate::model::Role,
+        _spec: &mut SpawnSpec,
+    ) -> crate::error::Result<()> {
+        Ok(())
+    }
+
+    fn conversation_origin(&self, _definition: &crate::model::LaunchDefinition) -> Option<PathBuf> {
+        None
+    }
+
+    fn conversation_exists_in(
+        &self,
+        _origin: &Path,
+        _cwd: Option<&str>,
+        _key: &str,
+    ) -> Option<bool> {
+        None
+    }
+
+    fn active_account_id(&self, _pool: &crate::db::DbPool) -> Option<String> {
+        None
+    }
+
+    fn refresh_if_multiple(&self, _core: &crate::AppCore) {}
+
+    fn usage_snapshot(&self, _pool: &crate::db::DbPool) -> Option<Box<dyn UsageAccountsSnapshot>> {
+        None
+    }
+
+    fn load_usage_lkg(
+        &self,
+        _lkg: &crate::db::UsageLkg,
+    ) -> std::collections::BTreeMap<String, crate::usage::AgentUsage> {
+        std::collections::BTreeMap::new()
+    }
+
+    fn save_usage_lkg(
+        &self,
+        _lkg: &mut crate::db::UsageLkg,
+        _accounts: std::collections::BTreeMap<String, crate::usage::AgentUsage>,
+    ) {
+    }
+}
+
 pub type SkillState = Box<dyn Fn(&crate::skills::SkillEntry) -> crate::skills::GlobalState>;
 pub type SkillToggle =
     fn(&Path, Option<&Path>, &Path, bool) -> crate::error::Result<crate::skills::SkillCatalog>;
@@ -369,9 +489,45 @@ pub struct McpConfig {
     pub supports_http: bool,
 }
 
+/// Terminal adapter for OSC 7501 runtimes without custom title/startup parsing:
+/// strips valid OSC 7501 sequences from raw byte-activity counts so quiet status
+/// probes or reports never wake the silence fallback.
+#[derive(Default)]
+pub(crate) struct ProgramStatusTerminal {
+    filter: runner_terminal::program_status::ActivityFilter,
+}
+
+impl TerminalAdapter for ProgramStatusTerminal {
+    fn on_output(&mut self, bytes: &[u8]) -> Option<TerminalEvent> {
+        self.filter.observe(bytes);
+        None
+    }
+    fn output_activity_bytes(&self, _bytes: &[u8]) -> usize {
+        self.filter.activity_bytes()
+    }
+    fn on_input(&mut self, _bytes: &[u8]) -> TerminalInput {
+        TerminalInput::default()
+    }
+    fn held_activity(&self) -> Option<crate::session::runtime::SessionActivityState> {
+        None
+    }
+    fn hooks_unavailable(&mut self) {}
+    fn accept_event(&mut self, _event: &crate::session::state::agent::AgentEvent) -> bool {
+        true
+    }
+}
+
 pub fn unbatched_status_semantics() -> StatusSemantics {
-    // Standalone reducer events historically use Claude's hook semantics.
-    claude_code::ClaudeCode.status_semantics()
+    // Standalone reducer tests historically use Claude's legacy hook semantics.
+    StatusSemantics {
+        interaction_prefix: Some("claude"),
+        compaction: CompactionPolicy::ResumeUnfinishedTurn,
+        compaction_requires_start: true,
+        permission_prompt: PermissionPromptPolicy::VisibleCandidates,
+        elicitation_uses_requests: true,
+        idle_clears_compaction: true,
+        ..Default::default()
+    }
 }
 
 pub trait RuntimeAdapter: Send + Sync {
@@ -418,7 +574,13 @@ pub trait RuntimeAdapter: Send + Sync {
     fn token_history(&self) -> Option<&'static TokenHistory> {
         None
     }
+    fn latest_manifest_url(&self) -> Option<&'static str> {
+        None
+    }
     fn usage(&self) -> Option<&'static UsageSource> {
+        None
+    }
+    fn accounts(&self) -> Option<&'static dyn RuntimeAccounts> {
         None
     }
     fn mcp_path(
@@ -545,6 +707,13 @@ pub trait RuntimeAdapter: Send + Sync {
         None
     }
     fn startup_delivery_uses_hooks(&self, _pending_turn: bool) -> bool {
+        false
+    }
+    /// Whether startup delivery waits for an OSC 7501 program-status report
+    /// (or transcript turn outcome) instead of releasing on quiet startup output,
+    /// protecting folder-trust prompts and first turns on runtimes that always
+    /// emit OSC 7501.
+    fn startup_delivery_waits_for_program_status(&self, _pending_turn: bool) -> bool {
         false
     }
     /// Whether a resumed or forked conversation sends its startup hook, so a report's

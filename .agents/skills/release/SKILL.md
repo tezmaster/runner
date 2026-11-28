@@ -18,7 +18,7 @@ An explicit request to `run` authorizes the bump commit, the push, the tag, and 
 1. **Preflight — stop on any failure and report it.**
    - `<version>` must match `^[0-9]+\.[0-9]+\.[0-9]+$` and be greater than the current tag from `gh release list`.
    - `git fetch origin`; require branch `main`, a clean tree, and `git rev-parse main origin/main` equal. Everything meant for the release is already merged.
-   - CI on `origin/main` is green: `gh run list --branch main --workflow ci.yaml --limit 1 --json conclusion`.
+   - CI is green on the newest `origin/main` commit that changes code: `gh run list --branch main --workflow ci.yaml --limit 5 --json conclusion,headSha`. Doc-only commits after it (`docs/`, Markdown, `examples/`) do not wait for their own run: bump straight away. The bump push cancels that run, and `release.yml`'s publish job waits for CI on the tagged commit anyway (Jason, 2026-11-20).
    - No release run is in flight: `gh run list --workflow release.yml --limit 3 --json status`.
 2. **Bump.** Set `version` under `[workspace.package]` in the root `Cargo.toml` to `<version>`. Every crate inherits it with `version.workspace = true` (since #635), so there is no per-crate edit. Run `cargo check --workspace` to refresh `Cargo.lock`, which updates each crate's entry, then `cargo test -p runner-app --test bundle_mac`. Commit `Cargo.toml` and `Cargo.lock` as `chore: bump version to <version>` and push `main`.
 3. **Tag.** `git tag -a v<version> -m "Runner <version>" && git push origin v<version>`. The push starts `release.yml`.
@@ -135,10 +135,11 @@ Write one English plain-text post within 280 weighted characters, counting each 
 
 ### Save and hand off
 
-- Canonical Chinese draft: `social/references/platforms/wechat/runner-<version>-user-group.md`, shared with linux.do by reference rather than a duplicate post file.
-- Canonical Discord draft: `social/references/platforms/discord/runner-<version>-release.md`.
-- Canonical X draft: `social/x/drafts/runner-<version>-release.md`. Follow the existing original-post format: draft date and status, agent authorship, weighted length, a copyable `text` fence, source release URL and space for Jason's response. Link it from `social/x/runner/README.md`.
-- For WeChat/linux.do and Discord, follow the existing draft metadata pattern: date, `status: draft`, intended venue(s), language, agent authorship and source release URL, then the copyable post body. Update the platform README indexes and link the shared Chinese draft from `social/linux-do/README.md`. A draft is not evidence of publication; preserve published copy if one already exists.
+- Save all three channel drafts together in `social/runner/releases/<version>/`:
+  - Chinese (WeChat / linux.do): `social/runner/releases/<version>/wechat-linuxdo.md` (rendered linux.do changelog screenshot PNGs, when created, live alongside it in the same folder).
+  - Discord: `social/runner/releases/<version>/discord.md`.
+  - X: `social/runner/releases/<version>/x.md`. Follow the existing original-post format: draft date and status, agent authorship, weighted length, a copyable `text` fence, source release URL and space for Jason's response.
+- For WeChat/linux.do and Discord, follow the existing draft metadata pattern: date, `status: draft`, intended venue(s), language, agent authorship and source release URL, then the copyable post body. Add one row to `social/runner/releases/README.md` (the platform READMEs already link there). A draft is not evidence of publication; preserve published copy if one already exists.
 - Also export the bodies without metadata to `/tmp/runner-v<version>-release-note.zh-CN.txt`, `/tmp/runner-v<version>-release-note.en.md` (Discord) and `/tmp/runner-v<version>-release-note.x.en.txt` for easy copying. The social repo is the durable record; `/tmp` is only a convenience copy.
 - Review the social diff and follow its standing commit/push authorization, preserving unrelated edits. This does not authorize git writes in the Runner repo.
 - Show the requested platform or language in the reply (all three posts when neither is specified), with `text` fences for Chinese and X, and link all three saved drafts. Do not post to any platform; the user does that.

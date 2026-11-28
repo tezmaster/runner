@@ -537,7 +537,7 @@ pub(crate) fn set_live_agent_session_key(
                     if let Some(account) = &mut definition.claude_account {
                         // A new conversation belongs to the running account; an existing
                         // conversation selected again can still live in the old folder.
-                        let exists = crate::claude_accounts::transcript(
+                        let exists = crate::runtimes::claude_code::accounts::transcript(
                             &account.origin_folder,
                             row.cwd.as_deref(),
                             key,
@@ -883,6 +883,33 @@ pub fn set_files_root(conn: &Connection, id: &str, root: Option<&str>) -> rusqli
     )
 }
 
+pub fn set_cwd(conn: &Connection, id: &str, cwd: &str) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE sessions SET cwd = ?2 WHERE id = ?1",
+        rusqlite::params![id, cwd],
+    )
+}
+
+#[derive(Deserialize)]
+pub struct MissionCwdRow {
+    pub id: String,
+    pub cwd: Option<String>,
+    pub project_id: Option<String>,
+    pub status: SessionStatus,
+}
+
+pub fn list_mission_cwd_rows(
+    conn: &Connection,
+    mission_id: &str,
+) -> rusqlite::Result<Vec<MissionCwdRow>> {
+    let mut stmt =
+        conn.prepare("SELECT id, cwd, project_id, status FROM sessions WHERE mission_id = ?1")?;
+    let rows = stmt.query_map(rusqlite::params![mission_id], |row| {
+        from_row::<MissionCwdRow>(row).map_err(de_err)
+    })?;
+    rows.collect()
+}
+
 pub fn set_title(conn: &Connection, id: &str, title: Option<&str>) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE sessions SET title = ?2 WHERE id = ?1",
@@ -890,6 +917,7 @@ pub fn set_title(conn: &Connection, id: &str, title: Option<&str>) -> rusqlite::
     )
 }
 
+/// A chat's latest name wins, so a new agent title replaces the person's.
 pub fn set_live_title(
     conn: &Connection,
     id: &str,
@@ -897,7 +925,9 @@ pub fn set_live_title(
     expected_started_at: Option<&str>,
 ) -> rusqlite::Result<usize> {
     conn.execute(
-        "UPDATE sessions SET live_title = ?2
+        "UPDATE sessions
+            SET live_title = ?2,
+                title = CASE WHEN ?2 IS NOT NULL AND mission_id IS NULL THEN NULL ELSE title END
           WHERE id = ?1
             AND started_at IS ?3
             AND live_title IS NOT ?2
@@ -926,6 +956,8 @@ pub struct MissionSessionRow {
     pub agent_session_key: Option<String>,
     pub handle: String,
     pub runtime: String,
+    pub agent_model: Option<String>,
+    pub agent_effort: Option<String>,
     pub lead: bool,
 }
 
@@ -950,6 +982,13 @@ fn session_from_row_db(row: SessionRowDb) -> rusqlite::Result<Session> {
         started_at: row.started_at,
         stopped_at: row.stopped_at,
     })
+}
+
+fn known_launch_setting(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.eq_ignore_ascii_case("default"))
+        .map(str::to_owned)
 }
 
 /// Non-archived sessions of a mission in slot-roster order, joined with
@@ -981,12 +1020,26 @@ pub fn list_for_mission(
         let lead: bool = row.get("lead")?;
         let agent_session_key = db_row.agent_session_key.clone();
         let live_title = db_row.live_title.clone();
+        let agent_model = known_launch_setting(
+            db_row
+                .launch_definition
+                .as_ref()
+                .and_then(|definition| definition.model.as_deref()),
+        );
+        let agent_effort = known_launch_setting(
+            db_row
+                .launch_definition
+                .as_ref()
+                .and_then(|definition| definition.effort.as_deref()),
+        );
         Ok(MissionSessionRow {
             session: session_from_row_db(db_row)?,
             live_title,
             agent_session_key,
             handle,
             runtime,
+            agent_model,
+            agent_effort,
             lead,
         })
     })?;
@@ -1102,7 +1155,6 @@ pub fn direct_title(chat: &DirectSessionRow) -> String {
         None,
         chat.row.live_title.as_deref(),
         runtime,
-        handle,
         chat.row.cwd.as_deref(),
     )
     .unwrap_or_else(|| {
@@ -1308,7 +1360,7 @@ mod tests {
     }
 
     #[test]
-    fn live_titles_survive_reopen_and_resume_but_not_a_fresh_conversation() {
+    fn live_titles_survive_reopen_and_resume_but_not_a_fresh_conversation_and_latest_name_wins() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("runner.db");
         let started = Utc::now();
@@ -1327,6 +1379,8 @@ mod tests {
                 set_live_title(&conn, &row.id, Some("Cars"), Some(&stamp)).unwrap(),
                 1
             );
+            assert_eq!(get_row(&conn, &row.id).unwrap().unwrap().title, None);
+            set_title(&conn, &row.id, Some("Manual name")).unwrap();
             assert_eq!(
                 set_live_title(&conn, &row.id, Some("Cars"), Some(&stamp)).unwrap(),
                 0
@@ -1363,15 +1417,45 @@ mod tests {
             set_live_title(&conn, &row.id, Some("New topic"), Some(&stamp)).unwrap(),
             1
         );
+        assert_eq!(get_row(&conn, &row.id).unwrap().unwrap().title, None);
+        set_title(&conn, &row.id, Some("Renamed again")).unwrap();
         assert_eq!(
             set_live_title(&conn, &row.id, None, Some(&stamp)).unwrap(),
             1
+        );
+        assert_eq!(
+            get_row(&conn, &row.id).unwrap().unwrap().title.as_deref(),
+            Some("Renamed again")
         );
         assert_eq!(
             set_live_title(&conn, &row.id, None, Some(&stamp)).unwrap(),
             0
         );
         assert_eq!(get_row(&conn, &row.id).unwrap().unwrap().live_title, None);
+    }
+
+    #[test]
+    fn mission_member_titles_survive_new_live_titles() {
+        let pool = db::open_in_memory().unwrap();
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO missions (id, title, status, started_at) VALUES ('m1', 'M', 'running', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let mut row = SessionRowDb::new_running("member".into());
+        row.mission_id = Some("m1".into());
+        row.agent_runtime = Some("codex".into());
+        row.title = Some("Member name".into());
+        insert(&conn, &row).unwrap();
+        assert_eq!(
+            set_live_title(&conn, &row.id, Some("Topic"), None).unwrap(),
+            1
+        );
+        assert_eq!(
+            get_row(&conn, &row.id).unwrap().unwrap().title.as_deref(),
+            Some("Member name")
+        );
     }
 
     #[test]
@@ -2087,8 +2171,12 @@ mod launch_definition_tests {
         assert_eq!(read(), row);
 
         let existing_key = uuid::Uuid::new_v4().to_string();
-        let existing =
-            crate::claude_accounts::transcript(&native, row.cwd.as_deref(), &existing_key).unwrap();
+        let existing = crate::runtimes::claude_code::accounts::transcript(
+            &native,
+            row.cwd.as_deref(),
+            &existing_key,
+        )
+        .unwrap();
         std::fs::create_dir_all(existing.parent().unwrap()).unwrap();
         std::fs::write(existing, "existing conversation").unwrap();
         assert!(

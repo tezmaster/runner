@@ -19,18 +19,18 @@ use std::time::Duration;
 use gpui::prelude::*;
 
 use gpui::{
-    div, px, rems, svg, AnyElement, BoxShadow, Context, CursorStyle, Entity, FontWeight,
-    KeyDownEvent, PathPromptOptions, Pixels, ScrollHandle, SharedString, Subscription, Window,
+    div, px, rems, svg, AnyElement, BoxShadow, Context, Entity, FontWeight, KeyDownEvent,
+    PathPromptOptions, Pixels, ScrollHandle, SharedString, Subscription, Window,
 };
 
 #[cfg(target_os = "macos")]
 use runner_app::terminal_ime::OptionAsMeta;
 
 use runner_app::ui::{
-    focus_ring, working_dir_text_field, Button, ButtonSize, ButtonVariant, IconButton,
-    IconButtonSize, PaneHeader, Scrollbar, SelectHandler, SelectLeading, SelectOption,
-    SettingsCard, SettingsRow, StepHandler, Stepper, StyledSelect, TextField, Toggle,
-    WorkingDirField,
+    focus_ring_with_offset, working_dir_text_field, Button, ButtonSize, ButtonVariant, IconButton,
+    IconButtonSize, PaneHeader, Scrollbar, SegmentOption, SegmentedControl, SelectHandler,
+    SelectLeading, SelectOption, SettingsCard, SettingsRow, StepHandler, Stepper, StyledSelect,
+    TextField, Toggle, WorkingDirField,
 };
 
 use runner_core::protocol::command::{
@@ -84,6 +84,7 @@ pub(crate) enum SettingsPane {
     Usage,
     Skills,
     Mcp,
+    Privacy,
     Updates,
     About,
     Archived,
@@ -105,6 +106,7 @@ impl SettingsPane {
             Some("usage") => Self::Usage,
             Some("mcp") => Self::Mcp,
             Some("skills") => Self::Skills,
+            Some("privacy") => Self::Privacy,
             Some("updates") => Self::Updates,
             Some("about") | Some("diagnostics") => Self::About,
             Some("archived") => Self::Archived,
@@ -128,6 +130,7 @@ impl SettingsPane {
             Self::Usage => "usage",
             Self::Skills => "skills",
             Self::Mcp => "mcp",
+            Self::Privacy => "privacy",
             Self::Updates => "updates",
             Self::About => "about",
             Self::Archived => "archived",
@@ -150,6 +153,7 @@ impl SettingsPane {
             Self::Usage => crate::i18n::text("ui.usage"),
             Self::Skills => crate::i18n::text("ui.skills"),
             Self::Mcp => "MCP",
+            Self::Privacy => crate::i18n::text("privacy.title"),
             Self::Updates => crate::i18n::text("ui.updates"),
             Self::About => crate::i18n::text("ui.about"),
             Self::Archived => crate::i18n::text("ui.archived"),
@@ -159,9 +163,17 @@ impl SettingsPane {
     /// Row labels the Settings search matches besides the pane's own label.
     fn search_terms(self) -> Vec<&'static str> {
         let keys: &[&'static str] = match self {
+            Self::General => &[
+                "settings.file_links",
+                "settings.file_link_open_in",
+                "settings.file_link_editor",
+            ],
             Self::Appearance => &[
+                "appearance.mode",
                 "ui.theme",
                 "ui.window_material",
+                "appearance.light_mode_theme",
+                "appearance.dark_mode_theme",
                 "ui.light_theme",
                 "ui.dark_theme",
             ],
@@ -175,6 +187,20 @@ impl SettingsPane {
                 "terminal.option_as_meta",
                 "terminal.scrollback",
                 "terminal.copy_on_select",
+            ],
+            Self::SidePanel => &[
+                "side_panel.show",
+                "side_panel.surfaces",
+                "ui.files",
+                "ui.changes",
+                "ui.sessions",
+            ],
+            Self::Privacy => &[
+                "privacy.telemetry_section",
+                "privacy.heartbeat_label",
+                "privacy.install_id_label",
+                "privacy.reset_id",
+                "privacy.honors_dnt",
             ],
             Self::About => &["ui.application_logs"],
             _ => &[],
@@ -198,6 +224,7 @@ impl SettingsPane {
             Self::Usage => "gauge.svg",
             Self::Skills => "file-text.svg",
             Self::Mcp => "plug.svg",
+            Self::Privacy => "shield.svg",
             Self::Updates => "refresh-cw.svg",
             Self::About => "info.svg",
             Self::Archived => "archive.svg",
@@ -221,7 +248,11 @@ const INTEGRATION_PANES: &[SettingsPane] = &[SettingsPane::Agents, SettingsPane:
 
 const CLOUD_PANES: &[SettingsPane] = &[SettingsPane::Account, SettingsPane::Remote];
 
-const SYSTEM_PANES: &[SettingsPane] = &[SettingsPane::Updates, SettingsPane::About];
+const SYSTEM_PANES: &[SettingsPane] = &[
+    SettingsPane::Privacy,
+    SettingsPane::Updates,
+    SettingsPane::About,
+];
 
 const NAV_GROUPS: &[(&str, &[SettingsPane])] = &[
     ("ui.app", APP_PANES),
@@ -269,6 +300,7 @@ fn launch_dims_for(
 #[derive(Clone, Copy)]
 enum SettingsSelection {
     Language,
+    FileLinkEditor,
     DefaultCrew,
     TerminalFont,
     TerminalCursor,
@@ -307,17 +339,20 @@ pub(crate) struct SettingsState {
     pub(crate) usage_threshold: Entity<StyledSelect>,
     pub(crate) usage_interval: Entity<StyledSelect>,
     pub(crate) language: Entity<StyledSelect>,
+    pub(crate) file_link_editor: Entity<StyledSelect>,
     pub(crate) quit_behavior: Entity<StyledSelect>,
     agents: Option<Entity<settings::agents::AgentsPane>>,
+    pub(crate) privacy: Option<Entity<settings::privacy::PrivacyPane>>,
     updates: Option<Entity<settings::updates::UpdatesPane>>,
     about: Option<Entity<settings::about::AboutPane>>,
-    archived: Option<Entity<settings::archived::ArchivedPane>>,
+    pub(crate) archived: Option<Entity<settings::archived::ArchivedPane>>,
     nav_scroll: ScrollHandle,
     nav_scrollbar: Entity<Scrollbar>,
     content_scroll: ScrollHandle,
     content_scrollbar: Entity<Scrollbar>,
     command_install_activity: Option<CommandInstallActivity>,
     command_install_error: Option<(CommandInstallActivity, PathBuf, String)>,
+    command_install_task: Option<gpui::Task<()>>,
     save_generation: u64,
     _subscriptions: Vec<Subscription>,
 }
@@ -512,6 +547,14 @@ impl SettingsState {
             SettingsSelection::Language,
             cx,
         );
+        let file_link_editor = settings_select(
+            &root,
+            "settings-file-link-editor",
+            settings.file_link_editor.key(),
+            crate::surfaces::files::file_link_editor_options(cx),
+            SettingsSelection::FileLinkEditor,
+            cx,
+        );
         let quit_behavior = settings_select(
             &root,
             "settings-quit-behavior",
@@ -581,8 +624,10 @@ impl SettingsState {
             usage_threshold,
             usage_interval,
             language,
+            file_link_editor,
             quit_behavior,
             agents: None,
+            privacy: None,
             updates: None,
             about: None,
             archived: None,
@@ -592,6 +637,7 @@ impl SettingsState {
             content_scrollbar,
             command_install_activity: None,
             command_install_error: None,
+            command_install_task: None,
             save_generation: 0,
             _subscriptions: vec![
                 font_subscription,
@@ -719,7 +765,8 @@ fn settings_select(
         // Room for the sample icons beside the longest name, Catppuccin.
         SettingsSelection::FileIcons => Some(FILE_ICONS_SELECT_WIDTH),
         SettingsSelection::Language => Some(SETTINGS_SELECT_WIDTH),
-        SettingsSelection::DefaultCrew
+        SettingsSelection::FileLinkEditor
+        | SettingsSelection::DefaultCrew
         | SettingsSelection::TerminalFont
         | SettingsSelection::TerminalCursor
         | SettingsSelection::TerminalScrollback
@@ -843,9 +890,6 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_active() {
-            return;
-        }
         if matches!(pane, SettingsPane::Skills | SettingsPane::Mcp) {
             self.enter_settings_pane(SettingsPane::Agents, window, cx);
             let tab = if pane == SettingsPane::Skills {
@@ -880,10 +924,33 @@ impl NativeRoot {
                 store.refresh_runner_skill_status();
             });
             self.settings_return_route = self.route.clone();
+            self.settings_return_remote_drawer_shell = self
+                .remote_client
+                .remote_mission_workspace()
+                .filter(|_| self.remote_client.is_active())
+                .and_then(|workspace| workspace.read(cx).active_remote_drawer_shell(window, cx));
             self.settings_page.search_query.clear();
             self.settings_page
                 .search
                 .update(cx, |input, input_cx| input.reset("", input_cx));
+            self.usage.close();
+            self.remote_client.ui.picker_open = false;
+            if self.remote_client.ui.pair.take().is_some() {
+                self.remote_client.ui.pair_generation += 1;
+            }
+            self.remote_client.sync_usage_popover(false, cx);
+            self.update_popover.close_without_focus();
+            let palette = self.command_palette.clone();
+            window.defer(cx, move |_, cx| {
+                palette.update(cx, |palette, palette_cx| {
+                    palette.dismiss_without_focus(palette_cx)
+                });
+            });
+            if let Some(sidebar) = self.remote_client.sidebar() {
+                sidebar.update(cx, |sidebar, sidebar_cx| {
+                    sidebar.clear_shortcut_pills(sidebar_cx);
+                });
+            }
             self.dismiss_sidebar_transients(cx);
             self.set_route(AppRoute::Settings, cx);
         }
@@ -918,6 +985,18 @@ impl NativeRoot {
                 let _ = self.core(cx).runtime_check_updates(false);
             }
             SettingsPane::Skills | SettingsPane::Mcp => {}
+            SettingsPane::Privacy => {
+                if self.settings_page.privacy.is_none() {
+                    let app_store = self.app_store.clone();
+                    self.settings_page.privacy =
+                        Some(cx.new(|pane_cx| {
+                            settings::privacy::PrivacyPane::new(app_store, pane_cx)
+                        }));
+                }
+                if let Some(privacy) = self.settings_page.privacy.clone() {
+                    privacy.update(cx, |pane, pane_cx| pane.refresh(pane_cx));
+                }
+            }
             SettingsPane::Updates => {
                 if self.settings_page.updates.is_none() {
                     let app_store = self.app_store.clone();
@@ -953,8 +1032,10 @@ impl NativeRoot {
                     archived.update(cx, |pane, pane_cx| pane.refresh(pane_cx));
                 }
             }
-            SettingsPane::General
-            | SettingsPane::Appearance
+            SettingsPane::General => {
+                self.sync_file_link_editor_select(cx);
+            }
+            SettingsPane::Appearance
             | SettingsPane::Terminal
             | SettingsPane::Shortcuts
             | SettingsPane::SidePanel
@@ -971,10 +1052,6 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_active() {
-            return;
-        }
-
         self.enter_settings_pane(SettingsPane::from_route(pane), window, cx);
     }
 
@@ -990,6 +1067,8 @@ impl NativeRoot {
                 .into_iter()
                 .find(|language| language.key() == value)
                 .is_some_and(|language| update_if_changed(&mut settings.language, language)),
+            SettingsSelection::FileLinkEditor => crate::app_settings::FileLinkEditor::parse(value)
+                .is_some_and(|editor| update_if_changed(&mut settings.file_link_editor, editor)),
             SettingsSelection::DefaultCrew => {
                 update_if_changed(&mut settings.default_crew_id, value.to_owned())
             }
@@ -1055,6 +1134,31 @@ impl NativeRoot {
             select.set_value(files_font_value(files.as_ref()), cx);
             select.set_options(options, cx);
         });
+    }
+
+    pub(crate) fn sync_file_link_editor_select(&self, cx: &mut Context<Self>) {
+        let value = self.settings(cx).file_link_editor.key();
+        let options = crate::surfaces::files::file_link_editor_options(cx);
+        self.settings_page
+            .file_link_editor
+            .update(cx, |select, cx| {
+                select.set_options(options, cx);
+                if select.value() != value {
+                    select.set_value(value, cx);
+                }
+            });
+    }
+
+    pub(super) fn set_file_link_open_in(
+        &mut self,
+        open_in: crate::app_settings::FileLinkOpenIn,
+        cx: &mut Context<Self>,
+    ) {
+        if self.update_app_settings(cx, true, |settings| {
+            update_if_changed(&mut settings.file_link_open_in, open_in)
+        }) {
+            cx.notify();
+        }
     }
 
     /// Settings → Side panel's selects follow a change made in another
@@ -1154,14 +1258,15 @@ impl NativeRoot {
         }
     }
 
-    fn set_runner_skill_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+    pub(crate) fn set_runner_skill_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if !self.update_app_settings(cx, true, |settings| {
             update_if_changed(&mut settings.runner_skill_enabled, enabled)
         }) {
             return;
         }
-        self.app_store
-            .update(cx, |store, _| store.initialize_skill_defaults());
+        self.app_store.update(cx, |store, store_cx| {
+            store.schedule_skill_defaults_reconcile(store_cx);
+        });
         cx.notify();
     }
 
@@ -1178,20 +1283,17 @@ impl NativeRoot {
         activity: CommandInstallActivity,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_active() {
+        if self.remote_client.is_active() && self.route != AppRoute::Settings {
             return;
         }
         if self.settings_page.command_install_activity.is_some() {
             return;
         }
-        let (inputs, integration, target) = {
+        let (action_ctx, fallback_target) = {
             let store = self.app_store.read(cx);
-            let Some(inputs) = store.command_install_inputs(false) else {
+            if store.home_dir.is_none() || store.command_install_integration().is_none() {
                 return;
-            };
-            let Some(integration) = store.command_install_integration() else {
-                return;
-            };
+            }
             let target = if activity == CommandInstallActivity::Uninstall {
                 store
                     .runner_command_status()
@@ -1199,8 +1301,10 @@ impl NativeRoot {
             } else {
                 store.command_action_target().cloned()
             }
-            .unwrap_or_else(|| inputs.sidecar.clone());
-            (inputs, integration, target)
+            .unwrap_or_else(|| {
+                runner_core::protocol::agent_skill::sidecar_path(&store.app_data_dir)
+            });
+            (store.command_action_context(), target)
         };
         self.update_app_settings(cx, true, crate::app_store::mark_command_install_initialized);
         self.settings_page.command_install_activity = Some(activity);
@@ -1209,28 +1313,32 @@ impl NativeRoot {
             CommandInstallActivity::Install => crate::app_store::UserCommandAction::Install,
             CommandInstallActivity::Uninstall => crate::app_store::UserCommandAction::Uninstall,
         };
-        let client = self.core(cx).clone();
         let task = cx.background_spawn(async move {
-            crate::app_store::run_user_command_action(&client, &inputs, action, integration)
+            crate::app_store::run_user_command_action_serialized(&action_ctx, action)
         });
-        cx.spawn(async move |weak, cx| {
-            let result = task.await;
+        self.settings_page.command_install_task = Some(cx.spawn(async move |weak, cx| {
+            let outcome = task.await;
             let _ = weak.update(cx, |this, cx| {
                 this.settings_page.command_install_activity = None;
-                this.app_store
-                    .update(cx, |store, _| store.refresh_runner_command_status());
-                match result {
-                    Ok(CommandActionOutcome::Cancelled) => {}
-                    Ok(_) => this.settings_page.command_install_error = None,
-                    Err(error) => {
-                        this.settings_page.command_install_error =
-                            Some((activity, target, error.to_string()));
+                this.settings_page.command_install_task = None;
+                if let Some((result, snapshot)) = outcome {
+                    this.app_store.update(cx, |store, store_cx| {
+                        if store.apply_command_default(snapshot) {
+                            store_cx.notify();
+                        }
+                    });
+                    match result {
+                        Ok(CommandActionOutcome::Cancelled) => {}
+                        Ok(_) => this.settings_page.command_install_error = None,
+                        Err(error) => {
+                            this.settings_page.command_install_error =
+                                Some((activity, fallback_target, error.to_string()));
+                        }
                     }
                 }
                 cx.notify();
             });
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -1323,6 +1431,79 @@ impl NativeRoot {
             .archived
             .as_ref()
             .map(|archived| archived.read(cx).confirm_overlay().into_any_element())
+    }
+
+    fn settings_is_composing(&self, cx: &gpui::App) -> bool {
+        self.settings_page.search.read(cx).is_composing()
+            || self.settings_page.shortcut_search.read(cx).is_composing()
+            || self
+                .settings_page
+                .default_working_dir
+                .read(cx)
+                .is_composing()
+            || self
+                .settings_page
+                .agents
+                .as_ref()
+                .is_some_and(|agents| agents.read(cx).is_composing(cx))
+    }
+
+    fn settings_escape_blocked(&self, cx: &gpui::App) -> bool {
+        self.quit_dialog.is_some()
+            || self.agent_update.is_some()
+            || self.usage.open
+            || self.update_popover.open
+            || self.remote_client.ui.picker_open
+            || self.remote_client.ui.pair.is_some()
+            || self.remote_overlay_open()
+            || self.settings_is_composing(cx)
+            || (self.settings_page.pane == SettingsPane::Agents
+                && self
+                    .settings_page
+                    .agents
+                    .as_ref()
+                    .is_some_and(|agents| agents.read(cx).detail_or_confirmation_open(cx)))
+            || (self.settings_page.pane == SettingsPane::Archived
+                && self
+                    .settings_page
+                    .archived
+                    .as_ref()
+                    .is_some_and(|archived| archived.read(cx).confirm_open()))
+    }
+
+    pub(crate) fn handle_settings_escape(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.route != AppRoute::Settings || event.keystroke.key != "escape" {
+            return;
+        }
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.platform
+            || modifiers.control
+            || modifiers.alt
+            || modifiers.function
+            || modifiers.shift
+        {
+            return;
+        }
+        if self.shortcut_recording_active() {
+            cx.stop_propagation();
+            self.finish_shortcut_recording(window, cx);
+            return;
+        }
+        if self.settings_escape_blocked(cx) {
+            return;
+        }
+        cx.stop_propagation();
+        self.leave_settings(window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn agents_pane_for_test(&self) -> Option<Entity<settings::agents::AgentsPane>> {
+        self.settings_page.agents.clone()
     }
 }
 

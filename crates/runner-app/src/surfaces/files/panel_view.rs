@@ -1,8 +1,10 @@
-//! Files panel state, initialization, focus, sizing and surface composition.
+//! Files panel state, initialization, focus, and right-rail tree surface (#1421).
 
 mod roots;
 mod tree;
 mod watch;
+
+pub(crate) use roots::compact_missing_path;
 
 use std::cell::Cell;
 use std::ops::Range;
@@ -20,7 +22,6 @@ use gpui::{
 };
 use runner_app::ui::{
     menu::{popup_layer_sized, ContextMenu, MenuItem, PopupWidth},
-    resize::{resize_strip, resize_strip_inset, ResizeAxis},
     Button, ButtonVariant, IconButton, Scrollbar, TextField,
 };
 use runner_core::protocol::files::{
@@ -29,7 +30,11 @@ use runner_core::protocol::files::{
 use runner_core::protocol::{ClientError, DaemonClient};
 
 use super::links::{LinkRoot, Links};
-use super::open_file::{reveal, reveal_label, Viewer};
+#[cfg(not(windows))]
+use super::open_file::reveal;
+#[cfg(windows)]
+use super::open_file::reveal_in_explorer;
+use super::open_file::{reveal_label, UnifiedViewer};
 use super::picker::{self, PickerItem, PickerKind, PickerSources};
 use super::tree::{FileTree, Letter, Moved, PreparedStatus, Row};
 use super::{FilesEvent, FilesHub};
@@ -38,14 +43,21 @@ use crate::surfaces::side_panel::{PanelContext, PanelSubject, PanelSurface, Wide
 use crate::text_util::{abbreviate_home, HomePath};
 use crate::theme;
 
-/// A drag of the divider between an open file and the tree.
+/// A drag of the inner divider between the unified viewer and the right rail.
 #[derive(Clone)]
-struct FileTreeResizeDrag;
+pub(crate) struct FileTreeResizeDrag;
 
 impl Render for FileTreeResizeDrag {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div().w(px(1.)).h(px(1.))
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) enum TreeFilter {
+    #[default]
+    All,
+    Changed,
 }
 
 enum Body {
@@ -80,15 +92,19 @@ pub(super) struct Picker {
     _observe: Subscription,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct SavedFilesState {
+    pub(super) root: PathBuf,
+    pub(super) filter: TreeFilter,
+}
+
 pub(crate) struct FilesView {
     context: PanelContext,
     client: DaemonClient,
+    pub(crate) viewer: Entity<UnifiedViewer>,
     pub(super) focus: FocusHandle,
-    /// The file viewer's own focus, for a placeholder or a loading file
-    /// while the tree is hidden.
-    pub(super) viewer_focus: FocusHandle,
     /// The whole view, so focus lost inside it can be told from elsewhere.
-    root_focus: FocusHandle,
+    pub(super) root_focus: FocusHandle,
     _focus_lost: Option<Subscription>,
     body: Body,
     /// Bumped whenever the root changes, so a reply for an earlier root is dropped.
@@ -106,6 +122,9 @@ pub(crate) struct FilesView {
     /// Holds the next root write until the test lets it go.
     #[cfg(test)]
     pub(super) root_gate: Option<futures::channel::oneshot::Receiver<()>>,
+    /// Holds the initial root resolve until the test lets it go.
+    #[cfg(test)]
+    pub(super) resolve_gate: Option<futures::channel::oneshot::Receiver<()>>,
     error: Option<SharedString>,
     /// Why the last asked-for status failed, until a status arrives.
     pub(super) status_error: Option<SharedString>,
@@ -114,23 +133,27 @@ pub(crate) struct FilesView {
     pub(super) picker: Option<Picker>,
     picker_anchor: Rc<Cell<Bounds<Pixels>>>,
     pub(super) finder: Option<super::finder::Finder>,
-    /// The whole view, which the finder centres over.
+    /// This rail's bounds; used as fallback when centering the finder.
     pub(super) view_bounds: Rc<Cell<Bounds<Pixels>>>,
+    /// Full composed side-panel bounds, so the finder centers over viewer + rail.
+    pub(crate) panel_bounds: Option<Rc<Cell<Bounds<Pixels>>>>,
     pub(super) menu: Option<Entity<ContextMenu>>,
     pub(super) scroll: UniformListScrollHandle,
     scrollbar: Entity<Scrollbar>,
-    pub(super) viewer: Viewer,
     pub(super) links: Links,
-    /// Redrawn when the panel's width should change.
+    pub(super) filter: TreeFilter,
+    /// Path waiting to scroll into view in the tree once its folder lists.
+    pub(super) reveal: Option<String>,
+    widened: Option<Widened>,
+    /// Redrawn when dirty-changes state changes.
     owner: Option<gpui::EntityId>,
-    /// The widening and open file last told to the owner, whose layout reads both.
-    reported: (Option<bool>, bool),
-    /// Whether the divider between the file and the tree is being dragged.
-    tree_resizing: bool,
+    reported_dirty: bool,
+    /// Set when the view hides (watch stopped) and cleared when fresh status lands.
+    pub(super) status_stale: bool,
+    /// Filter preserved across LRU view eviction.
+    pub(super) pending_restore: Option<SavedFilesState>,
     /// Settings → Side panel → Files as last drawn.
     pub(super) look: Option<super::Look>,
-    /// Reads an open ignored file again while the view shows.
-    ignored_refresh: Option<Task<()>>,
     _hub: Subscription,
     _settings: Subscription,
 }
@@ -154,7 +177,38 @@ pub(super) fn letter_color(letter: Letter) -> gpui::Hsla {
 }
 
 impl FilesView {
-    pub(crate) fn new(context: PanelContext, cx: &mut Context<Self>) -> Self {
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn new(
+        context: PanelContext,
+        viewer: Entity<UnifiedViewer>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        #[cfg(test)]
+        {
+            Self::new_with_resolve_gate(context, viewer, None, cx)
+        }
+        #[cfg(not(test))]
+        {
+            Self::new_inner(context, viewer, cx)
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_resolve_gate(
+        context: PanelContext,
+        viewer: Entity<UnifiedViewer>,
+        resolve_gate: Option<futures::channel::oneshot::Receiver<()>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_inner(context, viewer, resolve_gate, cx)
+    }
+
+    fn new_inner(
+        context: PanelContext,
+        viewer: Entity<UnifiedViewer>,
+        #[cfg(test)] resolve_gate: Option<futures::channel::oneshot::Receiver<()>>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let client = crate::app_store::global_app_store(cx)
             .read(cx)
             .client
@@ -201,8 +255,8 @@ impl FilesView {
             },
             context,
             client,
+            viewer,
             focus: cx.focus_handle(),
-            viewer_focus: cx.focus_handle(),
             root_focus: cx.focus_handle(),
             _focus_lost: None,
             generation: 0,
@@ -213,6 +267,8 @@ impl FilesView {
             root_chain: None,
             #[cfg(test)]
             root_gate: None,
+            #[cfg(test)]
+            resolve_gate,
             error: None,
             status_error: None,
             recent: Vec::new(),
@@ -221,16 +277,19 @@ impl FilesView {
             picker_anchor: Rc::default(),
             finder: None,
             view_bounds: Rc::default(),
+            panel_bounds: None,
             menu: None,
             scroll,
             scrollbar,
-            viewer: Viewer::default(),
             links: Links::default(),
+            filter: TreeFilter::All,
+            reveal: None,
+            widened: None,
             owner: None,
-            reported: (None, false),
-            tree_resizing: false,
+            reported_dirty: false,
+            status_stale: false,
+            pending_restore: None,
             look: super::Look::current(cx),
-            ignored_refresh: None,
             _hub: hub_subscription,
             _settings: settings_subscription,
         };
@@ -269,77 +328,57 @@ impl FilesView {
         cx.notify();
     }
 
-    /// The focused element went undrawn: the tree hid, a tab closed, its
-    /// code became a placeholder, or find's field went with it. When that
-    /// was inside this view, focus moves to what the view still draws, so
-    /// its keys keep working; focus lost elsewhere is left alone.
-    fn on_focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ours = window
-            .focus_lost_restore_target(cx)
-            .is_some_and(|target| target == self.root_focus || target == self.viewer_focus);
-        if ours {
-            self.keep_focus(window, cx);
+    fn settings_changed(&mut self, cx: &mut Context<Self>) {
+        let look = super::Look::current(cx);
+        if look != self.look {
+            self.look = look;
+            cx.notify();
         }
     }
 
-    /// How the owner widened the panel for an open file, and so whether the
-    /// tree fits beside it and how wide it is.
+    fn on_focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ours = window
+            .focus_lost_restore_target(cx)
+            .is_some_and(|target| target == self.root_focus);
+        if ours {
+            self.focus_tree(window, cx);
+        }
+    }
+
     pub(crate) fn set_widened(&mut self, widened: Option<Widened>, cx: &mut Context<Self>) {
-        if self.viewer.widened != widened {
-            self.viewer.widened = widened;
+        if self.widened != widened {
+            self.widened = widened;
             cx.notify();
         }
+    }
+
+    pub(crate) fn set_panel_bounds(&mut self, bounds: Option<Rc<Cell<Bounds<Pixels>>>>) {
+        self.panel_bounds = bounds;
+    }
+
+    pub(crate) fn focus_tree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.body, Body::Root(_)) {
+            self.focus.focus(window, cx);
+        } else {
+            self.root_focus.focus(window, cx);
+        }
+    }
+
+    pub(crate) fn focus_default(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.root_focus.contains_focused(window, cx) {
+            return;
+        }
+        self.focus_tree(window, cx);
     }
 
     pub(crate) fn set_owner(&mut self, owner: Option<gpui::EntityId>) {
         self.owner = owner;
     }
 
-    /// Sizes the tree `tree` wide from the divider's drag, trading width
-    /// with the file so the panel keeps its width.
-    fn resize_tree(&mut self, tree: f32, cx: &mut Context<Self>) {
-        let Some(widened) = self.viewer.widened.filter(|widened| widened.tree) else {
-            return;
-        };
-        self.tree_resizing = true;
-        let (file, tree) = widened.resize_tree(tree);
-        crate::app_store::global_app_store(cx).update(cx, |store, cx| {
-            store.update_settings(
-                |settings| {
-                    let changed =
-                        settings.file_tree_width != tree || settings.file_viewer_width != file;
-                    settings.file_tree_width = tree;
-                    settings.file_viewer_width = file;
-                    changed
-                },
-                false,
-                cx,
-            );
-        });
+    pub(super) fn notify_owner(&self, cx: &mut Context<Self>) {
         if let Some(owner) = self.owner {
             cx.defer(move |cx| cx.notify(owner));
         }
-        cx.notify();
-    }
-
-    fn finish_tree_resize(&mut self, cx: &mut Context<Self>) {
-        if std::mem::take(&mut self.tree_resizing) {
-            crate::app_store::global_app_store(cx)
-                .read(cx)
-                .save_settings();
-            cx.notify();
-        }
-    }
-
-    /// With a root to show, the view is the file area and the tree.
-    pub(super) fn wide(&self) -> bool {
-        self.has_tabs() || matches!(self.body, Body::Root(_))
-    }
-
-    /// Whether the view draws the file area: with a file open, or a root the
-    /// owner found room to widen for.
-    pub(super) fn shows_file_area(&self) -> bool {
-        self.has_tabs() || (self.wide() && self.viewer.widened.is_some())
     }
 
     /// Whether a root is shown or loading, for the finder to search.
@@ -347,9 +386,146 @@ impl FilesView {
         matches!(self.body, Body::Root(_) | Body::Loading)
     }
 
-    /// The panel widens for the file area: whether the tree toggle is on.
-    pub(crate) fn widening(&self) -> Option<bool> {
-        self.wide().then_some(!self.viewer.tree_hidden)
+    pub(crate) fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
+        self.viewer
+            .update(cx, |viewer, cx| viewer.open_pinned_file(path, None, cx));
+    }
+
+    pub(crate) fn open_cited(&mut self, path: String, line: Option<u32>, cx: &mut Context<Self>) {
+        self.viewer
+            .update(cx, |viewer, cx| viewer.open_pinned_file(path, line, cx));
+    }
+
+    pub(crate) fn open_outside(
+        &mut self,
+        path: PathBuf,
+        line: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
+        self.viewer
+            .update(cx, |viewer, cx| viewer.open_pinned_outside(path, line, cx));
+    }
+
+    pub(crate) fn clear_tree_selection(&mut self, cx: &mut Context<Self>) {
+        self.reveal = None;
+        if self.tree_mut().is_some_and(FileTree::clear_selection) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reveal_in_tree(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(tree) = self.tree_mut() else {
+            return;
+        };
+        let moved = tree.reveal(path);
+        self.reveal = Some(path.to_owned());
+        self.after_move(moved, cx);
+        self.after_listing(cx);
+    }
+
+    pub(super) fn after_listing(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.reveal.clone() else {
+            return;
+        };
+        let Some(index) = self
+            .tree_ref()
+            .and_then(|tree| tree.rows().iter().position(|row| row.path == path))
+        else {
+            return;
+        };
+        self.reveal = None;
+        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    pub(crate) fn has_dirty_changes(&self) -> bool {
+        self.tree_ref().is_some_and(FileTree::is_dirty)
+    }
+
+    /// Authoritative live git-status dirty flag while this view is watching.
+    pub(crate) fn fresh_dirty_changes(&self) -> Option<bool> {
+        if !self.shown || self.status_stale {
+            return None;
+        }
+        match &self.body {
+            Body::Root(state) if state.root.git.is_some() => {
+                state.tree.status().map(|status| status.changed > 0)
+            }
+            Body::Root(_) | Body::Choose | Body::Missing { .. } | Body::Remote => Some(false),
+            Body::Loading | Body::Failed(_) => None,
+        }
+    }
+
+    pub(super) fn saved_state(&self) -> Option<SavedFilesState> {
+        match &self.body {
+            Body::Root(state) => {
+                if self.filter == TreeFilter::All {
+                    return None;
+                }
+                Some(SavedFilesState {
+                    root: state.root.path.clone(),
+                    filter: self.filter,
+                })
+            }
+            Body::Loading => self.pending_restore.clone(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn restore_saved_state(&mut self, saved: SavedFilesState, cx: &mut Context<Self>) {
+        if matches!(self.body, Body::Root(_)) {
+            self.apply_saved_files(saved, cx);
+        } else {
+            self.pending_restore = Some(saved);
+        }
+    }
+
+    pub(super) fn apply_saved_files(&mut self, saved: SavedFilesState, cx: &mut Context<Self>) {
+        let same_root = matches!(
+            &self.body,
+            Body::Root(state)
+                if runner_core::app_paths::same_normalized_checkout_path(
+                    &state.root.path,
+                    &saved.root,
+                )
+        );
+        if !same_root {
+            cx.notify();
+            return;
+        }
+        self.filter = saved.filter;
+        cx.notify();
+    }
+
+    pub(super) fn collapse_all_folders(&mut self, cx: &mut Context<Self>) {
+        if let Some(tree) = self.tree_mut()
+            && tree.collapse_all()
+        {
+            cx.notify();
+        }
+    }
+
+    pub(super) fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(root) = self.root_path().map(Path::to_path_buf) else {
+            return;
+        };
+        if let Some(tree) = self.tree_ref() {
+            let folders = tree.loaded_folders();
+            self.load(folders, cx);
+            self.viewer
+                .update(cx, |viewer, cx| viewer.reload_changed(None, cx));
+        }
+        self.request(
+            cx,
+            move |client| client.files_status(&root).map(PreparedStatus::new),
+            |this, result, cx| match result {
+                Ok(status) => this.apply_status(status, true, cx),
+                Err(error) => {
+                    this.status_error = Some(error.to_string().into());
+                    cx.notify();
+                }
+            },
+        );
     }
 
     /// Runs `call` against the daemon off the UI thread and hands its result
@@ -377,9 +553,12 @@ impl FilesView {
 
 #[cfg(test)]
 impl FilesView {
-    /// A `files/*` event arriving from the daemon.
+    /// A `files/*` event arriving from the daemon; forwarded to both the rail
+    /// and the shared viewer for unit tests that inject events directly.
     pub(crate) fn receive(&mut self, event: FilesEvent, cx: &mut Context<Self>) {
         self.on_files_event(&event, cx);
+        self.viewer
+            .update(cx, |viewer, cx| viewer.on_files_event(&event, cx));
     }
 
     pub(crate) fn git_status(&self) -> Option<runner_core::protocol::files::GitStatus> {
@@ -413,16 +592,133 @@ impl FilesView {
             .and_then(|tree| tree.selected())
             .map(str::to_owned)
     }
+
+    pub(crate) fn has_tabs(&self, cx: &App) -> bool {
+        self.viewer.read(cx).has_tabs()
+    }
+
+    pub(crate) fn widening(&self, cx: &App) -> Option<bool> {
+        self.viewer.read(cx).widening()
+    }
+
+    pub(crate) fn has_uncommitted_diff(&self, path: &str, cx: &App) -> Option<bool> {
+        self.viewer.read(cx).has_uncommitted_diff(path)
+    }
+
+    pub(crate) fn open_tabs(&self, cx: &App) -> Vec<String> {
+        self.viewer.read(cx).open_tabs()
+    }
+
+    pub(crate) fn active_tab(&self, cx: &App) -> Option<String> {
+        self.viewer.read(cx).active_tab()
+    }
+
+    pub(crate) fn code_view(&self, cx: &App) -> Option<Entity<super::code::CodeView>> {
+        self.viewer.read(cx).code_view()
+    }
+
+    pub(crate) fn image_canvas(&self, cx: &App) -> Option<Entity<super::image::ImageCanvas>> {
+        self.viewer.read(cx).image_canvas()
+    }
+
+    pub(crate) fn active_is_image_tab(&self, cx: &App) -> bool {
+        self.viewer.read(cx).active_is_image_tab()
+    }
+
+    pub(crate) fn showing_diff(&self, cx: &App) -> bool {
+        self.viewer.read(cx).showing_diff()
+    }
+
+    pub(crate) fn tab_diff_view(
+        &self,
+        cx: &App,
+    ) -> Option<Entity<crate::surfaces::changes::UnifiedDiffView>> {
+        self.viewer.read(cx).tab_diff_view()
+    }
+
+    pub(crate) fn read_seq(&self, path: &str, cx: &App) -> Option<u64> {
+        self.viewer.read(cx).read_seq(path)
+    }
+
+    pub(crate) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.viewer
+            .update(cx, |v, cx| v.close_tab(index, window, cx));
+    }
+
+    pub(crate) fn reply_text(&mut self, path: &str, read: u64, text: &str, cx: &mut Context<Self>) {
+        self.viewer
+            .update(cx, |v, cx| v.reply_text(path, read, text, cx));
+    }
+
+    pub(crate) fn reading(&self, path: &str, cx: &App) -> bool {
+        self.viewer.read(cx).reading(path)
+    }
+
+    pub(crate) fn last_search(&self, cx: &App) -> Option<u64> {
+        self.viewer.read(cx).last_search()
+    }
+
+    pub(crate) fn reply_search(&mut self, search: u64, count: usize, cx: &mut Context<Self>) {
+        self.viewer
+            .update(cx, |v, cx| v.reply_search(search, count, cx));
+    }
+
+    pub(crate) fn reply_binary(
+        &mut self,
+        path: &str,
+        read: u64,
+        size: u64,
+        cx: &mut Context<Self>,
+    ) {
+        self.viewer
+            .update(cx, |v, cx| v.reply_binary(path, read, size, cx));
+    }
+
+    pub(crate) fn hold_search(&mut self, hold: bool, cx: &mut Context<Self>) {
+        self.viewer.update(cx, |v, cx| v.hold_search(hold, cx));
+    }
+
+    pub(crate) fn step(&mut self, next: bool, cx: &mut Context<Self>) {
+        self.viewer.update(cx, |v, cx| v.step(next, cx));
+    }
+
+    pub(crate) fn launched(
+        &self,
+        cx: &App,
+    ) -> Vec<(
+        Option<crate::app_settings::FileLinkEditor>,
+        PathBuf,
+        Option<u32>,
+    )> {
+        self.viewer.read(cx).launched()
+    }
+
+    pub(crate) fn rendered_view(
+        &self,
+        cx: &App,
+    ) -> Option<Entity<crate::ui::markdown::MarkdownView>> {
+        self.viewer.read(cx).rendered_view()
+    }
+
+    pub(crate) fn opened_urls(&self, cx: &App) -> Vec<String> {
+        self.viewer.read(cx).opened_urls()
+    }
+
+    pub(crate) fn follow_link(&mut self, href: &str, cx: &mut Context<Self>) {
+        self.viewer.update(cx, |v, cx| v.follow_link(href, cx));
+    }
+
+    pub(crate) fn find_state(&self, cx: &App) -> Option<(Option<String>, Option<usize>)> {
+        self.viewer.read(cx).find_state()
+    }
 }
 
 impl Render for FilesView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let reported = (self.widening(), self.has_tabs());
-        if reported != self.reported {
-            self.reported = reported;
-            if let Some(owner) = self.owner {
-                cx.defer(move |cx| cx.notify(owner));
-            }
+        let dirty = self.has_dirty_changes();
+        if dirty != self.reported_dirty {
+            self.reported_dirty = dirty;
+            self.notify_owner(cx);
         }
         let context = self.context.clone();
         let body = match &self.body {
@@ -476,76 +772,10 @@ impl Render for FilesView {
         let finder = self.render_finder(window, cx);
         let view_bounds = self.view_bounds.clone();
         let finder_open = self.finder.is_some();
-        let tree_column = div()
-            .flex_1()
-            .min_h(px(0.))
-            .min_w(px(0.))
-            .flex()
-            .flex_col()
-            .child(header)
-            .children(
-                self.error
-                    .clone()
-                    .or(self.status_error.clone())
-                    .map(|error| {
-                        div()
-                            .when(cfg!(test), |element| {
-                                element.debug_selector(|| "FILES_ERROR".into())
-                            })
-                            .px_4()
-                            .py_2()
-                            .text_size(theme::text_meta())
-                            .text_color(theme::danger())
-                            .child(error)
-                    }),
-            )
-            .child(body);
-        let viewing = self.shows_file_area();
-        let tree_shown = self.tree_shown();
-        let tree_width = self
-            .viewer
-            .widened
-            .map_or(crate::app_settings::FILE_TREE_DEFAULT, |widened| {
-                widened.tree_width
-            });
-        let zoom = crate::app_store::global_app_store(cx)
-            .read(cx)
-            .settings
-            .app_zoom;
-        let tree_resize = (viewing && tree_shown).then(|| {
-            resize_strip(
-                "file-tree-resize",
-                ResizeAxis::Columns,
-                self.tree_resizing,
-                zoom,
-                None,
-                false,
-            )
-            .id("file-tree-resize")
-            .when(cfg!(test), |handle| {
-                handle.debug_selector(|| "FILE_TREE_GUTTER".into())
-            })
-            .map(|handle| {
-                #[cfg(any(windows, target_os = "linux"))]
-                let handle = handle.occlude();
-                handle
-            })
-            .absolute()
-            .top_0()
-            .right(px(tree_width * zoom - resize_strip_inset(zoom)))
-            .on_drag(
-                FileTreeResizeDrag,
-                |drag: &FileTreeResizeDrag, _, _, cx: &mut App| cx.new(|_| drag.clone()),
-            )
-        });
+        let viewing = self.viewer.read(cx).has_tabs();
         if self._focus_lost.is_none() {
             self._focus_lost = Some(cx.on_focus_lost(window, Self::on_focus_lost));
         }
-        let popups = if viewing {
-            self.render_viewer_popups(window, cx)
-        } else {
-            Vec::new()
-        };
         div()
             .when(cfg!(test), |view| {
                 view.debug_selector(|| format!("FILES_VIEW {context:?}"))
@@ -553,55 +783,84 @@ impl Render for FilesView {
             .key_context("FileViewer")
             .track_focus(&self.root_focus)
             .on_action(cx.listener(|this, _: &crate::CloseFileTab, window, cx| {
-                match this.viewer.tabs.active_index() {
-                    Some(index) => this.close_tab(index, window, cx),
+                let active = this.viewer.read(cx).tabs.active_index();
+                match active {
+                    Some(index) => {
+                        this.viewer
+                            .update(cx, |viewer, cx| viewer.close_tab(index, window, cx));
+                    }
                     None => cx.propagate(),
                 }
             }))
             .on_action(cx.listener(|this, _: &crate::NextFileTab, window, cx| {
-                this.cycle_tab(false, window, cx)
+                if this.viewer.read(cx).has_tabs() {
+                    this.viewer
+                        .update(cx, |viewer, cx| viewer.cycle_tab(false, window, cx));
+                } else {
+                    cx.propagate();
+                }
             }))
             .on_action(cx.listener(|this, _: &crate::PreviousFileTab, window, cx| {
-                this.cycle_tab(true, window, cx)
+                if this.viewer.read(cx).has_tabs() {
+                    this.viewer
+                        .update(cx, |viewer, cx| viewer.cycle_tab(true, window, cx));
+                } else {
+                    cx.propagate();
+                }
             }))
-            .on_action(
-                cx.listener(|this, _: &crate::FindInFile, window, cx| this.open_find(window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &crate::ZoomFileIn, window, cx| {
-                this.zoom(1, Box::new(crate::ZoomIn), window, cx)
+            .on_action(cx.listener(|this, _: &crate::FindInFile, window, cx| {
+                if this.viewer.read(cx).has_tabs() {
+                    this.viewer
+                        .update(cx, |viewer, cx| viewer.open_find(window, cx));
+                } else {
+                    cx.propagate();
+                }
             }))
-            .on_action(cx.listener(|this, _: &crate::ZoomFileOut, window, cx| {
-                this.zoom(-1, Box::new(crate::ZoomOut), window, cx)
+            .on_action(cx.listener(|_, _: &crate::ZoomFileIn, window, cx| {
+                window.dispatch_action(Box::new(crate::ZoomIn), cx);
             }))
+            .on_action(cx.listener(|_, _: &crate::ZoomFileOut, window, cx| {
+                window.dispatch_action(Box::new(crate::ZoomOut), cx);
+            }))
+            .relative()
             .flex_1()
             .min_h(px(0.))
+            .min_w(px(0.))
             .flex()
-            .when(viewing, |view| {
-                view.flex_row().child(self.render_viewer(window, cx))
-            })
-            .when(!viewing, |view| view.flex_col())
-            .when(tree_shown, |view| {
-                view.child(
-                    tree_column
-                        .when(viewing, |column| {
-                            // One step lighter than the file, which sits on
-                            // the terminal's background (Jason, 2026-11-05).
-                            column
-                                .flex_none()
-                                .w(rems(tree_width / 16.))
-                                .bg(theme::panel())
-                                .border_l_1()
-                                .border_color(theme::border())
-                        })
-                        .map(|element| {
-                            #[cfg(test)]
-                            let element =
-                                crate::theme_snapshot::record_fill("FILES_TREE_COLUMN", element);
-                            element
-                        }),
-                )
-            })
-            .relative()
+            .flex_col()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .when(viewing, |column| column.bg(theme::panel()))
+                    .map(|element| {
+                        #[cfg(test)]
+                        let element =
+                            crate::theme_snapshot::record_fill("FILES_TREE_COLUMN", element);
+                        element
+                    })
+                    .child(header)
+                    .children(
+                        self.error
+                            .clone()
+                            .or(self.status_error.clone())
+                            .map(|error| {
+                                div()
+                                    .when(cfg!(test), |element| {
+                                        element.debug_selector(|| "FILES_ERROR".into())
+                                    })
+                                    .px_4()
+                                    .py_2()
+                                    .text_size(theme::text_meta())
+                                    .text_color(theme::danger())
+                                    .child(error)
+                            }),
+                    )
+                    .child(body),
+            )
             .child(
                 canvas(
                     move |bounds, window, _| {
@@ -616,25 +875,8 @@ impl Render for FilesView {
                 .absolute()
                 .inset_0(),
             )
-            .children(tree_resize)
-            .on_drag_move::<FileTreeResizeDrag>(cx.listener(
-                move |this, event: &gpui::DragMoveEvent<FileTreeResizeDrag>, _, cx| {
-                    let tree = f32::from(event.bounds.right() - event.event.position.x) / zoom;
-                    this.resize_tree(tree, cx);
-                },
-            ))
-            .on_drop(cx.listener(|this, _: &FileTreeResizeDrag, _, cx| this.finish_tree_resize(cx)))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_tree_resize(cx)),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.finish_tree_resize(cx)),
-            )
             .children(picker)
             .children(finder)
             .children(self.menu.clone())
-            .children(popups)
     }
 }

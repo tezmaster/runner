@@ -17,12 +17,15 @@ fn core_with_fake(data: &Path, fake: Arc<FakeRuntime>) -> crate::AppCore {
 fn spawn(core: &crate::AppCore, runtime: &str) -> String {
     let configured = runtime_direct_role(runtime, Some("fake-agent"), None, None).unwrap();
     core.sessions
-        .spawn_runtime_direct(
+        .spawn_direct(
             &configured,
-            None,
-            Some(fixture_tmp_dir().to_str().unwrap()),
-            Some(80),
-            Some(24),
+            DirectLaunch {
+                cwd: Some(fixture_tmp_dir().to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                runtime_direct: true,
+                ..Default::default()
+            },
             &core.app_data_dir,
             core.db.clone(),
             Arc::new(core.session_events()),
@@ -89,7 +92,7 @@ fn color_probe(
 
 #[test]
 fn archive_restore_resumes_first_chunk_with_fresh_terminal_and_color_replies() {
-    use alacritty_terminal::term::TermMode;
+    use runner_terminal::TerminalModeFlags as TermMode;
 
     let data = tempfile::tempdir().unwrap();
     let fake = fake_runtime();
@@ -151,13 +154,14 @@ fn archive_restore_resumes_first_chunk_with_fresh_terminal_and_color_replies() {
             .windows(b"OLD-HISTORY".len())
             .any(|bytes| bytes == b"OLD-HISTORY"));
 
-        session_unarchive(&core, &id).unwrap();
-        assert_eq!(session_resume(&core, &id, None, None).unwrap().id, id);
+        session_unarchive(&core, &id, false).unwrap();
+        assert_eq!(
+            session_resume(&core, &id, None, None, false).unwrap().id,
+            id
+        );
         let fresh = core.sessions.terminal_model(&id).unwrap();
         assert!(!Arc::ptr_eq(&old, &fresh));
         assert!(!fresh
-            .term
-            .lock()
             .mode()
             .intersects(TermMode::ALT_SCREEN | TermMode::BRACKETED_PASTE));
         attachment = core.sessions.attach_terminal(&id).unwrap();
@@ -187,6 +191,54 @@ fn archive_restore_resumes_first_chunk_with_fresh_terminal_and_color_replies() {
 }
 
 #[test]
+fn input_queued_for_a_stopped_process_never_reaches_the_resumed_one() {
+    let data = tempfile::tempdir().unwrap();
+    let fake = fake_runtime();
+    let core = core_with_fake(data.path(), fake.clone());
+    let id = spawn(&core, "trae");
+    let (started, release) = fake.block_next_write();
+    let in_flight = {
+        let (sessions, id) = (Arc::clone(&core.sessions), id.clone());
+        std::thread::spawn(move || sessions.inject_stdin(&id, b"in-flight"))
+    };
+    started.recv_timeout(Duration::from_secs(30)).unwrap();
+    let stale = {
+        let (sessions, id) = (Arc::clone(&core.sessions), id.clone());
+        std::thread::spawn(move || sessions.inject_stdin(&id, b"stale"))
+    };
+    core.sessions.wait_for_queued_input(&id, 1);
+
+    session_stop(&core, &id).unwrap();
+    let error = stale.join().unwrap().unwrap_err().to_string();
+    assert!(
+        error.contains("stopped before its input was written"),
+        "{error}"
+    );
+    assert!(
+        in_flight.join().unwrap().is_err(),
+        "a stop releases the blocked write's caller at once"
+    );
+
+    session_resume(&core, &id, None, None, false).unwrap();
+    core.sessions.inject_stdin(&id, b"fresh").unwrap();
+    release.send(()).unwrap();
+    let written = || -> Vec<Vec<u8>> {
+        fake.bytes_writes()
+            .into_iter()
+            .filter(|(session, _)| session == &id)
+            .map(|(_, bytes)| bytes)
+            .collect()
+    };
+    eventually("the stopped process's blocked write returns", || {
+        written().contains(&b"in-flight".to_vec())
+    });
+    assert!(written().contains(&b"fresh".to_vec()));
+    assert!(!written().contains(&b"stale".to_vec()));
+    session_stop(&core, &id).unwrap();
+    core.sessions.drain_terminal_workers();
+}
+
+#[test]
 fn ordinary_stop_resume_keeps_sequence_terminal_and_single_input_worker() {
     let data = tempfile::tempdir().unwrap();
     let fake = fake_runtime();
@@ -207,7 +259,7 @@ fn ordinary_stop_resume_keeps_sequence_terminal_and_single_input_worker() {
         output(&core, &fake, &id, &mut attachment, seq, b"history\r\n");
     }
     session_stop(&core, &id).unwrap();
-    session_resume(&core, &id, None, None).unwrap();
+    session_resume(&core, &id, None, None, false).unwrap();
     assert!(Arc::ptr_eq(
         &old,
         &core.sessions.terminal_model(&id).unwrap()
@@ -269,7 +321,7 @@ fn stop_resume_rebinds_reused_terminal_for_live_title_updates() {
     );
     std::thread::sleep(Duration::from_millis(5));
     session_stop(&core, &id).unwrap();
-    session_resume(&core, &id, None, None).unwrap();
+    session_resume(&core, &id, None, None, false).unwrap();
     assert!(Arc::ptr_eq(
         &old,
         &core.sessions.terminal_model(&id).unwrap()
@@ -374,7 +426,7 @@ fn stop_resume_rebinds_reused_terminal_for_live_title_updates() {
         resumed_at,
     )
     .unwrap();
-    session_resume(&core, &fresh_id, None, None).unwrap();
+    session_resume(&core, &fresh_id, None, None, false).unwrap();
     assert!(Arc::ptr_eq(
         &fresh_old,
         &core.sessions.terminal_model(&fresh_id).unwrap()
@@ -547,6 +599,7 @@ fn forget_cannot_split_terminal_and_live_handle_installation() {
                 runtime_session,
                 rollout_capture: None,
                 forwarder: None,
+                input: Default::default(),
                 stop: stream.stop_flag(),
             },
             None,
@@ -607,7 +660,7 @@ fn spawned_event_reports_preserved_output_seq_across_resize_stop_and_resume() {
     assert_eq!(core.sessions.terminal_output_sequence(&id), 2);
 
     session_stop(&core, &id).unwrap();
-    session_resume(&core, &id, None, None).unwrap();
+    session_resume(&core, &id, None, None, false).unwrap();
 
     let resumed = next_spawned_event(&mut rx, &id);
     assert_eq!(resumed["output_seq"].as_u64(), Some(2));
@@ -634,7 +687,7 @@ fn resume_snapshot_preserves_paint_seq_across_pre_attach_resize_and_mode_output(
     assert_eq!(core.sessions.terminal_output_sequence(&id), 1);
 
     session_stop(&core, &id).unwrap();
-    session_resume(&core, &id, None, None).unwrap();
+    session_resume(&core, &id, None, None, false).unwrap();
 
     let resumed = next_spawned_event(&mut rx, &id);
     assert_eq!(resumed["output_seq"].as_u64(), Some(1));

@@ -5,6 +5,9 @@ pub trait TerminalHost: Send + Sync + 'static {
     fn write_reply(&self, session_id: &str, bytes: &[u8]) -> Result<()>;
     fn report_input_state(&self, session_id: &str, observation: InputObservation);
     fn set_live_title(&self, session_id: &str, title: &str) -> Result<()>;
+    /// Called on every accepted OSC title before cache deduplication so a runtime can track
+    /// title freshness even when the title text matches the cached value or persistence fails.
+    fn observe_live_title(&self, _session_id: &str, _title: &str) {}
     fn resize(&self, session_id: &str, cols: u16, rows: u16) -> Result<()>;
     fn is_local_host(&self, host: &str) -> bool;
     /// An OSC 52 write from the program in the pane; `text` is never empty and
@@ -38,17 +41,15 @@ impl ClipboardTarget {
 
 #[derive(Default)]
 pub struct ModelOptions {
-    pub agent: bool,
-    pub shell: bool,
+    pub runtime: Option<runner_core::Runtime>,
     pub initial_title: String,
     pub cwd: Option<String>,
-    pub codex_native_attention: bool,
 }
 
 pub struct TerminalModel {
     workers: Mutex<Vec<thread::JoinHandle<()>>>,
     stopped: Arc<AtomicBool>,
-    pub term: Arc<FairMutex<Term<EventProxy>>>,
+    pub(crate) term: Arc<FairMutex<Term<EventProxy>>>,
     host: Arc<dyn TerminalHost>,
     session_id: String,
     parser: Mutex<ParserState>,
@@ -66,38 +67,54 @@ pub struct TerminalModel {
     cwd_reports: Option<Mutex<CwdReports>>,
     live_cwd: Mutex<Option<PathBuf>>,
     program_status: Mutex<crate::program_status::Parser>,
-    pending_program_status: Mutex<Vec<(u64, Option<crate::program_status::Report>)>>,
-    codex_native_attention: bool,
+    pending_program_status: Mutex<Vec<(u64, crate::program_status::Update)>>,
 }
 
 impl TerminalModel {
+    pub fn with_screen<R>(&self, f: impl FnOnce(&ScreenGuard<'_>) -> R) -> R {
+        let term = self.term.lock();
+        let screen = ScreenGuard::new(&term);
+        f(&screen)
+    }
+
+    pub fn mode(&self) -> TerminalModeFlags {
+        TerminalModeFlags::from_alacritty(*self.term.lock_unfair().mode())
+    }
+
+    pub fn cursor_point(&self) -> GridPoint {
+        GridPoint::from_alacritty(self.term.lock().grid().cursor.point)
+    }
+
+    pub fn visible_lines(&self) -> Vec<String> {
+        self.with_screen(|screen| screen.view().visible_lines())
+    }
+
     pub fn input_rows(&self) -> Vec<String> {
         let term = self.term.lock();
-        (0..term.screen_lines())
-            .map(|row| crate::replay::row_cells(&term, row as i32))
+        let view = ScreenView::from_term_grid(&term);
+        (0..view.rows())
+            .map(|row| view.row_cells(crate::types::Line(row as i32)))
             .collect()
     }
 
-    /// Serialize the revision and row checks through the write with native input observations.
+    /// Serialize the revision and row checks with native input observations until `write` has
+    /// committed the Enter. `write` returns `None` to decline it, which leaves the tracker as it was.
     pub fn with_unchanged_input<T>(
         &self,
         revision: u64,
         probe: &crate::delivery_probe::InputProbe,
-        write: impl FnOnce() -> T,
+        write: impl FnOnce() -> Option<T>,
     ) -> Option<T> {
         let mut tracker = self.input_tracker.lock().unwrap();
         if tracker.reset_guard() != revision
             || (probe.state(&self.input_rows()) != crate::delivery_probe::ProbeState::Present
-                && !tracker.unsent_notice(&self.term.lock_unfair()))
+                && !tracker.unsent_notice(&ScreenView::from_term_grid(&self.term.lock_unfair())))
         {
             return None;
         }
-        {
-            let term = self.term.lock_unfair();
-            tracker.track_delivery_submit(Instant::now(), &term);
-        }
-        let result = write();
-        drop(tracker);
+        let result = write()?;
+        let term = self.term.lock_unfair();
+        tracker.track_delivery_submit(Instant::now(), &ScreenView::from_term_grid(&term));
         Some(result)
     }
 
@@ -160,11 +177,13 @@ impl TerminalModel {
             publish_order: Mutex::default(),
             initial_observation,
             fixture_recorder,
-            cwd_reports: options.shell.then(Mutex::default),
+            cwd_reports: options
+                .runtime
+                .is_some_and(runner_core::Runtime::is_shell)
+                .then(Mutex::default),
             live_cwd: Mutex::new(None),
             program_status: Mutex::default(),
             pending_program_status: Mutex::default(),
-            codex_native_attention: options.codex_native_attention,
         });
         let term_for_events = Arc::downgrade(&term);
         let events_stopped = Arc::clone(&stopped);
@@ -226,8 +245,9 @@ impl TerminalModel {
                             let rgb = term_for_events
                                 .upgrade()
                                 .map(|term| {
+                                    let term = term.lock_unfair();
                                     query_color_for(
-                                        &*term.lock_unfair(),
+                                        &ScreenView::from_term_grid(&term),
                                         index,
                                         &palette.base,
                                         palette.theme,
@@ -240,7 +260,7 @@ impl TerminalModel {
                                         palette.theme,
                                     )
                                 });
-                            write(format(rgb).as_bytes());
+                            write(format(rgb.to_alacritty()).as_bytes());
                         }
                         Event::TextAreaSizeRequest(format) => {
                             let (cols, rows) = *size.lock().unwrap();
@@ -259,19 +279,22 @@ impl TerminalModel {
                                 Event::Title(title) => title,
                                 _ => String::new(),
                             };
-                            let cleaned = if options.agent {
-                                let Some(title) =
-                                    runner_core::protocol::session_title::provider_title(
-                                        &raw,
-                                        options.cwd.as_deref(),
-                                    )
-                                else {
-                                    continue;
-                                };
-                                title
-                            } else {
-                                sanitize_title(&raw)
+                            let cleaned = match options.runtime {
+                                Some(runtime) if !runtime.is_shell() => {
+                                    let Some(title) =
+                                        runner_core::protocol::session_title::osc_provider_title(
+                                            &raw,
+                                            runtime,
+                                            options.cwd.as_deref(),
+                                        )
+                                    else {
+                                        continue;
+                                    };
+                                    title
+                                }
+                                _ => sanitize_title(&raw),
                             };
+                            host.observe_live_title(&session_id, &cleaned);
                             let changed = {
                                 let mut held = title.lock().unwrap();
                                 let changed = *held != cleaned;
@@ -349,13 +372,11 @@ impl TerminalModel {
         for (end, event) in self.program_status.lock().unwrap().scan(bytes) {
             match event {
                 crate::program_status::Event::Query => queries.push((end, None)),
-                crate::program_status::Event::Changed(report) => {
-                    if !self.codex_native_attention {
-                        self.pending_program_status
-                            .lock()
-                            .unwrap()
-                            .push((seq, report));
-                    }
+                crate::program_status::Event::Changed(update) => {
+                    self.pending_program_status
+                        .lock()
+                        .unwrap()
+                        .push((seq, *update));
                 }
                 crate::program_status::Event::Shell(_) => {}
             }
@@ -433,11 +454,11 @@ impl TerminalModel {
         self.publish_input(Some(self.initial_observation));
     }
 
-    pub fn take_program_statuses(&self) -> Vec<(u64, Option<crate::program_status::Report>)> {
+    pub fn take_program_statuses(&self) -> Vec<(u64, crate::program_status::Update)> {
         std::mem::take(&mut *self.pending_program_status.lock().unwrap())
     }
 
-    pub fn take_program_status(&self) -> Option<(u64, Option<crate::program_status::Report>)> {
+    pub fn take_program_status(&self) -> Option<(u64, crate::program_status::Update)> {
         self.take_program_statuses().pop()
     }
 
@@ -518,7 +539,7 @@ impl TerminalModel {
             seq,
             cols: term.columns() as u16,
             rows: term.screen_lines() as u16,
-            bytes: crate::snapshot::serialize_with_history(&*term, unfinished, history),
+            bytes: crate::snapshot::serialize_term_with_history(&*term, unfinished, history),
             unfinished_len: unfinished.len(),
             preceding_char: parser.processor.preceding_char(),
             activity: Some(TerminalSnapshotActivity {
@@ -641,8 +662,8 @@ impl TerminalModel {
         self.term.lock().set_options(Config {
             scrolling_history: scrollback,
             semantic_escape_chars: XTERM_WORD_SEPARATORS.to_owned(),
-            default_cursor_style: CursorStyle {
-                shape: cursor_shape,
+            default_cursor_style: AlacrittyCursorStyle {
+                shape: cursor_shape.to_alacritty(),
                 blinking: true,
             },
             ..term_config()
@@ -655,7 +676,7 @@ impl TerminalModel {
         let observation = {
             let mut tracker = self.input_tracker.lock().unwrap();
             let term = self.term.lock_unfair();
-            tracker.observe_input(input, Instant::now(), &term)
+            tracker.observe_input(input, Instant::now(), &ScreenView::from_term_grid(&term))
         };
         self.publish_input(observation);
     }
@@ -663,12 +684,12 @@ impl TerminalModel {
     pub fn track_delivery_input(&self, text: &str) {
         let mut tracker = self.input_tracker.lock().unwrap();
         let term = self.term.lock_unfair();
-        tracker.track_delivery_input(text, Instant::now(), &term);
+        tracker.track_delivery_input(text, Instant::now(), &ScreenView::from_term_grid(&term));
     }
     pub fn track_delivery_submit(&self) {
         let mut tracker = self.input_tracker.lock().unwrap();
         let term = self.term.lock_unfair();
-        tracker.track_delivery_submit(Instant::now(), &term);
+        tracker.track_delivery_submit(Instant::now(), &ScreenView::from_term_grid(&term));
     }
     pub fn confirm_delivery(&self, revision: u64) -> Option<InputObservation> {
         self.input_tracker
@@ -680,7 +701,7 @@ impl TerminalModel {
         let observation = {
             let mut tracker = self.input_tracker.lock().unwrap();
             let term = self.term.lock_unfair();
-            tracker.recheck_delivery(Instant::now(), &term)
+            tracker.recheck_delivery(Instant::now(), &ScreenView::from_term_grid(&term))
         };
         self.publish_input(observation);
     }
@@ -836,7 +857,7 @@ mod delivery_tests {
             80,
             4,
             ModelOptions {
-                agent: true,
+                runtime: Some(runner_core::Runtime::Codex),
                 ..ModelOptions::default()
             },
         )
@@ -911,7 +932,7 @@ mod delivery_tests {
             80,
             4,
             ModelOptions {
-                agent: true,
+                runtime: Some(runner_core::Runtime::Codex),
                 ..ModelOptions::default()
             },
         )
@@ -982,6 +1003,142 @@ mod delivery_tests {
     }
 
     #[test]
+    fn pi_runtime_ignores_unbranded_subprocess_osc_titles() {
+        struct TitleHost {
+            persisted: Mutex<Vec<String>>,
+        }
+        impl TerminalHost for TitleHost {
+            fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn report_input_state(&self, _: &str, _: InputObservation) {}
+            fn set_live_title(&self, _: &str, title: &str) -> Result<()> {
+                self.persisted.lock().unwrap().push(title.to_owned());
+                Ok(())
+            }
+            fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+                Ok(())
+            }
+            fn is_local_host(&self, _: &str) -> bool {
+                true
+            }
+            fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+        }
+
+        let host = Arc::new(TitleHost {
+            persisted: Mutex::default(),
+        });
+        let model = TerminalModel::new(
+            host.clone(),
+            "pi-titles".into(),
+            80,
+            4,
+            ModelOptions {
+                runtime: Some(runner_core::Runtime::Pi),
+                cwd: Some(r"C:\Users\jason\runner".into()),
+                ..ModelOptions::default()
+            },
+        )
+        .unwrap();
+
+        model.feed_output(1, b"\x1b]0;npm view pi-hashline-edit-pro version\x07");
+        model.feed_output(
+            2,
+            b"\x1b]2;C:\\Windows\\system32\\cmd.exe - npm view pi-hashline-edit-pro version\x07",
+        );
+        model.feed_output(3, "\x1b]0;π - runner\x07".as_bytes());
+        model.flush_events();
+        assert_eq!(model.title(), "");
+        assert!(host.persisted.lock().unwrap().is_empty());
+
+        model.feed_output(4, "\x1b]0;π - Fix login bug - runner\x07".as_bytes());
+        model.feed_output(5, b"\x1b]0;npm view pi-hashline-edit-pro version\x07");
+        model.feed_output(6, "\x1b]0;π - runner\x07".as_bytes());
+        model.flush_events();
+        assert_eq!(model.title(), "Fix login bug");
+        assert_eq!(*host.persisted.lock().unwrap(), vec!["Fix login bug"]);
+
+        model.feed_output(7, "\x1b]2;π - Follow-up topic\x1b\\".as_bytes());
+        model.flush_events();
+        assert_eq!(model.title(), "Follow-up topic");
+        assert_eq!(
+            *host.persisted.lock().unwrap(),
+            vec!["Fix login bug", "Follow-up topic"]
+        );
+
+        for worker in model.stop_workers() {
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn observe_live_title_fires_on_repeated_accepted_osc_titles_without_duplicate_persists() {
+        struct ObservingHost {
+            observed: Mutex<Vec<String>>,
+            persisted: Mutex<Vec<String>>,
+        }
+        impl TerminalHost for ObservingHost {
+            fn write_input(&self, _: &str, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn write_reply(&self, _: &str, _: &[u8]) -> Result<()> {
+                Ok(())
+            }
+            fn report_input_state(&self, _: &str, _: InputObservation) {}
+            fn observe_live_title(&self, _: &str, title: &str) {
+                self.observed.lock().unwrap().push(title.to_owned());
+            }
+            fn set_live_title(&self, _: &str, title: &str) -> Result<()> {
+                self.persisted.lock().unwrap().push(title.to_owned());
+                Ok(())
+            }
+            fn resize(&self, _: &str, _: u16, _: u16) -> Result<()> {
+                Ok(())
+            }
+            fn is_local_host(&self, _: &str) -> bool {
+                true
+            }
+            fn clipboard_store(&self, _: &str, _: ClipboardTarget, _: &str) {}
+        }
+
+        let host = Arc::new(ObservingHost {
+            observed: Mutex::default(),
+            persisted: Mutex::default(),
+        });
+        let model = TerminalModel::new(
+            host.clone(),
+            "agy-observe".into(),
+            80,
+            4,
+            ModelOptions {
+                runtime: Some(runner_core::Runtime::Antigravity),
+                initial_title: "Title B".into(),
+                ..ModelOptions::default()
+            },
+        )
+        .unwrap();
+
+        model.feed_output(1, b"\x1b]2;Antigravity CLI\x07");
+        model.feed_output(2, b"\x1b]2;Title B\x07");
+        model.feed_output(3, b"\x1b]2;Title B\x07");
+        model.feed_output(4, b"\x1b]2;Title C\x07");
+        model.flush_events();
+
+        assert_eq!(
+            *host.observed.lock().unwrap(),
+            vec!["Title B", "Title B", "Title C"]
+        );
+        assert_eq!(*host.persisted.lock().unwrap(), vec!["Title C"]);
+
+        for worker in model.stop_workers() {
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
     fn program_probe_reply_precedes_da_in_the_same_or_next_chunk() {
         #[derive(Default)]
         struct Replies(Mutex<Vec<Vec<u8>>>);
@@ -1047,22 +1204,27 @@ mod delivery_tests {
         model.track_delivery_input(text);
         model.feed_output(2, text.as_bytes());
         let revision = model.input_reset_guard();
-        assert_eq!(model.with_unchanged_input(revision, &blind, || ()), None);
+        assert_eq!(
+            model.with_unchanged_input(revision, &blind, || Some(())),
+            None
+        );
         model.track_delivery_submit();
         model.feed_output(3, format!("\r> {text}").as_bytes());
         assert_eq!(
-            model.with_unchanged_input(revision, &blind, || ()),
+            model.with_unchanged_input(revision, &blind, || Some(())),
             Some(())
         );
         model.observe_input(&InputEvent::Key {
             kind: crate::mappings::InputKind::Navigate,
         });
-        assert!(model
-            .input_tracker
-            .lock()
-            .unwrap()
-            .unsent_notice(&model.term.lock()));
-        assert_eq!(model.with_unchanged_input(revision, &blind, || ()), None);
+        assert!({
+            let tracker = model.input_tracker.lock().unwrap();
+            model.with_screen(|screen| tracker.unsent_notice(&screen.view()))
+        });
+        assert_eq!(
+            model.with_unchanged_input(revision, &blind, || Some(())),
+            None
+        );
         let workers = model.take_workers();
         drop(model);
         for worker in workers {
@@ -1106,6 +1268,7 @@ mod delivery_tests {
                 started.recv_timeout(Duration::from_secs(2)).unwrap();
                 assert!(finished.try_recv().is_err());
                 host.entered.store(true, Ordering::SeqCst);
+                Some(())
             }),
             Some(())
         );
@@ -1244,7 +1407,7 @@ mod clipboard_tests {
         let states = model
             .take_program_statuses()
             .into_iter()
-            .map(|(seq, report)| (seq, report.map(|report| report.state)))
+            .map(|(seq, update)| (seq, update.current.map(|report| report.state)))
             .collect::<Vec<_>>();
         assert_eq!(
             states,

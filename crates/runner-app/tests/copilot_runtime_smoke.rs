@@ -10,7 +10,6 @@ use runner_daemon::router::runtime::PermissionMode;
 use runner_daemon::session::pty_runtime::PtyRuntime;
 use runner_daemon::session::SessionManager;
 use runner_daemon::AppCore;
-use runner_terminal::replay::visible_lines;
 use runner_terminal::terminal::{TerminalBridge, TerminalMirror};
 
 #[derive(Default)]
@@ -41,8 +40,10 @@ fn core_at(app_data_dir: PathBuf, db: Arc<runner_daemon::db::DbPool>) -> AppCore
         runtime_shell_env,
         runtime_discovery,
         usage: Arc::new(runner_daemon::usage::UsageService::default()),
+        telemetry: Arc::new(runner_daemon::telemetry::TelemetryService::without_network()),
         claude_accounts: Arc::new(
-            runner_daemon::claude_accounts::AccountService::without_authentication(),
+            runner_daemon::runtimes::claude_code::accounts::AccountService::without_authentication(
+            ),
         ),
         buses: runner_daemon::event_bus::BusRegistry::new(),
         routers: runner_daemon::router::RouterRegistry::new(),
@@ -66,7 +67,7 @@ fn transcript(home: &Path, key: &str) -> Vec<serde_json::Value> {
 }
 
 fn grid_text(terminal: &TerminalMirror) -> String {
-    visible_lines(&*terminal.term.lock()).join("\n")
+    terminal.visible_lines().join("\n")
 }
 
 fn wait_for_turn(terminal: &TerminalMirror, home: &Path, key: &str, expected: &str) {
@@ -142,7 +143,21 @@ fn copilot_real_binary_direct_mission_and_relaunch_resume() {
         Arc::new(|| {}),
     )
     .unwrap();
-    let direct = core.sessions.spawn_direct(&role, None, None, None, None, None, Some(100), Some(30), &core.app_data_dir, db.clone(), Arc::new(core.session_events()), Some("You are the Runner smoke agent. Reply with exactly RUNNER_COPILOT_DIRECT_OK. Do not call tools or change files.".into())).unwrap();
+    let direct = core
+        .sessions
+        .spawn_direct(
+            &role,
+            runner_daemon::session::DirectLaunch {
+                cols: Some(100),
+                rows: Some(30),
+                first_turn: Some("You are the Runner smoke agent. Reply with exactly RUNNER_COPILOT_DIRECT_OK. Do not call tools or change files.".into()),
+                ..Default::default()
+            },
+            &core.app_data_dir,
+            db.clone(),
+            Arc::new(core.session_events()),
+        )
+        .unwrap();
     cleanup.0.push((core.sessions.clone(), direct.id.clone()));
     let key = runner_daemon::repo::session::get_row(&db.get().unwrap(), &direct.id)
         .unwrap()

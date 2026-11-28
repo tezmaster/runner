@@ -89,6 +89,35 @@ fn mission_read_cursor_at(
     serde_json::from_value(response.value).ok().flatten()
 }
 
+pub fn mission_title(mission_id: &str) -> Option<String> {
+    mission_title_at(&endpoint()?, mission_id)
+}
+
+fn mission_title_at(endpoint: &IpcEndpoint, mission_id: &str) -> Option<String> {
+    let transport = SocketTransport::connect_with_timeout(
+        endpoint,
+        wire::Hello {
+            exe_sha256: String::new(),
+            client: "cli".into(),
+        },
+        Duration::from_secs(1),
+    )
+    .ok()?;
+    let response = call_daemon(
+        &transport.client(),
+        "mission_get",
+        json!({"id": mission_id}),
+    )
+    .ok()?;
+    response
+        .value
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+}
+
 pub struct SocketClient {
     daemon: DaemonClient,
     transport: std::sync::Arc<SocketTransport>,
@@ -278,6 +307,16 @@ pub fn call_daemon(
                     .map(|()| json!({"deleted": true, "id": id})),
             )
         }
+        "template_export_crew" => {
+            response(client.template_export_crew(&argument::<String>(&args, "id")?))
+        }
+        "template_export_role" => {
+            response(client.template_export_role(&argument::<String>(&args, "id")?))
+        }
+        "template_preview" => {
+            response(client.template_preview(&argument::<String>(&args, "toml")?))
+        }
+        "template_import" => response(client.template_import(parse(args)?)),
         "role_list" => response(client.role_list()),
         "role_get" => response(client.role_get(&argument::<String>(&args, "id")?)),
         "role_create" => response(client.role_create(parse(args)?)),
@@ -315,6 +354,30 @@ pub fn call_daemon(
         )),
         "project_list" => response(client.project_list()),
         "project_get" => response(client.project_get(&argument::<String>(&args, "id")?)),
+        "worktree_default_base" => {
+            response(client.worktree_default_base(&argument::<std::path::PathBuf>(&args, "dir")?))
+        }
+        "worktree_check" => response(client.worktree_check(
+            &argument::<std::path::PathBuf>(&args, "dir")?,
+            &argument::<String>(&args, "branch")?,
+            argument::<Option<String>>(&args, "base")?.as_deref(),
+        )),
+        "worktree_create" => response(client.worktree_create(
+            &argument::<std::path::PathBuf>(&args, "dir")?,
+            &argument::<String>(&args, "branch")?,
+            argument::<Option<String>>(&args, "base")?.as_deref(),
+        )),
+        "worktree_list" => {
+            response(client.worktree_list(&argument::<std::path::PathBuf>(&args, "dir")?))
+        }
+        "worktree_remove" => response(client.worktree_remove(
+            &argument::<std::path::PathBuf>(&args, "dir")?,
+            &argument::<String>(&args, "target")?,
+        )),
+        "worktree_checkout" => response(client.worktree_checkout(
+            &argument::<std::path::PathBuf>(&args, "cwd")?,
+            argument::<Option<String>>(&args, "project_id")?.as_deref(),
+        )),
         "project_create" => response(
             client.project_create_checked(argument(&args, "name")?, argument(&args, "cwd")?),
         ),
@@ -383,7 +446,19 @@ pub fn call_daemon(
         "session_start_direct" => response(client.session_start_chat(parse(args)?)),
         "mission_stop" => response(client.mission_stop_impl(argument(&args, "id")?)),
         "mission_archive" => response(client.mission_archive_impl(argument(&args, "id")?)),
-        "mission_unarchive" => response(client.mission_unarchive_impl(argument(&args, "id")?)),
+        "mission_unarchive" => {
+            let restore_in_main = args
+                .get("restore_in_main")
+                .map(|value| serde_json::from_value::<bool>(value.clone()))
+                .transpose()
+                .map_err(|_| {
+                    ClientError::Refused(
+                        "invalid argument restore_in_main: expected boolean".into(),
+                    )
+                })?
+                .unwrap_or(false);
+            response(client.mission_unarchive_impl(argument(&args, "id")?, restore_in_main))
+        }
         "mission_read_cursor" => response(client.mission_read_cursor(
             &argument::<String>(&args, "mission_id")?,
             &argument::<String>(&args, "handle")?,
@@ -391,7 +466,22 @@ pub fn call_daemon(
         "mission_post" => response(client.mission_post_impl(parse(args)?)),
         "mission_signal" => response(client.mission_signal_impl(parse(args)?)),
         "session_resume" => {
-            response(client.session_resume(&argument::<String>(&args, "session_id")?, None, None))
+            let restore_in_main = args
+                .get("restore_in_main")
+                .map(|value| serde_json::from_value::<bool>(value.clone()))
+                .transpose()
+                .map_err(|_| {
+                    ClientError::Refused(
+                        "invalid argument restore_in_main: expected boolean".into(),
+                    )
+                })?
+                .unwrap_or(false);
+            response(client.session_resume(
+                &argument::<String>(&args, "session_id")?,
+                None,
+                None,
+                restore_in_main,
+            ))
         }
         "session_restart" => {
             response(client.session_restart(&argument::<String>(&args, "session_id")?, None, None))
@@ -593,6 +683,80 @@ mod cursor_tests {
             json!({"start_offset":123,"ack_id":"ack","ack_offset":456})
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn title_query_reads_existing_socket_and_falls_back_on_missing_blank_or_error() {
+        use runner_core::protocol::{Mission, MissionStatus};
+        use wire::Frame;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = IpcEndpoint(dir.path().join("missing.sock"));
+        assert_eq!(mission_title_at(&missing, "m"), None);
+        assert!(!missing.0.exists());
+
+        let mission = |title: &str| Mission {
+            id: "m".into(),
+            crew_id: None,
+            project_id: None,
+            title: title.into(),
+            status: MissionStatus::Running,
+            goal_override: None,
+            cwd: None,
+            started_at: chrono::Utc::now(),
+            stopped_at: None,
+            pinned_at: None,
+            archived_at: None,
+            linked_chat: None,
+        };
+
+        for (index, (reply, expected)) in [
+            (Ok(mission("  Fix login  ")), Some("Fix login")),
+            (Ok(mission("   ")), None),
+            (Err(ProtocolError::msg("mission does not exist")), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let endpoint = IpcEndpoint(dir.path().join(format!("title-{index}.sock")));
+            let listener = std::os::unix::net::UnixListener::bind(&endpoint.0).unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let hello: wire::Hello = Frame::read(&mut stream).unwrap().decode().unwrap();
+                assert!(hello.exe_sha256.is_empty());
+                Frame::json(
+                    wire::WELCOME,
+                    &wire::Welcome {
+                        exe_sha256: "existing".into(),
+                        pid: 1,
+                        started_at: "now".into(),
+                        app_clients: 0,
+                    },
+                )
+                .unwrap()
+                .write(&mut stream)
+                .unwrap();
+                let call: wire::Call = Frame::read(&mut stream).unwrap().decode().unwrap();
+                assert!(matches!(call.request, Request::mission_get { id } if id == "m"));
+                Frame::json(
+                    wire::RESPONSE,
+                    &wire::Reply {
+                        id: call.id,
+                        response: Response::mission_get(reply),
+                    },
+                )
+                .unwrap()
+                .write(&mut stream)
+                .unwrap();
+            });
+            assert_eq!(
+                mission_title_at(&endpoint, "m").as_deref(),
+                expected,
+                "case {index}"
+            );
+            server.join().unwrap();
+        }
+    }
 }
 
 #[cfg(test)]
@@ -618,6 +782,7 @@ mod remote_tests {
             "remote_overview",
             "remote_follow",
             "remote_take_control",
+            "remote_claim_control",
             "remote_status",
             "remote_enroll_start",
             "remote_enroll_confirm",

@@ -123,7 +123,10 @@ impl NativeRoot {
                             this.refresh_add_slot_runtimes(cx);
                             this.refresh_slot_override_runtimes(cx);
                             this.refresh_agents_pane(cx);
-                            this.usage_installed =
+                            if !this.remote_client.is_active() {
+                                this.setup.refresh(&this.app_store, cx);
+                            }
+                            this.usage.installed =
                                 crate::surfaces::app_shell::usage_installed(this.core(cx));
                             let runtimes = this
                                 .core(cx)
@@ -137,9 +140,21 @@ impl NativeRoot {
                                 .filter(|runtime| !runtime.below_minimum)
                                 .map(|runtime| runtime.name)
                                 .collect::<Vec<_>>();
+                            let verified_supported = runtimes
+                                .iter()
+                                .filter(|runtime| {
+                                    runtime.installed_version.is_some() && !runtime.below_minimum
+                                })
+                                .map(|runtime| runtime.name)
+                                .collect::<Vec<_>>();
                             this.clear_unblocked_gates(
                                 &surfaces::front_page::FrontPageTarget::Local,
                                 &supported,
+                            );
+                            this.retire_obsolete_startup_errors(
+                                &surfaces::front_page::FrontPageTarget::Local,
+                                &verified_supported,
+                                cx,
                             );
                             this.agent_tasks.minimums = runtimes
                                 .into_iter()
@@ -258,7 +273,6 @@ impl NativeRoot {
         });
         let sidebar_collapsed = settings.sidebar_collapsed;
         let sidebar_visibility = SidebarVisibilityTransition::new(!sidebar_collapsed);
-        let chat_panel_visibility = SidebarVisibilityTransition::new(settings.chat_panel_shown());
         let role_surfaces = RoleSurfaces::new(cx.entity(), settings.roles_page_size, cx);
         let crew_surfaces = CrewSurfaces::new(cx.entity(), settings.crews_page_size, cx);
         let sidebar_shell = cx.entity().downgrade();
@@ -304,8 +318,12 @@ impl NativeRoot {
         let updater = global_updater(cx);
         let root_entity = cx.entity().downgrade();
         let composition = cx.new(|_| surfaces::render_cache::ShellComposition::new(root_entity));
-        let remote_client =
-            surfaces::remote_client::RemoteClient::new(app_store.clone(), root_focus.clone(), cx);
+        let remote_client = surfaces::remote_client::RemoteClient::new(
+            app_store.clone(),
+            root_focus.clone(),
+            window,
+            cx,
+        );
         let mut root = Self {
             remote_client,
             composition,
@@ -322,33 +340,28 @@ impl NativeRoot {
             chat_focus,
             drawer_focus,
             sidebar,
-            launchers: HashMap::new(),
+            launchers: surfaces::start_chat::launcher::LauncherState::default(),
             start_chat_modal: None,
+            template_import_modal: None,
+            template_import_generation: 0,
+            #[cfg(test)]
+            template_import_in_flight: 0,
             project_modal: None,
             project_delete_confirm: None,
             project_delete_busy: false,
-            stopping_sessions: HashSet::new(),
-            chat_transitions: HashMap::new(),
-            next_chat_transition_generation: 0,
-            session_exit_codes: HashMap::new(),
+            chat_lifecycle: surfaces::chat::ChatLifecycleState::default(),
             chat_error: None,
+            chat_restore_fallback: None,
             daemon_retrying: false,
             chat_warning: None,
             active_chat_detail,
             archived_chat_detail: None,
             session_key_copy,
             archived_session_key_copy,
-            pane_action_menus: HashMap::new(),
-            split_menus: HashMap::new(),
-            pane_bounds: HashMap::new(),
-            maximized_panes: HashMap::new(),
-            pane_drop: None,
-            pane_rename: None,
-            _pane_rename_focus_subscription: None,
-            _pane_close_focus_subscription: None,
-            terminal_close_confirm: None,
-            pending_pane_closes: HashMap::new(),
-            pending_tab_close: None,
+            archived_title_menu: None,
+            panes: surfaces::panes::PaneState::default(),
+            #[cfg(test)]
+            archive_check_gates: std::collections::VecDeque::new(),
             tab_landed_at: None,
             update_popover: crate::surfaces::update_ui::UpdatePopoverState::new(cx),
             quit_dialog: None,
@@ -373,15 +386,11 @@ impl NativeRoot {
                     .collect(),
                 ..Default::default()
             },
+            setup: Default::default(),
             agent_update: None,
-            fork_confirm: None,
-            forking_sessions: HashMap::new(),
             last_focused_role_id,
-            split_sizes_dirty: false,
             drawer_resizing: false,
             sidebar_resizing: false,
-            chat_panel_resizing: false,
-            resizing_split: None,
             chat_secondaries: HashMap::new(),
             dismissed_duplicate_chats: HashSet::new(),
             error: startup_error,
@@ -396,26 +405,21 @@ impl NativeRoot {
             claude_account_picker: None,
             usage_anchor: None,
             usage_installed: crate::surfaces::app_shell::usage_installed(&core),
+            settings_return_remote_drawer_shell: None,
+            usage: surfaces::app_shell::UsageState::new(
+                crate::surfaces::app_shell::usage_installed(&core),
+            ),
             agent_updates: crate::surfaces::app_shell::agents_with_updates(&core),
             runtime_navigation_history,
             runtime_navigation_index,
             sidebar_collapsed,
             sidebar_visibility,
-            chat_panel_visibility,
-            chat_panel_prompt_session: None,
-            chat_panel_prompt_expanded: false,
-            chat_surfaces: crate::surfaces::side_panel::PanelSurfaces::new(Default::default(), cx),
-            chat_panel_tab: None,
-            chat_panel_open: None,
-            chat_panels_by_tab: HashMap::new(),
-            chat_files: Default::default(),
-            panel_chat_by_tab: HashMap::new(),
+            side_panel: surfaces::side_panel::SidePanelState::new(
+                app_store.read(cx).settings.chat_panel_width,
+                cx,
+            ),
             command_palette,
-            sidebar_preview_open: false,
-            sidebar_preview_peeking: false,
-            sidebar_preview_trigger_hovered: false,
-            sidebar_preview_dwell: 0,
-            sidebar_preview_dwell_generation: 0,
+            sidebar_preview: surfaces::app_shell::SidebarPreviewState::default(),
             titlebar_drag_armed: false,
             window_state: initial_window_state
                 .unwrap_or_else(|| window_state::snapshot(window, None)),
@@ -426,6 +430,7 @@ impl NativeRoot {
             mission_workspace,
             _appearance_subscription: None,
             _activation_subscription: None,
+            _visibility_subscription: None,
             _bounds_subscription: None,
             _project_cwd_subscription: None,
             _updater_subscription: cx.observe_in(&updater, window, |root, _, window, cx| {
@@ -433,8 +438,31 @@ impl NativeRoot {
             }),
             _store_subscription: cx.observe_in(&app_store, window, |this, _, window, cx| {
                 this.leave_other_computers_when_signed_out(window, cx);
+                let prev_tab = (this.route == AppRoute::Chat && this.remote_client.is_local())
+                    .then(|| {
+                        this.tabs
+                            .active()
+                            .map(|layout| (layout.id.clone(), layout.all_session_ids()))
+                    })
+                    .flatten();
                 this.handle_app_store_update(cx);
+                if this.route == AppRoute::Chat && this.remote_client.is_local() {
+                    let next_tab = this
+                        .tabs
+                        .active()
+                        .map(|layout| (layout.id.clone(), layout.all_session_ids()));
+                    if next_tab != prev_tab {
+                        if let Err(error) = this.ensure_active_tab_attached(window, cx) {
+                            this.chat_error = Some(error.to_string().into());
+                        }
+                        this.ensure_active_chat_detail(cx);
+                        cx.notify();
+                    }
+                } else if prev_tab.is_some() && this.remote_client.is_local() {
+                    this.report_current_subjects(cx);
+                }
             }),
+            _focus_map_tasks: None,
             _event_tasks: [
                 chat_events_task,
                 chat_event_task,
@@ -460,8 +488,16 @@ impl NativeRoot {
                 }
                 this.sync_sidebar_window_activation(window, cx)
             }));
+        root._visibility_subscription =
+            Some(window.observe_window_visibility(|visibility, _, cx| {
+                if visibility == gpui::WindowVisibility::Visible {
+                    crate::notifications::view_changed(cx);
+                }
+            }));
         platform_ui::sync_traffic_lights(window, root.settings(cx).app_zoom);
         root.sync_theme(window, cx);
+        root.app_store
+            .update(cx, |store, _| store.open_window_queue(&root.window_label));
         // Subscribed before the window's first reports, so a runnerd that
         // reconnects after they fail still reaches the re-register.
         root.start_focus_map_listener(window, cx);

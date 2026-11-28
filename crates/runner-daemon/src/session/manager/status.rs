@@ -53,9 +53,6 @@ impl SessionManager {
             router::SessionDeliveryEvent::Idle
         };
         let event = match event {
-            TerminalEvent::CodexAttention(blocked) => {
-                SessionEvent::CodexAttention { blocked, live }
-            }
             TerminalEvent::Activity(state) => SessionEvent::Transition {
                 state,
                 source: StatusSource::Forwarder,
@@ -84,26 +81,16 @@ impl SessionManager {
         event: crate::runtimes::TerminalEvent,
         events: &dyn SessionEvents,
     ) {
-        if let crate::runtimes::TerminalEvent::CodexAttention(blocked) = event {
-            self.publish_model_event_for_launch(
-                session_id,
-                SessionEvent::CodexAttention {
-                    blocked,
-                    live: true,
-                },
-                None,
-                events,
-            );
-            return;
-        }
         if !self.note_terminal_event(session_id, event) {
             return;
         }
         events.status(&SessionActivityEvent {
             session_id: session_id.to_owned(),
-            state: event.state().expect("attention handled above"),
+            state: event.state(),
             source: StatusSource::Forwarder,
             status: self.agent_status(session_id),
+            program_done: false,
+            program_idle_completed: false,
         });
     }
 
@@ -114,18 +101,6 @@ impl SessionManager {
         event: crate::runtimes::TerminalEvent,
         events: &dyn SessionEvents,
     ) {
-        if let crate::runtimes::TerminalEvent::CodexAttention(blocked) = event {
-            self.publish_model_event_for_launch(
-                session_id,
-                SessionEvent::CodexAttention {
-                    blocked,
-                    live: true,
-                },
-                None,
-                events,
-            );
-            return;
-        }
         if !self.note_terminal_event(session_id, event) {
             return;
         }
@@ -139,16 +114,16 @@ impl SessionManager {
         };
         events.status(&SessionActivityEvent {
             session_id: session_id.to_owned(),
-            state: event.state().expect("attention handled above"),
+            state: event.state(),
             source: StatusSource::Forwarder,
             status: status.clone(),
+            program_done: false,
+            program_idle_completed: false,
         });
         if let Some(sink) = sink {
-            if let Err(error) = sink.append_session_status(
-                event.state().expect("attention handled above"),
-                StatusSource::Forwarder,
-                &status,
-            ) {
+            if let Err(error) =
+                sink.append_session_status(event.state(), StatusSource::Forwarder, &status)
+            {
                 log::warn!("append spawn session_status failed for {session_id}: {error}");
             }
         }
@@ -283,6 +258,7 @@ impl SessionManager {
             },
             rollout_capture: None,
             forwarder: None,
+            input: Default::default(),
             stop: Default::default(),
         });
     }
@@ -302,6 +278,8 @@ impl SessionManager {
             state,
             source,
             status: self.agent_status(session_id),
+            program_done: false,
+            program_idle_completed: false,
         });
     }
 
@@ -328,6 +306,8 @@ impl SessionManager {
             state,
             source,
             status: status.clone(),
+            program_done: false,
+            program_idle_completed: false,
         });
         if let Some(sink) = sink {
             if let Err(error) = sink.append_session_status(state, source, &status) {
@@ -373,9 +353,9 @@ impl SessionManager {
     pub fn mark_status_viewed(&self, session_ids: &[String]) {
         for id in session_ids {
             if let Some(session) = self.session_state(id) {
+                let mut session = session.lock().unwrap();
+                session.optimistic_completion = None;
                 session
-                    .lock()
-                    .unwrap()
                     .model
                     .apply(SessionEvent::Viewed, super::super::clock::state_now());
             }
@@ -391,6 +371,33 @@ impl SessionManager {
         }
     }
 
+    pub(crate) fn set_optimistic_completion(
+        &self,
+        session_id: &str,
+        snapshot: Option<OptimisticCompletion>,
+    ) {
+        if let Some(session) = self.session_state(session_id) {
+            session.lock().unwrap().optimistic_completion = snapshot;
+        }
+    }
+
+    pub(crate) fn take_optimistic_completion(
+        &self,
+        session_id: &str,
+    ) -> Option<OptimisticCompletion> {
+        self.session_state(session_id)
+            .and_then(|session| session.lock().unwrap().optimistic_completion.take())
+    }
+
+    pub(crate) fn restore_unread_since(&self, session_id: &str, unread_since: Option<i64>) {
+        if let Some(session) = self.session_state(session_id) {
+            session.lock().unwrap().model.apply(
+                SessionEvent::RestoreUnread(unread_since),
+                super::super::clock::state_now(),
+            );
+        }
+    }
+
     pub(super) fn record_exit_status(
         &self,
         session_id: &str,
@@ -399,6 +406,7 @@ impl SessionManager {
     ) {
         if let Some(session) = self.session_state(session_id) {
             let mut session = session.lock().unwrap();
+            session.optimistic_completion = None;
             session.finish_companion_terminals();
             if let Some(terminal) = &session.terminal {
                 terminal.clear_program_status();
@@ -434,6 +442,59 @@ impl SessionManager {
                 (!session.key_only).then(|| (id, session.model.status().clone()))
             })
             .collect()
+    }
+
+    pub(crate) fn clear_obsolete_startup_errors(
+        &self,
+        runtime: Runtime,
+        events: &dyn SessionEvents,
+    ) {
+        if crate::runtimes::adapter(runtime)
+            .catalog()
+            .is_none_or(|catalog| !crate::runtime_status::withholds_below_minimum(&catalog))
+        {
+            return;
+        }
+        let sessions: Vec<_> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(id, session)| (id.clone(), Arc::clone(session)))
+            .collect();
+        for (session_id, session) in sessions {
+            let cleared = {
+                let mut session = session.lock().unwrap();
+                let matches = session.handle.is_none()
+                    && session
+                        .model
+                        .status()
+                        .startup_error
+                        .as_ref()
+                        .is_some_and(|error| error.runtime == runtime);
+                if !matches {
+                    None
+                } else {
+                    let effects = session.model.apply(
+                        SessionEvent::ClearStartupError,
+                        super::super::clock::state_now(),
+                    );
+                    effects
+                        .publication
+                        .map(|(state, source)| SessionActivityEvent {
+                            session_id: session_id.clone(),
+                            state,
+                            source,
+                            status: session.model.status().clone(),
+                            program_done: false,
+                            program_idle_completed: false,
+                        })
+                }
+            };
+            if let Some(ev) = cleared {
+                events.status(&ev);
+            }
+        }
     }
 
     /// A submit or delivery marks the session busy before its agent has said anything. If no turn
@@ -531,18 +592,68 @@ impl SessionManager {
                 SessionEvent::Agent { live, .. }
                 | SessionEvent::BridgeFailed { live }
                 | SessionEvent::SubmitTimeout { live }
-                | SessionEvent::CodexAttention { live, .. } => *live = is_live,
-                SessionEvent::ProgramStatus { live, .. } => *live = is_live,
+                | SessionEvent::ProgramStatus { live, .. } => *live = is_live,
                 _ => {}
             }
             let agent_turn = matches!(&event, SessionEvent::Agent { event, live: true } if agent_turn_started(event));
+            let program_session_started = matches!(
+                &event,
+                SessionEvent::Agent {
+                    event: super::super::state::agent::AgentEvent::ProgramSessionStarted { .. },
+                    live: true
+                }
+            );
+            let program_turn_finished = matches!(
+                &event,
+                SessionEvent::Agent {
+                    event: super::super::state::agent::AgentEvent::ProgramTurnFinished
+                        | super::super::state::agent::AgentEvent::ProgramSessionFinished {
+                            superseded: false,
+                            ..
+                        },
+                    live: true
+                }
+            );
+            let program_identity_unavailable = matches!(
+                &event,
+                SessionEvent::Agent {
+                    event: super::super::state::agent::AgentEvent::ProgramIdentityUnavailable,
+                    live: true
+                }
+            );
+            let program_outcome_unavailable = matches!(
+                &event,
+                SessionEvent::Agent {
+                    event: super::super::state::agent::AgentEvent::ProgramOutcomeUnavailable,
+                    live: true
+                }
+            );
+            let program_turn_confirmed_event = matches!(
+                &event,
+                SessionEvent::Agent {
+                    event: super::super::state::agent::AgentEvent::ProgramTurnConfirmed { .. },
+                    live: true
+                }
+            );
             let prompted = matches!(&event, SessionEvent::Agent { event, live: true }
                 if session.delivery_line.as_deref().is_some_and(|line| agent_prompted(event, line)));
             let was_idle = session.model.activity() == Some(SessionActivityState::Idle);
             let effects = session.model.apply(event, super::super::clock::state_now());
+            if effects.clear_optimistic_completion {
+                session.optimistic_completion = None;
+            }
             if (agent_turn && effects.agent_feedback.accepted) || effects.program_turn_started {
                 session.turn_started = session.turn_started.wrapping_add(1);
                 session.delivery_prompted |= prompted;
+                #[cfg(all(test, unix))]
+                session.turn_notify.notify_all();
+            } else if program_turn_confirmed_event && prompted {
+                session.delivery_prompted = true;
+            }
+            #[cfg(all(test, unix))]
+            if program_turn_confirmed_event {
+                session.program_turn_confirmed = session.program_turn_confirmed.wrapping_add(1);
+                session.turn_notify.notify_all();
             }
             let became_idle =
                 !was_idle && session.model.activity() == Some(SessionActivityState::Idle);
@@ -554,7 +665,18 @@ impl SessionManager {
                 if bridge_failed {
                     startup.bridge_failed();
                 }
-                if startup.observation(&status.observation) {
+                if program_session_started {
+                    startup.program_session_started();
+                }
+                if program_identity_unavailable {
+                    startup.identity_bridge_unavailable();
+                }
+                if program_outcome_unavailable {
+                    startup.outcome_source_unavailable();
+                }
+                if (program_turn_finished && startup.program_turn_finished())
+                    || startup.observation(&status.observation)
+                {
                     handle.startup = None;
                     true
                 } else {
@@ -569,12 +691,22 @@ impl SessionManager {
                 became_idle,
             )
         };
+        if effects.revert_unread {
+            events.revert_completion(session_id);
+        }
         if let Some((state, source)) = effects.publication {
+            let status = if effects.revert_unread {
+                self.agent_status(session_id)
+            } else {
+                status
+            };
             events.status(&SessionActivityEvent {
                 session_id: session_id.to_owned(),
                 state,
                 source,
                 status,
+                program_done: effects.program_done,
+                program_idle_completed: effects.program_idle_completed,
             });
             let status = self.agent_status(session_id);
             if let Some(sink) = sink {
@@ -652,6 +784,10 @@ fn agent_prompted(event: &super::super::state::agent::AgentEvent, line: &str) ->
     use super::super::state::agent::AgentEvent;
     match event {
         AgentEvent::PromptSubmitted { prompt } => prompt.trim() == line.trim(),
+        AgentEvent::ProgramTurnConfirmed {
+            prompt: Some(prompt),
+            ..
+        } => prompt.trim() == line.trim(),
         AgentEvent::Batch { events, .. } | AgentEvent::Transcript { events, .. } => {
             events.iter().any(|event| agent_prompted(event, line))
         }

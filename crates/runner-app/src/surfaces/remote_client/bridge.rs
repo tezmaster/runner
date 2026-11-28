@@ -2,13 +2,20 @@ use super::*;
 
 impl NativeRoot {
     fn clear_remote_transients(&mut self) {
-        self.usage_open = false;
+        self.usage.close();
         self.remote_client.usage_popover = None;
         self.start_chat_modal = None;
-        self.pane_rename = None;
-        self.maximized_panes.clear();
-        self.fork_confirm = None;
-        self.terminal_close_confirm = None;
+        self.clear_template_import_modal();
+        self.panes.rename = None;
+        self.panes.clear_maximized();
+        self.chat_lifecycle.clear_fork_confirm();
+        self.panes.clear_close_confirm();
+    }
+
+    fn clear_chat_secondaries(&mut self) {
+        self.chat_secondaries.clear();
+        self.dismissed_duplicate_chats.clear();
+        self.remote_client.set_secondaries(HashSet::new());
     }
 
     pub(super) fn choose_computer(
@@ -33,6 +40,9 @@ impl NativeRoot {
                 cx,
             );
         } else {
+            if !new_window {
+                self.clear_template_import_modal();
+            }
             self.remote_client.open_computer(computer, new_window, cx);
         }
         cx.notify();
@@ -48,21 +58,32 @@ impl NativeRoot {
             .remote_client
             .visit_computer(computer, &self.window_label, window, cx)
         {
+            self.settings_return_remote_drawer_shell = None;
             self.clear_remote_transients();
+            self.clear_chat_secondaries();
             self.command_palette
                 .update(cx, |palette, cx| palette.close_for_target_change(cx));
             self.mission_workspace
                 .update(cx, |workspace, cx| workspace.release_window(cx));
+            let subjects = self.current_subjects();
+            self.remote_client.record_reported_subjects(subjects);
             self.report_current_subjects(cx);
             self.sync_remote_state(cx);
         }
     }
 
     pub(crate) fn return_to_this_computer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_return_remote_drawer_shell = None;
         self.clear_remote_transients();
+        self.clear_chat_secondaries();
         self.command_palette
             .update(cx, |palette, cx| palette.close_for_target_change(cx));
-        self.remote_client.return_to_this_computer(window, cx);
+        let in_settings = self.route == crate::surfaces::AppRoute::Settings;
+        self.remote_client
+            .return_to_this_computer(!in_settings, window, cx);
+        if in_settings && window.focused(cx).is_none() {
+            self.focus_settings_page(window, cx);
+        }
         self.sync_window_activation(window, cx);
     }
 
@@ -73,9 +94,6 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) {
         self.remote_client.ui.picker_open = false;
-        if self.remote_client.is_active() {
-            self.return_to_this_computer(window, cx);
-        }
         self.enter_settings_route(pane, window, cx);
         cx.notify();
     }
@@ -86,11 +104,22 @@ impl NativeRoot {
         if self.remote_client.sync_remote_state(cx) {
             self.clear_remote_transients();
         }
+        self.prune_remote_add_role_modal(cx);
         if !was_empty && self.launcher_is_empty_state() {
-            self.reset_launcher_page(cx);
+            let target = self.front_page_client(cx).target;
+            self.launchers.reset_page(&target, cx);
         }
         if self.remote_client.connection_marker() != connection {
-            self.maximized_panes.clear();
+            self.panes.clear_maximized();
+        }
+        if self.remote_client.is_active() {
+            let subjects = self.current_subjects();
+            if self.remote_client.update_reported_subjects(&subjects) {
+                self.report_current_subjects(cx);
+            }
+            self.refresh_chat_secondaries(cx);
+            self.remote_client.attach_remote_panes(cx);
+            self.remote_client.reconcile_auto_take(cx);
         }
         self.remote_client
             .refresh_remote_palette(&self.command_palette, cx);
@@ -99,8 +128,10 @@ impl NativeRoot {
         }
     }
 
-    fn remote_unobstructed(&self) -> bool {
-        !self.remote_client.ui.picker_open && self.start_chat_modal.is_none()
+    pub(crate) fn remote_unobstructed(&self) -> bool {
+        self.route != crate::surfaces::AppRoute::Settings
+            && !self.remote_client.ui.picker_open
+            && self.start_chat_modal.is_none()
     }
 
     pub(crate) fn mark_remote_sessions_viewed_if_unobstructed(&mut self, cx: &mut Context<Self>) {
@@ -112,9 +143,10 @@ impl NativeRoot {
     pub(crate) fn select_remote_item(&mut self, item: RemoteItem, cx: &mut Context<Self>) {
         if self.remote_client.select_remote_item(item) {
             self.start_chat_modal = None;
+            self.clear_template_import_modal();
         }
         self.sync_remote_state(cx);
-        self.remote_client.mark_remote_sessions_viewed(cx);
+        self.mark_remote_sessions_viewed_if_unobstructed(cx);
         cx.notify();
     }
 

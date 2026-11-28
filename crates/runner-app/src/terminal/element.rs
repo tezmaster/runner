@@ -1,4 +1,4 @@
-//! Custom GPUI element painting the `alacritty_terminal` grid: cell
+//! Custom GPUI element painting the terminal screen view: cell
 //! backgrounds as quads, glyphs as shaped lines, cursor on top.
 //!
 //! Alignment strategy: same-style ASCII spans are shaped as one run
@@ -8,25 +8,21 @@
 //! font's advance can never skew the grid. gpui caches shaped lines,
 //! so per-cell shaping of repetitive glyphs stays cheap.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::index::{Column, Point as GridPoint, Side};
-use alacritty_terminal::selection::SelectionType;
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::{point_to_viewport, viewport_to_point, TermMode};
-use alacritty_terminal::vte::ansi::{Color, CursorShape, NamedColor, Rgb};
 use gpui::{
     fill, outline, point, px, relative, size, AnyTooltip, AnyView, App, Bounds, ClipboardItem,
-    ContentMask, Context, CursorStyle, DispatchPhase, Element, ElementInputHandler, Entity,
-    FocusHandle, Font, FontFallbacks, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
-    InspectorElementId, IntoElement, LayoutId, MouseButton as GpuiMouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, ShapedLine,
-    SharedString, Style, Task, TextAlign, TextRun, UnderlineStyle, Window,
+    ContentMask, Context, CursorStyle, DispatchPhase, Element, Entity, FocusHandle, Font,
+    FontFallbacks, GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId,
+    MouseButton as GpuiMouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollDelta, ScrollEvent, ShapedLine, SharedString, Style, Task, TextAlign, TextRun,
+    UnderlineStyle, Window,
 };
 
-use runner_app::terminal_ime::TerminalInput;
+use runner_app::terminal_ime::{TerminalInput, TerminalInputHandler};
 use runner_app::terminal_resize::{
     size_push_verdict, terminal_grid_size, SizePushVerdict, TerminalGridSize,
 };
@@ -35,8 +31,12 @@ use runner_app::ui::tooltip::tooltip_view;
 use runner_terminal::mappings::{
     encode_mouse_motion, encode_mouse_press, encode_mouse_release, MouseButton, MouseModifiers,
 };
-use runner_terminal::palette::{self, TerminalPalette};
-use runner_terminal::terminal::{LinkTarget, TerminalLink, TerminalMirror};
+use runner_terminal::palette::{self, Color, NamedColor, Rgb, TerminalPalette};
+use runner_terminal::terminal::{FileLinkContext, LinkTarget, TerminalLink, TerminalMirror};
+use runner_terminal::{
+    point_to_viewport, viewport_to_point, CellFlags as Flags, Column, CursorShape, GridPoint,
+    SelectionKind as SelectionType, Side, TerminalModeFlags as TermMode, ViewportPoint,
+};
 
 use super::glyphs::{snapped_cell_bounds, ProceduralCell};
 use crate::file_links::FileLinkRoute;
@@ -121,10 +121,15 @@ type CursorBlinkRestart = (u64, u64, GridPoint);
 struct LinkTooltip {
     target: LinkTarget,
     modifier_held: bool,
-    previews: bool,
+    decision: crate::file_links::FileLinkDecision,
+    local: bool,
+    #[cfg(test)]
+    content: SharedString,
     view: AnyView,
     mouse_position: Point<Pixels>,
 }
+
+type HoverSignature = (GridPoint, u64, usize, (u16, u16), Option<PathBuf>);
 
 pub(crate) struct TerminalInteraction {
     session: Arc<TerminalMirror>,
@@ -133,7 +138,7 @@ pub(crate) struct TerminalInteraction {
     drag: Option<DragState>,
     next_generation: u64,
     hovered_link: Option<TerminalLink>,
-    hover_signature: Option<(GridPoint, u64, usize, (u16, u16))>,
+    hover_signature: Option<HoverSignature>,
     hover_modifiers: Option<(bool, bool, bool, bool)>,
     link_modifier_held: bool,
     hover_since: Option<Instant>,
@@ -214,6 +219,11 @@ impl TerminalInteraction {
         Some(CURSOR_BLINK_INTERVAL)
     }
 
+    #[cfg(test)]
+    pub(crate) fn hovered_link(&self) -> Option<&TerminalLink> {
+        self.hovered_link.as_ref()
+    }
+
     fn link_tooltip_visible(&self) -> bool {
         self.hovered_link.is_some()
             && self
@@ -223,7 +233,7 @@ impl TerminalInteraction {
 
     fn scroll_wheel(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         geometry: TerminalGeometry,
         interactive: bool,
         window: &Window,
@@ -250,27 +260,46 @@ impl TerminalInteraction {
         &mut self,
         target: LinkTarget,
         modifier_held: bool,
-        previews: bool,
+        decision: crate::file_links::FileLinkDecision,
+        local: bool,
         mouse_position: Point<Pixels>,
         cx: &mut App,
-    ) -> LinkTooltip {
+    ) -> Option<LinkTooltip> {
+        let content =
+            crate::file_links::link_tooltip_content(&target, modifier_held, decision, local, cx)?;
         if let Some(cached) = self.link_tooltip.as_ref().filter(|cached| {
             cached.target == target
                 && cached.modifier_held == modifier_held
-                && cached.previews == previews
+                && cached.decision == decision
+                && cached.local == local
         }) {
-            return cached.clone();
+            return Some(cached.clone());
         }
-        let content = crate::file_links::link_tooltip_content(&target, modifier_held, previews, cx);
         let tooltip = LinkTooltip {
             target,
             modifier_held,
-            previews,
+            decision,
+            local,
+            #[cfg(test)]
+            content: content.clone(),
             view: tooltip_view(content, cx),
             mouse_position,
         };
         self.link_tooltip = Some(tooltip.clone());
-        tooltip
+        Some(tooltip)
+    }
+
+    fn clear_link_tooltip(&mut self) {
+        self.link_tooltip = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_link_tooltip(
+        &self,
+    ) -> Option<(crate::file_links::FileLinkDecision, SharedString)> {
+        self.link_tooltip
+            .as_ref()
+            .map(|tooltip| (tooltip.decision, tooltip.content.clone()))
     }
 
     fn refresh_hovered_link(
@@ -280,6 +309,7 @@ impl TerminalInteraction {
         position: Point<Pixels>,
         hovered: bool,
         interactive: bool,
+        link_context: &FileLinkContext,
     ) -> bool {
         if !hovered {
             self.hover_signature = None;
@@ -312,13 +342,14 @@ impl TerminalInteraction {
             activity.last_seq,
             display_offset,
             self.session.size(),
+            link_context.extra_root.clone(),
         );
-        if self.hover_signature == Some(signature) {
+        if self.hover_signature.as_ref() == Some(&signature) {
             return modifiers_changed;
         }
 
         self.hover_signature = Some(signature);
-        let hovered_link = self.session.link_at(point);
+        let hovered_link = self.session.link_at_with(point, link_context);
         let changed = hovered_link != self.hovered_link;
         if changed {
             self.hover_since = hovered_link.is_some().then(Instant::now);
@@ -332,6 +363,7 @@ impl TerminalInteraction {
         event: &MouseDownEvent,
         geometry: TerminalGeometry,
         interactive: bool,
+        link_context: &FileLinkContext,
         cx: &mut Context<Self>,
     ) {
         let Some(button) = mouse_button(event.button) else {
@@ -346,7 +378,7 @@ impl TerminalInteraction {
         let generation = self.next_generation;
 
         if interactive && button == MouseButton::Left && link_modifier(event.modifiers) {
-            if let Some(link) = self.session.link_at(hit.point) {
+            if let Some(link) = self.session.link_at_with(hit.point, link_context) {
                 self.drag = Some(DragState {
                     generation,
                     button,
@@ -491,6 +523,7 @@ impl TerminalInteraction {
         self.drag = Some(drag);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn mouse_up(
         &mut self,
         event: &MouseUpEvent,
@@ -498,6 +531,7 @@ impl TerminalInteraction {
         interactive: bool,
         copy_on_select: bool,
         file_links: Option<&FileLinkRoute>,
+        link_context: &FileLinkContext,
         cx: &mut Context<Self>,
     ) {
         let Some(button) = mouse_button(event.button) else {
@@ -520,7 +554,7 @@ impl TerminalInteraction {
                 && link_modifier(event.modifiers)
                 && self
                     .session
-                    .link_at(hit.point)
+                    .link_at_with(hit.point, link_context)
                     .is_some_and(|link| link.target == target) =>
             {
                 match target {
@@ -529,7 +563,7 @@ impl TerminalInteraction {
                         let target = crate::file_links::FileLinkTarget { path, line, column };
                         match file_links.cloned() {
                             Some(route) => cx.defer(move |cx| route.open(target, cx)),
-                            None => crate::file_links::open_file_link(target, cx),
+                            None => crate::file_links::open_file_in_editor(target, cx),
                         }
                     }
                 }
@@ -609,7 +643,7 @@ impl TerminalInteraction {
         };
         let point = viewport_to_point(
             display_offset,
-            GridPoint::new(row, Column(drag.endpoint_column)),
+            ViewportPoint::new(row, Column(drag.endpoint_column)),
         );
         self.session.update_selection(point, drag.endpoint_side);
         true
@@ -711,7 +745,7 @@ fn push_match_cell(
 }
 
 fn point_for_viewport(display_offset: usize, row: usize, column: usize) -> GridPoint {
-    viewport_to_point(display_offset, GridPoint::new(row, Column(column)))
+    viewport_to_point(display_offset, ViewportPoint::new(row, Column(column)))
 }
 
 fn cell_and_side(local_x: f32, cell_width: f32, raw_column: usize) -> (usize, Side) {
@@ -736,8 +770,7 @@ fn hit_test(
         0.,
         (f32::from(geometry.cell_width) * geometry.cols as f32).max(1.) - 0.001,
     );
-    let term = session.term.lock_unfair();
-    let display_offset = term.grid().display_offset();
+    let display_offset = session.display_offset();
     let (column, side) = cell_and_side(local_x, f32::from(geometry.cell_width), raw_column);
     TerminalHit {
         point: point_for_viewport(display_offset, viewport_row, column),
@@ -771,6 +804,36 @@ fn accumulate_scroll(accumulator: &mut f32, lines: f32) -> i32 {
 /// in text presentation unless U+FE0F asks for emoji (#1064).
 fn wants_text_presentation(c: char, wide: bool, zerowidth: Option<&[char]>) -> bool {
     !wide && !c.is_ascii() && !zerowidth.is_some_and(|zw| zw.contains(&'\u{fe0f}'))
+}
+
+/// The text shaped for a cell, or `None` when the cell draws nothing.
+/// alacritty stores `'\t'` in the blank cell where a tab starts, keeping any
+/// underline color, hyperlink or combining mark. Shaping a tab lays it out to
+/// the font's tab stops instead of one cell and pushes what follows off the
+/// grid (#1356), so it is shaped as a space.
+fn cell_text(c: char, zerowidth: Option<&[char]>) -> Option<String> {
+    let c = if c == '\t' { ' ' } else { c };
+    if c == ' ' && zerowidth.is_none() {
+        return None;
+    }
+    let mut text = String::from(c);
+    text.extend(zerowidth.into_iter().flatten());
+    Some(text)
+}
+
+/// Text shaped for painting a cell. Plain spaces stay unshaped outside hovered
+/// links, but spaces inside a hovered link (such as `docs/my plan.md`) are kept
+/// so the hover underline runs continuously across the whole path.
+fn painted_cell_text(
+    c: char,
+    zerowidth: Option<&[char]>,
+    hidden: bool,
+    link_underlined: bool,
+) -> Option<String> {
+    if hidden {
+        return None;
+    }
+    cell_text(c, zerowidth).or_else(|| link_underlined.then(|| String::from(' ')))
 }
 
 fn text_presentation_font(base: &Font) -> Font {
@@ -880,7 +943,7 @@ impl TerminalElement {
             let interactive = self.interactive;
             let scroll_hitbox = hitbox.clone();
             let current_view = window.current_view();
-            window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+            window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble || !scroll_hitbox.should_handle_scroll(window) {
                     return;
                 }
@@ -897,24 +960,34 @@ impl TerminalElement {
         let focus_handle = self.focus_handle.clone();
         let interactive = self.interactive;
         let down_hitbox = hitbox.clone();
+        let down_file_links = self.file_links.clone();
         window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || !down_hitbox.is_hovered(window) {
                 return;
             }
             focus_handle.focus(window, cx);
+            let link_context = down_file_links
+                .as_ref()
+                .map(|route| route.link_context(cx))
+                .unwrap_or_default();
             interaction.update(cx, |interaction, interaction_cx| {
-                interaction.mouse_down(event, geometry, interactive, interaction_cx);
+                interaction.mouse_down(event, geometry, interactive, &link_context, interaction_cx);
             });
         });
 
         let interaction = self.interaction.clone();
         let interactive = self.interactive;
         let move_hitbox = hitbox.clone();
+        let move_file_links = self.file_links.clone();
         let current_view = window.current_view();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Capture {
                 return;
             }
+            let link_context = move_file_links
+                .as_ref()
+                .map(|route| route.link_context(cx))
+                .unwrap_or_default();
             let changed = interaction.update(cx, |interaction, _| {
                 interaction.refresh_hovered_link(
                     event.modifiers,
@@ -922,6 +995,7 @@ impl TerminalElement {
                     event.position,
                     move_hitbox.is_hovered(window),
                     interactive,
+                    &link_context,
                 )
             });
             if changed {
@@ -954,6 +1028,10 @@ impl TerminalElement {
             if phase != DispatchPhase::Capture || interaction.read(cx).drag.is_none() {
                 return;
             }
+            let link_context = file_links
+                .as_ref()
+                .map(|route| route.link_context(cx))
+                .unwrap_or_default();
             interaction.update(cx, |interaction, interaction_cx| {
                 interaction.mouse_up(
                     event,
@@ -961,6 +1039,7 @@ impl TerminalElement {
                     interactive,
                     copy_on_select,
                     file_links.as_ref(),
+                    &link_context,
                     interaction_cx,
                 );
             });
@@ -968,9 +1047,14 @@ impl TerminalElement {
 
         let interaction = self.interaction.clone();
         let modifier_hitbox = hitbox;
+        let modifier_file_links = self.file_links.clone();
         let current_view = window.current_view();
         window.on_modifiers_changed(move |event, window, cx| {
             let hovered = modifier_hitbox.is_hovered(window);
+            let link_context = modifier_file_links
+                .as_ref()
+                .map(|route| route.link_context(cx))
+                .unwrap_or_default();
             let changed = interaction.update(cx, |interaction, _| {
                 interaction.refresh_hovered_link(
                     event.modifiers,
@@ -978,6 +1062,7 @@ impl TerminalElement {
                     window.mouse_position(),
                     hovered,
                     interactive,
+                    &link_context,
                 )
             });
             if hovered || changed {
@@ -1142,6 +1227,11 @@ impl Element for TerminalElement {
         // recomputed after prepaint, so `hitbox.is_hovered` is always false
         // here; test the bounds directly, as gpui's own hover tooltips do.
         let hovered = bounds.contains(&window.mouse_position());
+        let link_context = self
+            .file_links
+            .as_ref()
+            .map(|route| route.link_context(cx))
+            .unwrap_or_default();
         let (hovered_link, link_modifier_held) = self.interaction.update(cx, |interaction, _| {
             interaction.refresh_hovered_link(
                 window.modifiers(),
@@ -1149,15 +1239,16 @@ impl Element for TerminalElement {
                 window.mouse_position(),
                 hovered,
                 self.interactive,
+                &link_context,
             );
             (
                 interaction.hovered_link.clone(),
                 interaction.link_modifier_held,
             )
         });
-        // Until the panel knows whether the preview takes the file, the
-        // tooltip waits rather than naming the wrong destination.
-        let previews = hovered_link
+        // Until the panel knows where the file opens, the tooltip waits rather
+        // than naming the wrong destination.
+        let decision = hovered_link
             .as_ref()
             .filter(|_| self.interaction.read(cx).link_tooltip_visible())
             .and_then(|link| match (&link.target, &self.file_links) {
@@ -1168,27 +1259,63 @@ impl Element for TerminalElement {
                         let _ = interaction.update(cx, |_, cx| cx.notify());
                     });
                     route
-                        .previews(path, since, redraw, cx)
-                        .map(|previews| (link, previews))
+                        .decision(path, since, redraw, cx)
+                        .map(|decision| (link, decision))
                 }
-                _ => Some((link, false)),
+                (LinkTarget::File { path, .. }, None) => {
+                    let open_in = crate::app_store::global_app_store(cx)
+                        .read(cx)
+                        .settings
+                        .file_link_open_in;
+                    let decision = crate::file_links::decide_file_link(
+                        path,
+                        None,
+                        crate::file_links::FileLinkContent::Unknown,
+                        false,
+                        open_in,
+                        crate::file_links::FileLinkPanelState::PanelOff,
+                    );
+                    Some((link, decision))
+                }
+                (LinkTarget::Url(_), _) => {
+                    Some((link, crate::file_links::FileLinkDecision::Browser))
+                }
             });
-        if let Some((link, previews)) = previews {
+        if let Some((link, decision)) = decision {
             let mouse_position = window.mouse_position();
             let target = link.target.clone();
+            let local = self
+                .file_links
+                .as_ref()
+                .is_some_and(|route| route.is_local(cx));
             let tooltip = self.interaction.update(cx, |interaction, cx| {
-                interaction.link_tooltip(target, link_modifier_held, previews, mouse_position, cx)
+                match interaction.link_tooltip(
+                    target,
+                    link_modifier_held,
+                    decision,
+                    local,
+                    mouse_position,
+                    cx,
+                ) {
+                    Some(tooltip) => Some(tooltip),
+                    None => {
+                        interaction.clear_link_tooltip();
+                        None
+                    }
+                }
             });
-            let interaction = self.interaction.downgrade();
-            window.set_tooltip(AnyTooltip {
-                view: tooltip.view,
-                mouse_position: tooltip.mouse_position,
-                check_visible_and_update: Rc::new(move |_, _, cx| {
-                    interaction
-                        .upgrade()
-                        .is_some_and(|interaction| interaction.read(cx).link_tooltip_visible())
-                }),
-            });
+            if let Some(tooltip) = tooltip {
+                let interaction = self.interaction.downgrade();
+                window.set_tooltip(AnyTooltip {
+                    view: tooltip.view,
+                    mouse_position: tooltip.mouse_position,
+                    check_visible_and_update: Rc::new(move |_, _, cx| {
+                        interaction
+                            .upgrade()
+                            .is_some_and(|interaction| interaction.read(cx).link_tooltip_visible())
+                    }),
+                });
+            }
         }
 
         let terminal_palette = self.style.palette;
@@ -1210,58 +1337,43 @@ impl Element for TerminalElement {
         let mut cursor_cols = 1;
         let mut cursor_blinks = false;
         let mut cursor_point = GridPoint::default();
-        let mode;
-        let marked_foreground;
-        let marked_background;
-
-        {
-            let term = self.session.term.lock();
-            let content = term.renderable_content();
-            mode = content.mode;
-            let display_offset = content.display_offset;
-            let overrides = content.colors;
-            let selection = content.selection;
-            let renderable_cursor = content.cursor;
+        let (mode, marked_foreground, marked_background) = self.session.with_screen(|screen| {
+            let view = screen.view();
+            let mode = view.mode();
+            let display_offset = view.display_offset();
+            let renderable_cursor = view.cursor();
             let highlights = self
                 .find
                 .as_ref()
-                .and_then(|find| find.update(cx, |find, _| find.highlights(&term, rows as usize)));
+                .and_then(|find| find.update(cx, |find, _| find.highlights(screen, rows as usize)));
             let (highlighted, current_match) = highlights
                 .map(|highlights| (highlights.matches, highlights.current))
                 .unwrap_or_default();
             let mut next_match = 0;
-            marked_foreground = palette::resolve_for(
+            let marked_foreground = view.resolve_color(
                 Color::Named(NamedColor::Foreground),
-                overrides,
                 &base,
                 terminal_palette,
             );
-            marked_background = palette::resolve_for(
+            let marked_background = view.resolve_color(
                 Color::Named(NamedColor::Background),
-                overrides,
                 &base,
                 terminal_palette,
             );
 
-            for indexed in content.display_iter {
-                let cell = &indexed.cell;
-                let Some(vp) = point_to_viewport(display_offset, indexed.point) else {
-                    continue;
-                };
-                let (row, col) = (vp.line, vp.column.0);
+            for cell in view.visible_cells() {
+                let (row, col) = (cell.viewport_row, cell.viewport_col);
                 if row >= rows as usize || col >= cols as usize {
                     continue;
                 }
 
-                let wide = cell.flags.contains(Flags::WIDE_CHAR);
+                let flags = cell.flags();
+                let wide = flags.contains(Flags::WIDE_CHAR);
                 let cell_cols = if wide { 2usize } else { 1 };
-                if indexed.point == renderable_cursor.point {
+                if cell.point == renderable_cursor.point {
                     cursor_cols = cell_cols;
                 }
-                let selected = selection.is_some_and(|range| {
-                    range.contains_cell(&indexed, renderable_cursor.point, CursorShape::Hidden)
-                });
-                if selected && !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                if cell.selected && !flags.contains(Flags::WIDE_CHAR_SPACER) {
                     let quad_bounds = Bounds::new(
                         point(
                             bounds.left() + cell_width * col as f32,
@@ -1282,18 +1394,18 @@ impl Element for TerminalElement {
 
                 while highlighted
                     .get(next_match)
-                    .is_some_and(|found| *found.end() < indexed.point)
+                    .is_some_and(|found| *found.end() < cell.point)
                 {
                     next_match += 1;
                 }
                 let in_current = current_match
                     .as_ref()
-                    .is_some_and(|found| found.contains(&indexed.point));
+                    .is_some_and(|found| found.contains(&cell.point));
                 let in_match = in_current
                     || highlighted
                         .get(next_match)
-                        .is_some_and(|found| found.contains(&indexed.point));
-                if in_match && !cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                        .is_some_and(|found| found.contains(&cell.point));
+                if in_match && !flags.contains(Flags::WIDE_CHAR_SPACER) {
                     let quad_bounds = Bounds::new(
                         point(
                             bounds.left() + cell_width * col as f32,
@@ -1319,19 +1431,16 @@ impl Element for TerminalElement {
                     }
                 }
 
-                if cell
-                    .flags
-                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-                {
+                if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
                     continue;
                 }
 
-                let mut fg = palette::resolve_for(cell.fg, overrides, &base, terminal_palette);
-                let mut bg = palette::resolve_for(cell.bg, overrides, &base, terminal_palette);
-                if cell.flags.contains(Flags::INVERSE) {
+                let mut fg = view.resolve_color(cell.fg(), &base, terminal_palette);
+                let mut bg = view.resolve_color(cell.bg(), &base, terminal_palette);
+                if flags.contains(Flags::INVERSE) {
                     std::mem::swap(&mut fg, &mut bg);
                 }
-                if cell.flags.contains(Flags::DIM) {
+                if flags.contains(Flags::DIM) {
                     fg = fg * 0.66;
                 }
 
@@ -1357,22 +1466,24 @@ impl Element for TerminalElement {
                     }
                 }
 
-                if cell.flags.contains(Flags::HIDDEN)
-                    || (cell.c == ' ' && cell.zerowidth().is_none())
-                {
-                    continue;
-                }
-
                 let link_underlined = hovered_link
                     .as_ref()
-                    .is_some_and(|link| link.contains(indexed.point));
-                let uses_text_decorations = link_underlined
-                    || cell
-                        .flags
-                        .intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
+                    .is_some_and(|link| link.contains(cell.point));
+                let cell_c = cell.c();
+                let cell_zerowidth = cell.zerowidth();
+                let Some(text) = painted_cell_text(
+                    cell_c,
+                    cell_zerowidth,
+                    flags.contains(Flags::HIDDEN),
+                    link_underlined,
+                ) else {
+                    continue;
+                };
+                let uses_text_decorations =
+                    link_underlined || flags.intersects(Flags::ALL_UNDERLINES | Flags::STRIKEOUT);
                 if !uses_text_decorations {
                     if let Some(procedural_cell) = ProceduralCell::new(
-                        cell.c,
+                        cell_c,
                         snapped_cell_bounds(
                             bounds,
                             cell_width,
@@ -1389,11 +1500,11 @@ impl Element for TerminalElement {
                         to_hsla(bg, 1.),
                         font_size,
                     ) {
-                        if indexed.point == renderable_cursor.point
+                        if cell.point == renderable_cursor.point
                             && renderable_cursor.shape == CursorShape::Block
                         {
                             cursor_procedural = ProceduralCell::new(
-                                cell.c,
+                                cell_c,
                                 snapped_cell_bounds(
                                     bounds,
                                     cell_width,
@@ -1412,16 +1523,15 @@ impl Element for TerminalElement {
                     }
                 }
 
-                let mut cell_font: Font = if wants_text_presentation(cell.c, wide, cell.zerowidth())
-                {
+                let mut cell_font: Font = if wants_text_presentation(cell_c, wide, cell_zerowidth) {
                     symbol_font.clone()
                 } else {
                     base_font.clone()
                 };
-                if cell.flags.contains(Flags::BOLD) || in_current {
+                if flags.contains(Flags::BOLD) || in_current {
                     cell_font = cell_font.bold();
                 }
-                if cell.flags.contains(Flags::ITALIC) {
+                if flags.contains(Flags::ITALIC) {
                     cell_font = cell_font.italic();
                 }
                 let link_armed = link_underlined && link_modifier_held;
@@ -1438,23 +1548,21 @@ impl Element for TerminalElement {
                         thickness: px(self.style.app_zoom),
                         wavy: false,
                     })
-                } else if cell.flags.intersects(Flags::ALL_UNDERLINES) {
+                } else if flags.intersects(Flags::ALL_UNDERLINES) {
                     Some(gpui::UnderlineStyle {
                         color: Some(to_hsla(
                             cell.underline_color()
-                                .map(|color| {
-                                    palette::resolve_for(color, overrides, &base, terminal_palette)
-                                })
+                                .map(|color| view.resolve_color(color, &base, terminal_palette))
                                 .unwrap_or(fg),
                             1.,
                         )),
                         thickness: px(self.style.app_zoom),
-                        wavy: cell.flags.contains(Flags::UNDERCURL),
+                        wavy: flags.contains(Flags::UNDERCURL),
                     })
                 } else {
                     None
                 };
-                let strikethrough = if cell.flags.contains(Flags::STRIKEOUT) {
+                let strikethrough = if flags.contains(Flags::STRIKEOUT) {
                     Some(gpui::StrikethroughStyle {
                         color: Some(to_hsla(fg, 1.)),
                         thickness: px(self.style.app_zoom),
@@ -1463,11 +1571,6 @@ impl Element for TerminalElement {
                     None
                 };
 
-                let mut text = String::new();
-                text.push(cell.c);
-                if let Some(zw) = cell.zerowidth() {
-                    text.extend(zw.iter());
-                }
                 let run = TextRun {
                     len: text.len(),
                     font: cell_font,
@@ -1476,7 +1579,7 @@ impl Element for TerminalElement {
                     underline,
                     strikethrough,
                 };
-                if indexed.point == renderable_cursor.point
+                if cell.point == renderable_cursor.point
                     && renderable_cursor.shape == CursorShape::Block
                 {
                     let mut cursor_run = run.clone();
@@ -1502,7 +1605,7 @@ impl Element for TerminalElement {
                 // a non-ASCII narrow glyph (box drawing, braille)
                 // must start its own span, or it inherits the
                 // fallback font's advance and skews off the grid.
-                let simple = !wide && cell.c.is_ascii() && cell.zerowidth().is_none();
+                let simple = !wide && cell_c.is_ascii() && cell_zerowidth.is_none();
                 let extended = simple
                     && match spans.last_mut() {
                         Some((last_row, span))
@@ -1521,7 +1624,7 @@ impl Element for TerminalElement {
                                 }
                                 _ => span.runs.push(run.clone()),
                             }
-                            span.text.push(cell.c);
+                            span.text.push_str(&text);
                             true
                         }
                         _ => false,
@@ -1539,10 +1642,7 @@ impl Element for TerminalElement {
                 }
             }
 
-            if let Some(vp) = point_to_viewport(
-                display_offset,
-                GridPoint::new(renderable_cursor.point.line, renderable_cursor.point.column),
-            ) {
+            if let Some(vp) = point_to_viewport(display_offset, renderable_cursor.point) {
                 if vp.line < rows as usize && vp.column.0 < cols as usize {
                     let origin = point(
                         bounds.left() + cell_width * vp.column.0 as f32,
@@ -1553,12 +1653,13 @@ impl Element for TerminalElement {
                     cursor_cell = Some(bounds);
                     if renderable_cursor.shape != CursorShape::Hidden {
                         cursor = Some((bounds, renderable_cursor.shape));
-                        cursor_blinks = term.cursor_style().blinking;
+                        cursor_blinks = renderable_cursor.blinking;
                         cursor_point = renderable_cursor.point;
                     }
                 }
             }
-        }
+            (mode, marked_foreground, marked_background)
+        });
         let blinking = cursor_blinks
             && cursor.is_some()
             && self.focus_handle.is_focused(window)
@@ -1761,7 +1862,7 @@ impl Element for TerminalElement {
         });
         window.handle_input(
             &self.focus_handle,
-            ElementInputHandler::new(input_bounds, self.input.clone()),
+            TerminalInputHandler::new(input_bounds, self.input.clone()),
             cx,
         );
         let cursor_style = if prepaint.hovered_link.is_some() && prepaint.link_modifier_held {
@@ -1792,21 +1893,12 @@ impl Element for TerminalElement {
     }
 }
 
-impl IntoElement for TerminalElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Condvar, Mutex, RwLock};
 
-    use alacritty_terminal::index::{Column, Line, Point as GridPoint, Side};
     use gpui::prelude::*;
     use gpui::{
         div, point, px, Bounds, Context, Entity, FocusHandle, Render, TestAppContext,
@@ -1818,13 +1910,16 @@ mod tests {
     };
     use runner_daemon::{db, session, shell_path, AppCore};
     use runner_terminal::terminal::TerminalMirror;
+    use runner_terminal::{
+        CellFlags as Flags, Column, GridPoint, Line, Side, TerminalModeFlags as TermMode,
+    };
 
     use super::{
-        accumulate_scroll, autoscroll_amount, cell_and_side, link_modifier, point_for_viewport,
-        push_match_cell, text_presentation_font, viewport_cell, wants_text_presentation,
-        TerminalElement, TerminalGeometry, TerminalInput, TerminalInteraction, TerminalStyle,
+        accumulate_scroll, autoscroll_amount, cell_and_side, cell_text, link_modifier,
+        painted_cell_text, point_for_viewport, push_match_cell, text_presentation_font,
+        viewport_cell, wants_text_presentation, TerminalElement, TerminalGeometry, TerminalInput,
+        TerminalInteraction, TerminalStyle,
     };
-    use alacritty_terminal::term::TermMode;
     use runner_terminal::mappings::encode_scroll;
 
     #[derive(Default)]
@@ -1954,17 +2049,15 @@ mod tests {
             .sessions
             .spawn_direct(
                 role,
-                None,
-                None,
-                None,
-                None,
-                Some(root.to_str().unwrap()),
-                Some(80),
-                Some(24),
+                runner_daemon::session::DirectLaunch {
+                    cwd: Some(root.to_str().unwrap().into()),
+                    cols: Some(80),
+                    rows: Some(24),
+                    ..Default::default()
+                },
                 &core.app_data_dir,
                 Arc::clone(&core.db),
                 Arc::new(core.session_events()),
-                None,
             )
             .unwrap();
         let terminal = TerminalMirror::attach(
@@ -2122,7 +2215,7 @@ mod tests {
 
     #[test]
     fn rendered_wheels_target_one_pane_and_follow_its_current_geometry() {
-        use gpui::{size, ScrollDelta, ScrollWheelEvent};
+        use gpui::{size, ScrollDelta, ScrollEvent};
 
         let temp = tempfile::tempdir().unwrap();
         let runtime = Arc::new(RecordingRuntime::default());
@@ -2204,7 +2297,7 @@ mod tests {
                 + px(1.),
         );
         let header = point(body.x, right_bounds.top() + px(11.));
-        let wheel = |position, delta| ScrollWheelEvent {
+        let wheel = |position, delta| ScrollEvent {
             position,
             delta: ScrollDelta::Lines(point(0., delta)),
             ..Default::default()
@@ -2225,7 +2318,7 @@ mod tests {
         visual.simulate_event(wheel(body, 0.5));
         assert_eq!(runtime.writes.lock().unwrap().len(), 2);
         let half_line = visual.update(|window, _| window.line_height() / 2.);
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: body,
             delta: ScrollDelta::Pixels(point(px(0.), half_line)),
             ..Default::default()
@@ -2276,7 +2369,7 @@ mod tests {
             runtime.writes.lock().unwrap().last(),
             Some(&(right_id.clone(), b"\x1b[<64;6;4M".to_vec()))
         );
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: changed_body,
             delta: ScrollDelta::Lines(point(0., 1.)),
             modifiers: gpui::Modifiers {
@@ -2568,7 +2661,14 @@ mod tests {
         drop(interaction);
         drop(cx);
         drop(core);
-        assert_eq!(db.strong_count(), 0);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while db.strong_count() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "terminal teardown still holds the SQLite pool"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 
     #[test]
@@ -2621,6 +2721,69 @@ mod tests {
         ));
         assert!(!wants_text_presentation('\u{1f680}', true, None));
         assert!(!wants_text_presentation('a', false, None));
+    }
+
+    #[test]
+    fn a_tab_cell_left_behind_a_redraw_never_shapes_a_tab() {
+        // Each tab leaves `'\t'` in column 2, and the redraw fills columns
+        // 3-7 without overwriting it. The second and third keep a colored
+        // underline and a combining mark on the tab cell.
+        for (bytes, tab_cell) in [
+            (&b"ab\t\rab\x1b[Ccdefg"[..], None),
+            (
+                b"ab\x1b[4;58;5;1m \x1b[0m\r\x1b[2C\t\r\x1b[3Ccdefg",
+                Some(" "),
+            ),
+            (b"ab\t\rab\x1b[C\xcc\x81cdefg", Some(" \u{301}")),
+        ] {
+            let term = runner_terminal::replay::replay_bytes(20, 2, bytes);
+            let screen = term.screen();
+            let at = |col| screen.cell(GridPoint::new(Line(0), Column(col))).unwrap();
+            assert_eq!(at(2).c(), '\t');
+            let texts = (0..8)
+                .map(|col| cell_text(at(col).c(), at(col).zerowidth()))
+                .collect::<Vec<_>>();
+            assert_eq!(texts[2].as_deref(), tab_cell);
+            let letters = [0, 1, 3, 4, 5, 6, 7]
+                .map(|col| texts[col].as_deref().unwrap())
+                .concat();
+            assert_eq!(letters, "abcdefg");
+            assert!(texts.iter().flatten().all(|text| !text.contains('\t')));
+        }
+    }
+
+    #[test]
+    fn hovered_link_paints_interior_spaces_without_painting_padding() {
+        let term = runner_terminal::replay::replay_bytes(30, 2, b"  docs/my plan.md  ");
+        let screen = term.screen();
+        let link_cols = 2..17;
+        let texts = (0..19)
+            .map(|col| {
+                let cell = screen.cell(GridPoint::new(Line(0), Column(col))).unwrap();
+                painted_cell_text(
+                    cell.c(),
+                    cell.zerowidth(),
+                    cell.flags().contains(Flags::HIDDEN),
+                    link_cols.contains(&col),
+                )
+            })
+            .collect::<Vec<_>>();
+        // Padding outside the hovered link stays unshaped.
+        assert_eq!(texts[0], None);
+        assert_eq!(texts[1], None);
+        assert_eq!(texts[17], None);
+        assert_eq!(texts[18], None);
+        // The interior space inside the hovered link is kept so its underline is unbroken.
+        assert_eq!(texts[9].as_deref(), Some(" "));
+        let linked: String = texts[2..17].iter().flatten().cloned().collect();
+        assert_eq!(linked, "docs/my plan.md");
+        // Hidden cells stay unshaped even inside a link, and tabs still normalize to spaces.
+        assert_eq!(painted_cell_text(' ', None, true, true), None);
+        assert_eq!(
+            painted_cell_text('\t', None, false, true).as_deref(),
+            Some(" ")
+        );
+        assert_eq!(painted_cell_text('\t', None, false, false), None);
     }
 
     #[test]
@@ -2712,5 +2875,55 @@ mod tests {
         assert_eq!(autoscroll_amount(bounds, point(px(20.), px(110.))), -4);
         assert_eq!(autoscroll_amount(bounds, point(px(20.), px(220.))), -15);
         assert_eq!(autoscroll_amount(bounds, point(px(20.), px(500.))), -15);
+    }
+
+    #[test]
+    fn focused_terminal_element_routes_input_through_terminal_input_handler() {
+        use gpui::EntityInputHandler as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let runtime = Arc::new(RecordingRuntime::default());
+        let core = test_core(temp.path(), Arc::clone(&runtime));
+        let role = probe_role(&core);
+        let left_terminal = spawn_terminal(&core, &runtime, &role, temp.path());
+        let right_terminal = spawn_terminal(&core, &runtime, &role, temp.path());
+        let session_id = left_terminal.session_id().to_owned();
+        let mut cx = TestAppContext::single();
+        let left = wheel_pane(&mut cx, &left_terminal);
+        let right = wheel_pane(&mut cx, &right_terminal);
+        let focus = left.focus.clone();
+        let input = left.input.clone();
+        let window = cx.add_window(|_, _| WheelHost {
+            left,
+            right,
+            left_interactive: true,
+            right_interactive: true,
+            right_scrollable: true,
+            font_size: 14.,
+            gap: 20.,
+            line_height_factor: crate::app_settings::TERMINAL_LINE_HEIGHT_DEFAULT,
+            copy_on_select: false,
+        });
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        visual.simulate_resize(gpui::size(px(700.), px(300.)));
+        visual.update(|window, cx| focus.focus(window, cx));
+        visual.refresh().unwrap();
+
+        // Typing reaches TerminalElement's registered TerminalInputHandler, while IME composition still works.
+        visual.simulate_input("k");
+        visual.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                assert!(!input.apple_press_and_hold_enabled());
+                input.replace_and_mark_text_in_range(None, "ni", Some(2..2), window, cx);
+                assert_eq!(input.marked_text_range(window, cx), Some(0..2));
+                input.unmark_text(window, cx);
+                assert_eq!(input.marked_text_range(window, cx), None);
+            });
+        });
+
+        runtime.wait_for_writes(2);
+        let writes = runtime.writes.lock().unwrap();
+        assert_eq!(writes[0], (session_id.clone(), b"k".to_vec()));
+        assert_eq!(writes[1], (session_id, b"ni".to_vec()));
     }
 }

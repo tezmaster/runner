@@ -12,14 +12,14 @@ The setting covers Runner's interface and date displays. Agent output, user-auth
 
 ## Themes
 
-Open **Settings → Appearance**. **Theme** follows the operating system or pins Runner to light or dark mode. Below it, **Light theme** and **Dark theme** each show six theme cards — picking a card sets the sidebar, panels, controls and terminal grid together, and **in use now** marks whichever mode is active:
+Open **Settings → Appearance**. **Mode** (**Auto**, **Light**, or **Dark**) follows the system or always uses light or dark mode. Below it, **Light mode theme** and **Dark mode theme** each show six theme cards — picking a card sets the sidebar, panels, controls and terminal grid together, and an **Active now** badge marks whichever mode is active:
 
-- **Light theme** ("Used when the app is light"): Runner Light, Catppuccin Latte, Rosé Pine Dawn, Tokyo Night Day, Gruvbox Light and Solarized Light. Runner Light pairs cool gray surfaces with Rosé Pine Dawn’s cream terminal ground.
-- **Dark theme** ("Used when the app is dark"): Runner, Catppuccin Mocha, Rosé Pine Moon, Tokyo Night, Gruvbox Dark and Solarized Dark.
+- **Light mode theme** ("Used while Runner is light"): Runner Light, Catppuccin Latte, Rosé Pine Dawn, Tokyo Night Day, Gruvbox Light and Solarized Light. Runner Light pairs cool gray surfaces with Rosé Pine Dawn’s cream terminal ground.
+- **Dark mode theme** ("Used while Runner is dark"): Runner, Catppuccin Mocha, Rosé Pine Moon, Tokyo Night, Gruvbox Dark and Solarized Dark.
 
 Choose a theme for each mode once, then switch between light and dark without rebuilding pairings. Open terminals update immediately, and Claude Code follows Runner’s light/dark switch live; other agents may use their own theme controls for colors they draw themselves.
 
-Agents that draw their own colors, such as Codex, choose light or dark styling once, when they start, from the active theme’s terminal palette. Chats that resume when Runner starts get the terminal palette you last used. If **Theme** follows the operating system and it switched between light and dark while Runner was closed, stop and resume a chat whose colors look mismatched. Terminals on another computer use that computer’s terminal palette; see [Remote access](remote-access.md#pair-and-open-another-computer-in-the-app).
+Agents that draw their own colors, such as Codex, choose light or dark styling once, when they start, from the active theme’s terminal palette. Chats that resume when Runner starts get the terminal palette you last used. If **Mode** follows the operating system and it switched between light and dark while Runner was closed, stop and resume a chat whose colors look mismatched. Terminals on another computer use that computer’s terminal palette; see [Remote access](remote-access.md#pair-and-open-another-computer-in-the-app).
 
 ## Window material
 
@@ -36,3 +36,9 @@ The terminal canvas has a separate text size. Open **Settings → Terminal**, gr
 **Blink cursor**, off by default, blinks the cursor of the focused terminal; a program that sets its own cursor style still decides for itself. **Scrollback** keeps 1,000, 5,000, 10,000 (the default), 25,000 or 50,000 lines above the screen in every terminal. More lines use more memory in every open session, and lowering it drops the oldest lines of open terminals. **Copy on select**, off by default, copies text to the clipboard as soon as you finish selecting it with the mouse, the same text ⌘C or Ctrl+C would copy, and leaves the selection in place.
 
 On macOS, the **Keyboard** section's **Option as Meta key** controls whether Option sends shell shortcuts or types your keyboard layout's characters. **Automatic**, the default, uses Meta on U.S., U.S. International and ABC layouts and types characters on other layouts. Choose **Both Option keys**, **Left Option only**, **Right Option only** or **Off** to override it. A layout switch takes effect on the next keypress.
+
+## File links
+
+**Settings → General → File links** sets where ⌘-click (Ctrl-click on Windows and Linux) on a file path in a terminal opens it. **Open file links in** switches between **Runner preview** (the default, including when upgrading from earlier versions) and **Editor**. When **Runner preview** is chosen while **Show the side panel** or **Files** is turned off in **Settings → Side panel**, file links open in the chosen editor instead and the row displays a note pointing back to **Side panel → Panel**; ⌘-click never turns the panel back on.
+
+**Editor** chooses the external app among Zed, VS Code, Cursor and **Default app**; any editor whose command is not on your PATH stays listed as unavailable with a hint. This choice is shared with the file viewer's **Open in** control, so changing either updates the other and preserves any editor you already picked before upgrading. HTML files open in your default browser, and binary files the preview cannot show open in their **Default app** regardless of the chosen editor. See [Read a file in the side panel](chats-and-windows.md#read-a-file-in-the-side-panel).

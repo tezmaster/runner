@@ -3,11 +3,11 @@
 //! Zed's terminal crate). Pure functions: terminal mode state is passed
 //! in, bytes come out.
 
-use alacritty_terminal::term::TermMode;
+use crate::types::TerminalModeFlags as TermMode;
 pub use runner_core::protocol::terminal::InputKind;
 
 pub fn classify_key(
-    mode: TermMode,
+    mode: crate::TerminalModeFlags,
     key: &str,
     ctrl: bool,
     alt: bool,
@@ -77,7 +77,7 @@ pub fn encode_key(
     alt: bool,
     shift: bool,
     key_char: Option<&str>,
-    mode: TermMode,
+    mode: crate::TerminalModeFlags,
 ) -> Option<Vec<u8>> {
     if mode.contains(TermMode::DISAMBIGUATE_ESC_CODES) {
         if let Some(bytes) = encode_kitty_key(key, ctrl, alt, shift) {
@@ -112,6 +112,7 @@ pub fn encode_key(
             k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphabetic() => {
                 Some(k.as_bytes()[0].to_ascii_uppercase() - b'@')
             }
+            "enter" => Some(b'\n'),
             "space" | "@" => Some(0),
             // Period has no C0 code; legacy terminals leave it unchanged by Ctrl.
             "." => Some(b'.'),
@@ -204,7 +205,7 @@ fn encode_kitty_key(key: &str, ctrl: bool, alt: bool, shift: bool) -> Option<Vec
     let modified_named = (alt || shift) && !ctrl;
     let (code, csi_u) = match key {
         "escape" => (27, !ctrl),
-        "enter" => (13, modified_named),
+        "enter" => (13, ctrl || alt || shift),
         "tab" => (9, modified_named),
         "backspace" => (127, modified_named),
         "space" => (32, ctrl || alt),
@@ -288,7 +289,7 @@ fn encode_modified_special_key(key: &str, ctrl: bool, alt: bool, shift: bool) ->
 /// the local viewport. `bypass_reporting` (shift held, xterm
 /// convention) forces the viewport path.
 pub fn encode_scroll(
-    mode: TermMode,
+    mode: crate::TerminalModeFlags,
     delta_lines: i32,
     bypass_reporting: bool,
     column: usize,
@@ -336,7 +337,7 @@ pub fn encode_scroll(
 }
 
 pub fn encode_mouse_press(
-    mode: TermMode,
+    mode: crate::TerminalModeFlags,
     button: MouseButton,
     column: usize,
     row: usize,
@@ -355,7 +356,7 @@ pub fn encode_mouse_press(
 }
 
 pub fn encode_mouse_release(
-    mode: TermMode,
+    mode: crate::TerminalModeFlags,
     button: MouseButton,
     column: usize,
     row: usize,
@@ -374,7 +375,7 @@ pub fn encode_mouse_release(
 }
 
 pub fn encode_mouse_motion(
-    mode: TermMode,
+    mode: crate::TerminalModeFlags,
     button: MouseButton,
     column: usize,
     row: usize,
@@ -393,7 +394,7 @@ pub fn encode_mouse_motion(
 }
 
 fn encode_mouse(
-    mode: TermMode,
+    mode: crate::TerminalModeFlags,
     action: MouseAction,
     button: MouseButton,
     column: usize,
@@ -1036,9 +1037,60 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_enter_encodes_csi_u_under_kitty_and_lf_in_legacy_mode() {
+        for mode in [
+            TermMode::empty(),
+            TermMode::APP_CURSOR,
+            TermMode::REPORT_EVENT_TYPES,
+            TermMode::REPORT_ALTERNATE_KEYS,
+            TermMode::REPORT_ALL_KEYS_AS_ESC,
+            TermMode::REPORT_ASSOCIATED_TEXT,
+        ] {
+            for (alt, shift, expected) in [
+                (false, false, b"\n".as_slice()),
+                (false, true, b"\n".as_slice()),
+                (true, false, b"\x1b\n".as_slice()),
+                (true, true, b"\x1b\n".as_slice()),
+            ] {
+                assert_eq!(
+                    encode_key("enter", true, alt, shift, None, mode),
+                    Some(expected.to_vec()),
+                    "legacy ctrl+enter alt={alt} shift={shift} mode={mode:?}"
+                );
+                assert_eq!(
+                    classify_key(mode, "enter", true, alt, shift, None),
+                    InputKind::Navigate
+                );
+            }
+        }
+        for mode in [
+            TermMode::DISAMBIGUATE_ESC_CODES,
+            TermMode::DISAMBIGUATE_ESC_CODES | TermMode::APP_CURSOR,
+            TermMode::KITTY_KEYBOARD_PROTOCOL,
+        ] {
+            for (alt, shift, expected) in [
+                (false, false, b"\x1b[13;5u".as_slice()),
+                (false, true, b"\x1b[13;6u".as_slice()),
+                (true, false, b"\x1b[13;7u".as_slice()),
+                (true, true, b"\x1b[13;8u".as_slice()),
+            ] {
+                assert_eq!(
+                    encode_key("enter", true, alt, shift, None, mode),
+                    Some(expected.to_vec()),
+                    "kitty ctrl+enter alt={alt} shift={shift} mode={mode:?}"
+                );
+                assert_eq!(
+                    classify_key(mode, "enter", true, alt, shift, None),
+                    InputKind::Navigate
+                );
+            }
+        }
+    }
+
+    #[test]
     fn kitty_disambiguate_does_not_claim_chords_the_legacy_path_declines() {
         let kitty = TermMode::DISAMBIGUATE_ESC_CODES;
-        for key in ["enter", "tab", "escape", "1"] {
+        for key in ["tab", "escape", "backspace", "1"] {
             assert_eq!(encode_key(key, true, false, false, None, kitty), None);
             assert_eq!(
                 encode_key(key, true, false, false, None, TermMode::empty()),

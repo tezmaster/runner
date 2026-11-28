@@ -7,7 +7,13 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.create_modal_open() || self.launcher_start_pending(cx) {
+        let target = self.front_page_client(cx).target;
+        if self.route == crate::surfaces::AppRoute::Settings
+            || self.create_modal_open()
+            || self
+                .launchers
+                .start_pending(&target, self.front_page_layout(), cx)
+        {
             return;
         }
         let scope = ProjectScope::or_root(self.new_tab_project_id(cx));
@@ -166,6 +172,14 @@ impl NativeRoot {
     }
 
     pub(super) fn refresh_start_chat_models(&self, cx: &Context<Self>) {
+        if self.remote_client.is_active()
+            || self
+                .start_chat_modal
+                .as_ref()
+                .is_some_and(StartChatModal::is_remote)
+        {
+            return;
+        }
         if let Some(runtime) = self
             .start_chat_modal
             .as_ref()
@@ -180,7 +194,7 @@ impl NativeRoot {
         if self.remote_client.is_active() {
             return;
         }
-        self.refresh_launchers(cx);
+        self.launchers.refresh_local(&self.app_store, cx);
         let (runtimes, _, _) = load_selectable_runtimes(self.core(cx), self.settings(cx));
         if let Some(modal) = self.start_chat_modal.as_mut() {
             modal.runtimes = runtimes.into_iter().map(Into::into).collect();
@@ -191,7 +205,7 @@ impl NativeRoot {
     }
 
     pub(crate) fn sync_start_chat_default_runtime(&mut self, cx: &mut Context<Self>) {
-        self.refresh_launchers(cx);
+        self.launchers.refresh_local(&self.app_store, cx);
     }
 
     pub(crate) fn remember_active_role(&mut self, cx: &App) {
@@ -212,7 +226,7 @@ impl NativeRoot {
             return;
         }
         self.start_chat_modal = None;
-        self.focus_active_terminal(window, cx);
+        self.focus_after_add_role_modal(window, cx);
         cx.notify();
     }
 

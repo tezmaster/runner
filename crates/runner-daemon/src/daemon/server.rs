@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -11,9 +11,10 @@ use runner_core::protocol::terminal::{TerminalAttachment, TerminalFrame, Termina
 use runner_core::protocol::wire::{self, Binary, Frame};
 use runner_core::protocol::{ClientError, Request, Response};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
+use crate::companion::offload_cleanup;
 use crate::ipc::{IpcListener, IpcStream};
 use crate::AppCore;
 
@@ -206,6 +207,7 @@ async fn serve_with_listener(
     core.usage.manage_client_lifetime(config.isolated);
     if !config.isolated {
         core.usage.start_scheduler(core.clone());
+        core.telemetry.start_scheduler(core.clone());
     }
     crate::ops::mission::report::Reports::start(core.clone());
     let (resume_tx, resume_rx) = tokio::sync::watch::channel(None);
@@ -270,6 +272,7 @@ async fn serve_with_listener(
     drop(listener);
     drop(sentinel);
     core.usage.set_polling_enabled(false);
+    core.telemetry.stop();
     cancel.cancel();
     core.remote.shutdown().await;
     let shutdown_core = core.clone();
@@ -405,6 +408,7 @@ async fn discard_sentinel_connection(accepted: std::io::Result<IpcStream>) {
 
 struct Connected {
     core: AppCore,
+    is_app: bool,
 }
 /// Connected app clients. Admission and a replacing app's takeover share one
 /// lock, so a takeover never disconnects an app it did not count.
@@ -445,8 +449,51 @@ impl Drop for AppClient {
 impl Drop for Connected {
     fn drop(&mut self) {
         self.core.usage.client_disconnected();
+        if self.is_app {
+            self.core.telemetry.app_client_disconnected();
+        }
     }
 }
+const MAX_CONNECTION_IN_FLIGHT_REQUESTS: usize = 8;
+const MAX_CONNECTION_QUEUED_REQUESTS: usize = 64;
+
+#[derive(Clone, Copy)]
+struct ConnectionRequestLimits {
+    max_in_flight: usize,
+    max_queued: usize,
+}
+impl Default for ConnectionRequestLimits {
+    fn default() -> Self {
+        Self {
+            max_in_flight: MAX_CONNECTION_IN_FLIGHT_REQUESTS,
+            max_queued: MAX_CONNECTION_QUEUED_REQUESTS,
+        }
+    }
+}
+
+struct DetachedAttachments {
+    sessions: Arc<crate::session::SessionManager>,
+    cancels: Vec<Arc<dyn Fn() + Send + Sync>>,
+    detached: Vec<(String, u64)>,
+    resyncing: Vec<Box<dyn TerminalSubscription>>,
+}
+impl DetachedAttachments {
+    fn is_empty(&self) -> bool {
+        self.cancels.is_empty() && self.detached.is_empty() && self.resyncing.is_empty()
+    }
+    fn run(self) {
+        for cancel in self.cancels {
+            cancel();
+        }
+        for (session, subscriber) in self.detached {
+            if subscriber != 0 {
+                self.sessions.detach_terminal(&session, subscriber);
+            }
+        }
+        drop(self.resyncing);
+    }
+}
+
 struct Attachments {
     core: AppCore,
     ids: Mutex<HashMap<u64, (String, u64)>>,
@@ -454,31 +501,124 @@ struct Attachments {
     resyncing: Mutex<HashMap<u64, Box<dyn TerminalSubscription>>>,
 }
 impl Attachments {
+    fn replace_pending(&self, id: u64, session: String) -> DetachedAttachments {
+        let detached_item = {
+            let mut ids = self.ids.lock().unwrap();
+            ids.insert(id, (session, 0))
+        };
+        let cancel_item = {
+            let mut remote = self.remote.lock().unwrap();
+            remote.remove(&id)
+        };
+        let resync_item = {
+            let mut resyncing = self.resyncing.lock().unwrap();
+            resyncing.remove(&id)
+        };
+        DetachedAttachments {
+            sessions: self.core.sessions.clone(),
+            cancels: cancel_item.into_iter().collect(),
+            detached: detached_item.into_iter().collect(),
+            resyncing: resync_item.into_iter().collect(),
+        }
+    }
     fn retain_resync(&self, id: u64, frames: Box<dyn TerminalSubscription>) {
-        let ids = self.ids.lock().unwrap();
-        if ids.contains_key(&id) {
-            self.resyncing.lock().unwrap().insert(id, frames);
+        let mut displaced = Some(frames);
+        {
+            let ids = self.ids.lock().unwrap();
+            if ids.contains_key(&id) {
+                if let Some(frames) = displaced.take() {
+                    let mut resyncing = self.resyncing.lock().unwrap();
+                    displaced = resyncing.insert(id, frames);
+                }
+            }
+        }
+        drop(displaced);
+    }
+    fn take_one(&self, id: u64) -> DetachedAttachments {
+        let detached_item = {
+            let mut ids = self.ids.lock().unwrap();
+            ids.remove(&id)
+        };
+        let cancel_item = {
+            let mut remote = self.remote.lock().unwrap();
+            remote.remove(&id)
+        };
+        let resync_item = {
+            let mut resyncing = self.resyncing.lock().unwrap();
+            resyncing.remove(&id)
+        };
+        DetachedAttachments {
+            sessions: self.core.sessions.clone(),
+            cancels: cancel_item.into_iter().collect(),
+            detached: detached_item.into_iter().collect(),
+            resyncing: resync_item.into_iter().collect(),
         }
     }
     fn remove(&self, id: u64) {
-        if let Some(cancel) = self.remote.lock().unwrap().remove(&id) {
-            cancel();
+        self.take_one(id).run();
+    }
+    fn remove_nonblocking(&self, id: u64) {
+        let cleanup = self.take_one(id);
+        if !cleanup.is_empty() {
+            offload_cleanup(move || cleanup.run());
         }
-        if let Some((session, subscriber)) = self.ids.lock().unwrap().remove(&id) {
-            self.core.sessions.detach_terminal(&session, subscriber);
+    }
+    fn take_cleanup(&self) -> DetachedAttachments {
+        let mut detached = Vec::new();
+        let mut cancels = Vec::new();
+        let mut resyncing = Vec::new();
+        {
+            let mut ids = self.ids.lock().unwrap();
+            detached.extend(ids.drain().map(|(_, pair)| pair));
         }
-        self.resyncing.lock().unwrap().remove(&id);
+        {
+            let mut remote = self.remote.lock().unwrap();
+            cancels.extend(remote.drain().map(|(_, cancel)| cancel));
+        }
+        {
+            let mut frames = self.resyncing.lock().unwrap();
+            resyncing.extend(frames.drain().map(|(_, sub)| sub));
+        }
+        DetachedAttachments {
+            sessions: self.core.sessions.clone(),
+            cancels,
+            detached,
+            resyncing,
+        }
     }
 }
 impl Drop for Attachments {
     fn drop(&mut self) {
-        for (_, cancel) in self.remote.get_mut().unwrap().drain() {
-            cancel();
+        let detached: Vec<_> = self
+            .ids
+            .get_mut()
+            .unwrap()
+            .drain()
+            .map(|(_, pair)| pair)
+            .collect();
+        let cancels: Vec<_> = self
+            .remote
+            .get_mut()
+            .unwrap()
+            .drain()
+            .map(|(_, cancel)| cancel)
+            .collect();
+        let resyncing: Vec<_> = self
+            .resyncing
+            .get_mut()
+            .unwrap()
+            .drain()
+            .map(|(_, frames)| frames)
+            .collect();
+        let cleanup = DetachedAttachments {
+            sessions: self.core.sessions.clone(),
+            cancels,
+            detached,
+            resyncing,
+        };
+        if !cleanup.is_empty() {
+            offload_cleanup(move || cleanup.run());
         }
-        for (_, (session, subscriber)) in self.ids.get_mut().unwrap().drain() {
-            self.core.sessions.detach_terminal(&session, subscriber);
-        }
-        self.resyncing.get_mut().unwrap().clear();
     }
 }
 
@@ -493,19 +633,13 @@ impl Drop for ConnectionCleanup {
         self.cancel.cancel();
         self.reader.abort();
         self.windows.closed.cancel();
+        let attachments = self.attachments.clone();
         let windows = self.windows.clone();
-        tokio::task::spawn_blocking(move || windows.remove());
-        let ids = self
-            .attachments
-            .ids
-            .lock()
-            .unwrap()
-            .keys()
-            .copied()
-            .collect::<Vec<_>>();
-        for id in ids {
-            self.attachments.remove(id);
-        }
+        offload_cleanup(move || {
+            let cleanup = attachments.take_cleanup();
+            windows.remove();
+            cleanup.run();
+        });
     }
 }
 
@@ -518,6 +652,33 @@ struct ConnectionWindows {
 
 impl ConnectionWindows {
     fn dispatch(&self, request: Request) -> Option<Response> {
+        #[cfg(test)]
+        let scope_buf = format!("core:{}", self.core.app_data_dir.display());
+        #[cfg(test)]
+        let scope = scope_buf.as_str();
+        #[cfg(not(test))]
+        let scope = "";
+        let method = request.method_name();
+        let timer = crate::slow_stage::StageClock::start(scope);
+        let response = self.dispatch_inner(request);
+        let elapsed = timer.elapsed();
+        let id = self.id;
+        let cancelled = response.is_none();
+        crate::slow_stage::warn_if_slow(
+            scope,
+            elapsed,
+            crate::slow_stage::SLOW_STAGE_THRESHOLD,
+            || {
+                format!(
+                    "slow ConnectionWindows::dispatch: connection={id} method={method} elapsed_ms={} cancelled={cancelled}",
+                    elapsed.as_millis()
+                )
+            },
+        );
+        response
+    }
+
+    fn dispatch_inner(&self, request: Request) -> Option<Response> {
         if matches!(
             request,
             Request::terminal_observe_input { .. } | Request::terminal_take_back { .. }
@@ -784,8 +945,59 @@ fn event_frame(event: &wire::Event) -> std::io::Result<Frame> {
         }
     }
 }
+fn spawn_connection_request(
+    call: wire::Call,
+    permit: OwnedSemaphorePermit,
+    windows: Arc<ConnectionWindows>,
+    tx: mpsc::Sender<Frame>,
+    cancel: CancellationToken,
+) {
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        if cancel.is_cancelled() {
+            return;
+        }
+        let Some(response) = windows.dispatch(call.request) else {
+            return;
+        };
+        if let Ok(frame) = response_frame(call.id, response) {
+            super::block_on(async {
+                tokio::select! {
+                    _ = cancel.cancelled() => {}
+                    _ = tx.send(frame) => {}
+                }
+            });
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connection(
+    stream: IpcStream,
+    core: AppCore,
+    welcome: wire::Welcome,
+    apps: Arc<AppGate>,
+    shutdown: CancellationToken,
+    isolated: bool,
+    windows: Arc<ConnectionWindows>,
+    resume_report: tokio::sync::watch::Receiver<Option<runner_core::protocol::AutoResumeReport>>,
+) -> Result<()> {
+    connection_with_limits(
+        stream,
+        core,
+        welcome,
+        apps,
+        shutdown,
+        isolated,
+        windows,
+        resume_report,
+        ConnectionRequestLimits::default(),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn connection_with_limits(
     stream: IpcStream,
     core: AppCore,
     welcome: wire::Welcome,
@@ -796,6 +1008,7 @@ async fn connection(
     mut resume_report: tokio::sync::watch::Receiver<
         Option<runner_core::protocol::AutoResumeReport>,
     >,
+    limits: ConnectionRequestLimits,
 ) -> Result<()> {
     let (mut read, mut write) = stream.into_split();
     let hello = tokio::time::timeout(Duration::from_millis(500), read_frame(&mut read)).await??;
@@ -854,8 +1067,15 @@ async fn connection(
             }) => result?,
         };
     }
-    let _connected = Connected { core: core.clone() };
+    let is_app = _app.is_some();
+    let _connected = Connected {
+        core: core.clone(),
+        is_app,
+    };
     core.usage.client_connected(core.clone());
+    if is_app {
+        core.telemetry.app_client_connected();
+    }
     let local = CancellationToken::new();
     let attachments = Arc::new(Attachments {
         core: core.clone(),
@@ -961,12 +1181,18 @@ async fn connection(
         reader: reader.abort_handle(),
         windows: windows.clone(),
     };
+    let request_workers = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
+    let mut request_queue = VecDeque::<wire::Call>::new();
     let result = async {
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
                 Some(frame) = controls.recv() => write_frame(&mut write, frame).await?,
+                Ok(permit) = request_workers.clone().acquire_owned(), if !request_queue.is_empty() => {
+                    let call = request_queue.pop_front().unwrap();
+                    spawn_connection_request(call, permit, windows.clone(), control_tx.clone(), local.clone());
+                }
                 event = events.recv() => {
                     let event = match event {
                         Ok(event) => {
@@ -1006,18 +1232,36 @@ async fn connection(
                                     continue;
                                 }
                             };
-                            let windows = windows.clone(); let tx = control_tx.clone(); let cancel = local.clone();
-                            tokio::task::spawn_blocking(move || {
-                                if cancel.is_cancelled() { return; }
-                                let Some(response) = windows.dispatch(call.request) else { return; };
-                                if let Ok(frame) = response_frame(call.id, response) { let _ = tx.blocking_send(frame); }
-                            });
+                            if request_queue.is_empty() {
+                                if let Ok(permit) = request_workers.clone().try_acquire_owned() {
+                                    spawn_connection_request(call, permit, windows.clone(), control_tx.clone(), local.clone());
+                                    continue;
+                                }
+                            }
+                            if request_queue.len() < limits.max_queued {
+                                request_queue.push_back(call);
+                            } else {
+                                write_frame(
+                                    &mut write,
+                                    Frame::json(
+                                        wire::REQUEST_ERROR,
+                                        &wire::RequestError {
+                                            id: call.id,
+                                            message: "too many pending requests on connection".into(),
+                                        },
+                                    )?,
+                                )
+                                .await?;
+                            }
                         }
                         wire::ATTACH => {
                             let mut binary = Binary(&frame.payload); let id = binary.u64()?; let session = binary.string()?;
                             let config: Option<runner_core::remote::RemoteTerminal> = if binary.0.is_empty() { None } else { Some(serde_json::from_slice(binary.0).map_err(|_| anyhow::anyhow!("Invalid remote terminal configuration"))?) };
                             if config.as_ref().is_some_and(|c| c.address() != session) { anyhow::bail!("Remote terminal address does not match"); }
-                            attachments.ids.lock().unwrap().insert(id, (session.clone(), 0));
+                            let displaced = attachments.replace_pending(id, session.clone());
+                            if !displaced.is_empty() {
+                                offload_cleanup(move || displaced.run());
+                            }
                             let core = core.clone(); let tx = terminal_tx.clone(); let controls = control_tx.clone(); let attachments = attachments.clone(); let cancel = local.clone();
                             tokio::task::spawn_blocking(move || {
                                 if cancel.is_cancelled() { return; }
@@ -1028,10 +1272,24 @@ async fn connection(
                                 };
                                 match attached {
                                     Ok(attachment) => {
-                                        {
+                                        let cancel_fn = attachment.frames.cancellation();
+                                        let mut displaced_cancel = None;
+                                        let registered = {
                                             let mut ids = attachments.ids.lock().unwrap();
-                                            if let Some(entry) = ids.get_mut(&id) { entry.1 = attachment.subscriber_id; attachments.remote.lock().unwrap().insert(id, attachment.frames.cancellation()); }
-                                            else { (attachment.frames.cancellation())(); core.sessions.detach_terminal(&session, attachment.subscriber_id); return; }
+                                            if let Some(entry) = ids.get_mut(&id) {
+                                                entry.1 = attachment.subscriber_id;
+                                                let mut remote = attachments.remote.lock().unwrap();
+                                                displaced_cancel = remote.insert(id, cancel_fn);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        };
+                                        drop(displaced_cancel);
+                                        if !registered {
+                                            (attachment.frames.cancellation())();
+                                            core.sessions.detach_terminal(&session, attachment.subscriber_id);
+                                            return;
                                         }
                                         if let Ok(Some(frames)) = forward_terminal(id, attachment, &tx, &cancel) {
                                             if remote {
@@ -1046,7 +1304,7 @@ async fn connection(
                                 }
                             });
                         }
-                        wire::DETACH => { attachments.remove(Binary(&frame.payload).u64()?); }
+                        wire::DETACH => { attachments.remove_nonblocking(Binary(&frame.payload).u64()?); }
                         wire::INPUT | wire::RESIZE => { input_tx.send(frame)?; }
                         _ => anyhow::bail!("unexpected client frame"),
                     }
@@ -1065,16 +1323,6 @@ async fn connection(
     reader.abort();
     local.cancel();
     drop(input_tx);
-    let ids = attachments
-        .ids
-        .lock()
-        .unwrap()
-        .keys()
-        .copied()
-        .collect::<Vec<_>>();
-    for id in ids {
-        attachments.remove(id);
-    }
     result
 }
 fn forward_terminal(
@@ -1219,1030 +1467,5 @@ pub(crate) async fn remote_test_connection(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn an_oversized_event_tells_the_client_it_missed_one() {
-        let event = |size: usize| wire::Event {
-            event: Some(runner_core::protocol::ClientEvent {
-                name: "files/status".into(),
-                payload: serde_json::Value::String("x".repeat(size)),
-            }),
-            lagged: None,
-        };
-        let frame = event_frame(&event(1024)).unwrap();
-        let decoded: wire::Event = frame.decode().unwrap();
-        assert!(decoded.event.is_some());
-        assert_eq!(decoded.lagged, None);
-
-        let frame = event_frame(&event(wire::MAX_FRAME)).unwrap();
-        frame.encode().unwrap();
-        let decoded: wire::Event = frame.decode().unwrap();
-        assert!(decoded.event.is_none());
-        assert_eq!(decoded.lagged, Some(1));
-    }
-
-    #[test]
-    fn connection_cleanup_and_desktop_takeback_release_owned_compositions() {
-        use runner_core::protocol::terminal::InputEvent;
-        let root = tempfile::tempdir().unwrap();
-        let core = crate::test_support::test_core_in(root.path().to_owned());
-        let events: Arc<dyn crate::session::manager::SessionEvents> =
-            Arc::new(core.session_events());
-        core.sessions
-            .prepare_unlisted_terminal("preedit", (80, 24), &core.db, &events)
-            .unwrap();
-        let owners = Arc::new(Mutex::default());
-        let connection = |id| ConnectionWindows {
-            core: core.clone(),
-            owners: owners.clone(),
-            id,
-            closed: CancellationToken::new(),
-        };
-        let first = connection(1);
-        let second = connection(2);
-        let model = core.sessions.terminal_model("preedit").unwrap();
-        let compose = || Request::terminal_observe_input {
-            session_id: "preedit".into(),
-            input: InputEvent::Composing { composing: true },
-        };
-        assert!(matches!(
-            first.dispatch(compose()),
-            Some(Response::terminal_observe_input(Ok(())))
-        ));
-        let revision = model.input_reset_guard();
-        second.remove();
-        assert_eq!(
-            model.input_reset_guard(),
-            revision,
-            "unrelated connection cleanup"
-        );
-        first.closed.cancel();
-        first.remove();
-        assert!(
-            model.input_reset_guard() > revision,
-            "disconnect must clear the preedit"
-        );
-        assert!(
-            first.dispatch(compose()).is_none(),
-            "a queued request cannot recreate an orphan"
-        );
-        second.dispatch(compose()).unwrap();
-        let revision = model.input_reset_guard();
-        connection(3)
-            .dispatch(Request::terminal_take_back {
-                session_id: "preedit".into(),
-                cols: 80,
-                rows: 24,
-            })
-            .unwrap();
-        assert!(
-            model.input_reset_guard() > revision,
-            "another desktop client's takeback clears preedit"
-        );
-        drop(model);
-        core.sessions.drain_terminal_workers();
-    }
-
-    #[tokio::test]
-    async fn desktop_transports_reject_stale_input_after_split_tab_takeover() {
-        use runner_core::protocol::terminal::TerminalController;
-        let root = tempfile::tempdir().unwrap();
-        let core = crate::test_support::test_core_in(root.path().to_owned());
-        let events: Arc<dyn crate::session::manager::SessionEvents> =
-            Arc::new(core.session_events());
-        for id in ["left", "right"] {
-            core.sessions
-                .prepare_unlisted_terminal(id, (80, 24), &core.db, &events)
-                .unwrap();
-        }
-        crate::repo::node::create_tab(
-            &core.db.get().unwrap(),
-            None,
-            "Split",
-            0,
-            &serde_json::json!({"slots": ["left", "right"]}).to_string(),
-        )
-        .unwrap();
-        let queued = [
-            core.sessions.record_terminal_input("left"),
-            core.sessions.record_terminal_input("right"),
-        ];
-        #[cfg(unix)]
-        let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
-        #[cfg(windows)]
-        let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
-            r"\\.\pipe\runner-input-control-test-{}",
-            root.path().file_name().unwrap().to_string_lossy()
-        )));
-        let mut listener = IpcListener::bind(&endpoint).unwrap();
-        let shutdown = CancellationToken::new();
-        let server_shutdown = shutdown.clone();
-        let server_core = core.clone();
-        let server = tokio::spawn(async move {
-            let stream = listener.accept().await.unwrap();
-            let windows = Arc::new(ConnectionWindows {
-                core: server_core.clone(),
-                owners: Arc::new(Mutex::default()),
-                id: 1,
-                closed: CancellationToken::new(),
-            });
-            let (_report, resume_report) = tokio::sync::watch::channel(None);
-            connection(
-                stream,
-                server_core,
-                wire::Welcome {
-                    exe_sha256: "hash".into(),
-                    pid: 1,
-                    started_at: "now".into(),
-                    app_clients: 0,
-                },
-                Default::default(),
-                server_shutdown,
-                true,
-                windows,
-                resume_report,
-            )
-            .await
-        });
-        let client_core = core.clone();
-        let client_shutdown = shutdown.clone();
-        tokio::task::spawn_blocking(move || {
-            let socket = runner_core::protocol::socket::SocketTransport::connect(
-                &endpoint,
-                wire::Hello {
-                    exe_sha256: "hash".into(),
-                    client: "test".into(),
-                },
-            )
-            .unwrap();
-            let local = super::super::InProcessTransport::client(client_core.clone());
-            let stale = [
-                local.attach("left").unwrap(),
-                local.attach("right").unwrap(),
-            ];
-            client_core
-                .sessions
-                .browser_resize("left", 1, "Remote", 100, 30, true, false, &client_core.db)
-                .unwrap();
-            let mut errors = client_core.events.subscribe();
-            for ((id, queued), stale) in ["left", "right"].into_iter().zip(&queued).zip(&stale) {
-                assert_eq!(stale.snapshot.controller, TerminalController::Desktop);
-                assert!(local.input(id, b"stale in-process").is_err());
-                socket.client().input(id, b"stale socket").unwrap();
-                super::super::block_on(async {
-                    tokio::time::timeout(Duration::from_secs(5), async {
-                        loop {
-                            let event = errors.recv().await.unwrap();
-                            if event.name == "session/input-error"
-                                && event.payload["session_id"] == id
-                            {
-                                break;
-                            }
-                        }
-                    })
-                    .await
-                    .unwrap();
-                });
-                assert!(queued.try_recv().is_err());
-                client_core
-                    .sessions
-                    .browser_input(id, 1, b"remote")
-                    .unwrap();
-                assert_eq!(
-                    queued.recv_timeout(Duration::from_secs(2)).unwrap(),
-                    b"remote"
-                );
-            }
-            client_core
-                .sessions
-                .take_back_terminal("left", 80, 24, &client_core.db)
-                .unwrap();
-            for (id, queued) in ["left", "right"].into_iter().zip(&queued) {
-                local.input(id, b"local in-process").unwrap();
-                assert_eq!(
-                    queued.recv_timeout(Duration::from_secs(2)).unwrap(),
-                    b"local in-process"
-                );
-                socket.client().input(id, b"local socket").unwrap();
-                assert_eq!(
-                    queued.recv_timeout(Duration::from_secs(2)).unwrap(),
-                    b"local socket"
-                );
-            }
-            client_shutdown.cancel();
-        })
-        .await
-        .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        core.sessions.drain_terminal_workers();
-    }
-
-    #[tokio::test]
-    async fn oversized_response_fails_only_its_call_and_connection_serves_next_request() {
-        let root = tempfile::tempdir().unwrap();
-        let core = crate::test_support::test_core_in(root.path().to_owned());
-        core.windows.set_subjects(
-            "fixture",
-            vec![crate::windows::Subject::DirectChat(
-                "x".repeat(wire::MAX_FRAME),
-            )],
-        );
-        #[cfg(unix)]
-        let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
-        #[cfg(windows)]
-        let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
-            r"\\.\pipe\runner-oversized-response-test-{}",
-            root.path().file_name().unwrap().to_string_lossy()
-        )));
-        let mut listener = IpcListener::bind(&endpoint).unwrap();
-        let shutdown = CancellationToken::new();
-        let server_shutdown = shutdown.clone();
-        let server_core = core.clone();
-        let server = tokio::spawn(async move {
-            let stream = listener.accept().await.unwrap();
-            let windows = Arc::new(ConnectionWindows {
-                core: server_core.clone(),
-                owners: Arc::new(Mutex::default()),
-                id: 1,
-                closed: CancellationToken::new(),
-            });
-            let (_report, resume_report) = tokio::sync::watch::channel(None);
-            connection(
-                stream,
-                server_core,
-                wire::Welcome {
-                    exe_sha256: "hash".into(),
-                    pid: 1,
-                    started_at: "now".into(),
-                    app_clients: 0,
-                },
-                Default::default(),
-                server_shutdown,
-                true,
-                windows,
-                resume_report,
-            )
-            .await
-        });
-        let client_core = core.clone();
-        let client_shutdown = shutdown.clone();
-        tokio::task::spawn_blocking(move || {
-            let socket = runner_core::protocol::socket::SocketTransport::connect(
-                &endpoint,
-                wire::Hello {
-                    exe_sha256: "hash".into(),
-                    client: "test".into(),
-                },
-            )
-            .unwrap();
-            let mut events = socket.event_stream();
-            let error = socket.client().window_snapshot().unwrap_err();
-            assert_eq!(
-                error.message,
-                "response too large from runnerd: frame too large (64.0 MB, limit 64 MB)"
-            );
-            assert!(!socket.is_closed());
-            assert_eq!(socket.client().app_version().unwrap(), "0.0.0-test");
-            assert!(!socket.is_closed());
-            assert!(matches!(
-                events.try_recv(),
-                Err(tokio::sync::broadcast::error::TryRecvError::Empty)
-            ));
-            client_core.windows.unregister("fixture");
-            client_shutdown.cancel();
-        })
-        .await
-        .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_stopping_daemon_welcomes_no_new_client() {
-        let root = tempfile::tempdir().unwrap();
-        let core = crate::test_support::test_core_in(root.path().to_owned());
-        #[cfg(unix)]
-        let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
-        #[cfg(windows)]
-        let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
-            r"\\.\pipe\runner-stopping-welcome-test-{}",
-            root.path().file_name().unwrap().to_string_lossy()
-        )));
-        let mut listener = IpcListener::bind(&endpoint).unwrap();
-        let shutdown = CancellationToken::new();
-        shutdown.cancel();
-        let server = tokio::spawn(async move {
-            let stream = listener.accept().await.unwrap();
-            remote_test_connection(stream, core, 1, shutdown).await
-        });
-        let connected = tokio::task::spawn_blocking(move || {
-            runner_core::protocol::socket::SocketTransport::connect(
-                &endpoint,
-                wire::Hello {
-                    exe_sha256: "remote-test".into(),
-                    client: "app".into(),
-                },
-            )
-            .map(|socket| socket.welcome.pid)
-        })
-        .await
-        .unwrap();
-        assert!(
-            matches!(
-                connected,
-                Err(runner_core::protocol::socket::ConnectError::NotRunning)
-            ),
-            "{connected:?}"
-        );
-        tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn client_accept_errors_back_off_and_preserve_live_sessions() {
-        let root = tempfile::tempdir().unwrap();
-        let mut core = crate::test_support::test_core_in(root.path().to_owned());
-        core.sessions = crate::session::SessionManager::new(
-            core.runtime_shell_env.clone(),
-            core.runtime_discovery.clone(),
-            Arc::new(crate::session::pty_runtime::PtyRuntime::new()),
-        );
-        let spawned = crate::ops::session::session_start_shell_in(
-            &core,
-            runner_core::protocol::ProjectScope::Root,
-            Some(root.path().to_string_lossy().into_owned()),
-            Some(80),
-            Some(24),
-        )
-        .unwrap();
-        #[cfg(unix)]
-        let raw_error = libc::EMFILE;
-        #[cfg(windows)]
-        let raw_error = windows_sys::Win32::Foundation::ERROR_NO_DATA as i32;
-        #[cfg(unix)]
-        let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
-        #[cfg(windows)]
-        let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
-            r"\\.\pipe\runner-accept-test-{}",
-            root.path().file_name().unwrap().to_string_lossy()
-        )));
-        #[cfg(unix)]
-        let mcp_endpoint = IpcEndpoint(root.path().join("mcp.sock"));
-        #[cfg(windows)]
-        let mcp_endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
-            r"\\.\pipe\runner-accept-mcp-test-{}",
-            root.path().file_name().unwrap().to_string_lossy()
-        )));
-        let mut listener = IpcListener::bind(&endpoint).unwrap();
-        listener.accept_error = Some(std::io::Error::from_raw_os_error(raw_error));
-        let config = Config {
-            paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
-            endpoint: endpoint.clone(),
-            mcp_endpoint,
-            isolated: true,
-        };
-        let server_core = core.clone();
-        let server = tokio::spawn(serve_with_listener(
-            config,
-            server_core,
-            "hash".into(),
-            Settings {
-                resume_on_launch: false,
-                ..Settings::default()
-            },
-            listener,
-            #[cfg(windows)]
-            Err(std::io::Error::other(
-                "injected shutdown window creation failure",
-            )),
-        ));
-        let started = tokio::time::Instant::now();
-        let connected = tokio::task::spawn_blocking(move || {
-            runner_core::protocol::socket::SocketTransport::connect(
-                &endpoint,
-                wire::Hello {
-                    exe_sha256: "hash".into(),
-                    client: "test".into(),
-                },
-            )
-        })
-        .await
-        .unwrap();
-        let elapsed = started.elapsed();
-        let live = core.sessions.live_session_ids();
-        let row = crate::repo::session::get_row(&core.db.get().unwrap(), &spawned.id)
-            .unwrap()
-            .unwrap();
-        let stopped = if let Ok(client) = &connected {
-            let remote = client.client();
-            tokio::task::spawn_blocking(move || {
-                assert_eq!(remote.remote_trust().unwrap(), Default::default());
-                let trust = remote
-                    .remote_set_pin(runner_core::remote::Secret("001234".into()))
-                    .unwrap();
-                assert!(trust.pin_set);
-                assert!(trust.fingerprint.is_some());
-                assert!(trust.devices.is_empty());
-            })
-            .await
-            .unwrap();
-            assert!(!root.path().join("remote.json").exists());
-            assert!(!root.path().join("remote-trust.json").exists());
-            assert!(!root.path().join("remote-identity.json").exists());
-            assert!(!root.path().join("remote-secrets.json").exists());
-            client.shutdown(true).unwrap();
-            Some(tokio::time::timeout(SHUTDOWN_TIMEOUT * 2, server).await)
-        } else {
-            server.abort();
-            crate::ops::session::session_stop(&core, &spawned.id).unwrap();
-            core.sessions.drain_terminal_workers();
-            None
-        };
-        assert!(connected.is_ok(), "accept error must return to serving");
-        stopped.unwrap().unwrap().unwrap().unwrap();
-        assert!(elapsed >= Duration::from_millis(100));
-        assert_eq!(live, vec![spawned.id]);
-        assert!(!row.resume_on_launch);
-        assert_eq!(row.status, crate::model::SessionStatus::Running);
-        assert!(core.sessions.live_session_ids().is_empty());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn descriptor_limit_is_raised_in_an_isolated_process() {
-        const CHILD: &str = "RUNNER_TEST_DESCRIPTOR_LIMIT";
-        if std::env::var_os(CHILD).is_some() {
-            let mut limits: libc::rlimit = unsafe { std::mem::zeroed() };
-            assert_eq!(
-                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) },
-                0
-            );
-            let hard = limits.rlim_max;
-            limits.rlim_cur = 64;
-            assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) }, 0);
-            raise_descriptor_limit();
-            assert_eq!(
-                unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) },
-                0
-            );
-            assert!(limits.rlim_cur > 64);
-            assert_eq!(limits.rlim_max, hard);
-            return;
-        }
-        assert!(std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "daemon::server::tests::descriptor_limit_is_raised_in_an_isolated_process"
-            ])
-            .env(CHILD, "1")
-            .status()
-            .unwrap()
-            .success());
-    }
-
-    #[tokio::test]
-    async fn the_served_daemon_tracks_mission_states_for_reports() {
-        let root = tempfile::tempdir().unwrap();
-        let core = crate::test_support::test_core_in(root.path().to_owned());
-        let mission = {
-            let mut conn = core.db.get().unwrap();
-            let crew = crate::ops::crew::create(
-                &conn,
-                crate::ops::crew::CreateCrewInput {
-                    name: "Crew".into(),
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-            .id;
-            crate::test_support::insert_test_role(&conn, "role", "worker", "codex", "codex");
-            crate::test_support::insert_test_slot(&conn, "slot", &crew, "role", "worker", 0, false);
-            crate::ops::mission::start(
-                &mut conn,
-                &core.app_data_dir,
-                runner_core::protocol::MissionStart {
-                    crew_id: Some(crew),
-                    scope: runner_core::protocol::ProjectScope::Root,
-                    title: "Tracked".into(),
-                    goal_override: None,
-                    cwd: Some(root.path().to_string_lossy().into_owned()),
-                    started_by_session_id: None,
-                    no_report: false,
-                },
-            )
-            .unwrap()
-            .mission
-            .id
-        };
-        #[cfg(unix)]
-        let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
-        #[cfg(windows)]
-        let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
-            r"\\.\pipe\runner-reports-test-{}",
-            root.path().file_name().unwrap().to_string_lossy()
-        )));
-        #[cfg(unix)]
-        let mcp_endpoint = IpcEndpoint(root.path().join("mcp.sock"));
-        #[cfg(windows)]
-        let mcp_endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
-            r"\\.\pipe\runner-reports-mcp-test-{}",
-            root.path().file_name().unwrap().to_string_lossy()
-        )));
-        let config = Config {
-            paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
-            endpoint: endpoint.clone(),
-            mcp_endpoint,
-            isolated: true,
-        };
-        let server = tokio::spawn(serve_with_listener(
-            config,
-            core.clone(),
-            "hash".into(),
-            Settings {
-                resume_on_launch: false,
-                ..Settings::default()
-            },
-            IpcListener::bind(&endpoint).unwrap(),
-            #[cfg(windows)]
-            Err(std::io::Error::other("no shutdown window in tests")),
-        ));
-        let client = tokio::task::spawn_blocking(move || {
-            runner_core::protocol::socket::SocketTransport::connect(
-                &endpoint,
-                wire::Hello {
-                    exe_sha256: "hash".into(),
-                    client: "test".into(),
-                },
-            )
-        })
-        .await
-        .unwrap()
-        .unwrap();
-        // The report service derives the state; without it the daemon never reports.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while core.reports.phase(&mission).is_none() {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the served daemon must run the report service"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        client.shutdown(true).unwrap();
-        tokio::time::timeout(SHUTDOWN_TIMEOUT * 2, server)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn sentinel_accept_errors_back_off_and_return_to_serving() {
-        #[cfg(unix)]
-        let raw_error = libc::EMFILE;
-        #[cfg(windows)]
-        let raw_error = windows_sys::Win32::Foundation::ERROR_NO_DATA as i32;
-        for error in [
-            std::io::Error::from_raw_os_error(raw_error),
-            std::io::ErrorKind::ConnectionAborted.into(),
-        ] {
-            let started = tokio::time::Instant::now();
-            tokio::time::timeout(
-                Duration::from_secs(1),
-                discard_sentinel_connection(Err(error)),
-            )
-            .await
-            .expect("a sentinel accept error must return to the serve loop");
-            assert!(started.elapsed() >= Duration::from_millis(100));
-        }
-    }
-
-    #[tokio::test]
-    async fn queued_remote_start_cannot_outlive_its_disconnected_client() {
-        let core = crate::test_support::test_core();
-        let windows = ConnectionWindows {
-            core,
-            owners: Arc::new(Mutex::default()),
-            id: 1,
-            closed: CancellationToken::new(),
-        };
-        windows.closed.cancel();
-        let response = tokio::task::spawn_blocking(move || {
-            windows.dispatch(Request::remote_enroll_start {
-                origin: None,
-                confirm_account: true,
-            })
-        })
-        .await
-        .unwrap()
-        .unwrap();
-        match response {
-            Response::remote_enroll_start(Err(error)) => {
-                assert_eq!(error.message, "Enrollment client disconnected.");
-            }
-            response => panic!("unexpected response: {response:?}"),
-        }
-    }
-
-    #[test]
-    fn a_disconnect_releases_the_connection_s_file_watches() {
-        let core = crate::test_support::test_core();
-        let root = tempfile::tempdir().unwrap();
-        let connection = |id| ConnectionWindows {
-            core: core.clone(),
-            owners: Arc::new(Mutex::default()),
-            id,
-            closed: CancellationToken::new(),
-        };
-        let (first, second) = (connection(1), connection(2));
-        let watch = |windows: &ConnectionWindows| {
-            windows.dispatch(Request::files_watch {
-                root: root.path().to_path_buf(),
-            })
-        };
-        assert!(matches!(watch(&first), Some(Response::files_watch(Ok(())))));
-        assert!(matches!(
-            watch(&second),
-            Some(Response::files_watch(Ok(())))
-        ));
-        first.closed.cancel();
-        first.remove();
-        assert!(watch(&first).is_none());
-        assert_eq!(core.files.watched_roots(), [root.path().to_path_buf()]);
-        second.closed.cancel();
-        second.remove();
-        assert!(core.files.watched_roots().is_empty());
-    }
-
-    #[test]
-    fn a_watch_preparing_on_a_slow_disk_holds_up_no_other_connection() {
-        use runner_core::protocol::terminal::InputEvent;
-        let core = crate::test_support::test_core();
-        let root = tempfile::tempdir().unwrap();
-        let owners = Arc::new(Mutex::default());
-        let connection = |id| {
-            Arc::new(ConnectionWindows {
-                core: core.clone(),
-                owners: Arc::clone(&owners),
-                id,
-                closed: CancellationToken::new(),
-            })
-        };
-        let (watching, typing) = (connection(1), connection(2));
-        let (entered, release) = core.files.hold_next_watch();
-        let path = root.path().to_path_buf();
-        let worker =
-            std::thread::spawn(move || watching.dispatch(Request::files_watch { root: path }));
-        entered.recv_timeout(Duration::from_secs(10)).unwrap();
-
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            typing.dispatch(Request::terminal_observe_input {
-                session_id: "elsewhere".into(),
-                input: InputEvent::Composing { composing: false },
-            });
-            typing.dispatch(Request::window_register {
-                label: "other".into(),
-            });
-            done_tx.send(()).unwrap();
-        });
-        let passed = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
-        release.send(()).unwrap();
-        assert!(matches!(
-            worker.join().unwrap(),
-            Some(Response::files_watch(Ok(())))
-        ));
-        assert!(passed, "typing waited on a watch's disk work");
-        assert_eq!(core.files.watched_roots(), [root.path().to_path_buf()]);
-    }
-
-    #[test]
-    fn a_watch_preparing_when_its_connection_closes_never_starts() {
-        let core = crate::test_support::test_core();
-        let root = tempfile::tempdir().unwrap();
-        let windows = Arc::new(ConnectionWindows {
-            core: core.clone(),
-            owners: Arc::new(Mutex::default()),
-            id: 1,
-            closed: CancellationToken::new(),
-        });
-        let (entered, release) = core.files.hold_next_watch();
-        let (queued, path) = (windows.clone(), root.path().to_path_buf());
-        let worker =
-            std::thread::spawn(move || queued.dispatch(Request::files_watch { root: path }));
-        entered.recv_timeout(Duration::from_secs(10)).unwrap();
-        windows.closed.cancel();
-        windows.remove();
-        release.send(()).unwrap();
-        assert!(worker.join().unwrap().is_none());
-        assert!(core.files.watched_roots().is_empty());
-    }
-
-    #[test]
-    fn queued_window_requests_cannot_recreate_a_disconnected_window() {
-        let core = crate::test_support::test_core();
-        let windows = Arc::new(ConnectionWindows {
-            core: core.clone(),
-            owners: Arc::new(Mutex::default()),
-            id: 1,
-            closed: CancellationToken::new(),
-        });
-        windows
-            .dispatch(Request::window_register {
-                label: "gone".into(),
-            })
-            .unwrap();
-        let owners = windows.owners.lock().unwrap();
-        let queued = windows.clone();
-        let worker = std::thread::spawn(move || {
-            queued.dispatch(Request::report_subjects {
-                label: "gone".into(),
-                subjects: vec![crate::windows::Subject::DirectChat("chat-1".into())],
-                viewed_session_id: Some("chat-1".into()),
-            })
-        });
-        windows.closed.cancel();
-        drop(owners);
-        windows.remove();
-        assert!(worker.join().unwrap().is_none());
-        assert!(core.windows.snapshot().is_empty());
-        let tab = crate::repo::node::create_tab(
-            &core.db.get().unwrap(),
-            None,
-            "chat",
-            0,
-            r#"{"preset":"single","slots":[],"sizes":{}}"#,
-        )
-        .unwrap();
-        let response = windows
-            .dispatch(Request::node_mark_viewed {
-                window_label: "gone".into(),
-                id: tab.id,
-                member_ids: Vec::new(),
-                viewed_session_id: None,
-            })
-            .unwrap();
-        assert!(matches!(response, Response::node_mark_viewed(Err(_))));
-        assert!(core.windows.snapshot().is_empty());
-    }
-
-    #[tokio::test]
-    async fn changes_viewed_events_reach_only_clients_watching_that_checkout() {
-        use runner_core::protocol::changes::{ChangesTarget, ChangesViewed, CHANGES_VIEWED_EVENT};
-        use runner_core::protocol::{ClientEvent, EventSubscription, Transport};
-        use std::process::Command;
-
-        fn run_git(dir: &std::path::Path, args: &[&str]) {
-            let out = Command::new("git")
-                .current_dir(dir)
-                .args([
-                    "-c",
-                    "user.name=Runner",
-                    "-c",
-                    "user.email=runner@example.com",
-                    "-c",
-                    "commit.gpgsign=false",
-                ])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        }
-
-        async fn collect_until_barrier(
-            sub: &mut dyn EventSubscription,
-            barrier_value: u64,
-        ) -> Vec<ClientEvent> {
-            let mut viewed = Vec::new();
-            tokio::time::timeout(Duration::from_secs(5), async {
-                loop {
-                    let event = sub.recv().await.unwrap();
-                    if event.name == "test/barrier"
-                        && event.payload == serde_json::json!(barrier_value)
-                    {
-                        break;
-                    }
-                    if event.name == CHANGES_VIEWED_EVENT {
-                        viewed.push(event);
-                    }
-                }
-            })
-            .await
-            .expect("barrier event did not arrive in time");
-            viewed
-        }
-
-        let root = tempfile::tempdir().unwrap();
-        let repo_a = root.path().join("repo_a");
-        let repo_a_sub = repo_a.join("src");
-        let repo_b = root.path().join("repo_b");
-        std::fs::create_dir_all(&repo_a_sub).unwrap();
-        std::fs::create_dir_all(&repo_b).unwrap();
-
-        run_git(&repo_a, &["init", "-q", "-b", "main"]);
-        std::fs::write(repo_a_sub.join("lib.rs"), "pub fn a() {}\n").unwrap();
-        run_git(&repo_a, &["add", "-A"]);
-        run_git(&repo_a, &["commit", "-q", "-m", "init a"]);
-        std::fs::write(repo_a_sub.join("lib.rs"), "pub fn a() { 1 }\n").unwrap();
-
-        run_git(&repo_b, &["init", "-q", "-b", "main"]);
-        std::fs::write(repo_b.join("b.txt"), "b1\n").unwrap();
-        run_git(&repo_b, &["add", "-A"]);
-        run_git(&repo_b, &["commit", "-q", "-m", "init b"]);
-        std::fs::write(repo_b.join("b.txt"), "b2\n").unwrap();
-
-        let core = crate::test_support::test_core_in(root.path().to_owned());
-        #[cfg(unix)]
-        let endpoint = IpcEndpoint(root.path().join("runnerd.sock"));
-        #[cfg(windows)]
-        let endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
-            r"\\.\pipe\runner-changes-test-{}",
-            root.path().file_name().unwrap().to_string_lossy()
-        )));
-        #[cfg(unix)]
-        let mcp_endpoint = IpcEndpoint(root.path().join("mcp.sock"));
-        #[cfg(windows)]
-        let mcp_endpoint = IpcEndpoint(std::path::PathBuf::from(format!(
-            r"\\.\pipe\runner-changes-mcp-test-{}",
-            root.path().file_name().unwrap().to_string_lossy()
-        )));
-        let config = Config {
-            paths: NativePaths::new(root.path().to_owned(), root.path().join("logs")),
-            endpoint: endpoint.clone(),
-            mcp_endpoint,
-            isolated: true,
-        };
-        let server = tokio::spawn(serve_with_listener(
-            config,
-            core.clone(),
-            "hash".into(),
-            Settings {
-                resume_on_launch: false,
-                ..Settings::default()
-            },
-            IpcListener::bind(&endpoint).unwrap(),
-            #[cfg(windows)]
-            Err(std::io::Error::other("no shutdown window in tests")),
-        ));
-
-        let connect = |ep: IpcEndpoint| {
-            tokio::task::spawn_blocking(move || {
-                runner_core::protocol::socket::SocketTransport::connect(
-                    &ep,
-                    wire::Hello {
-                        exe_sha256: "hash".into(),
-                        client: "test".into(),
-                    },
-                )
-                .unwrap()
-            })
-        };
-        let watcher_top = connect(endpoint.clone()).await.unwrap();
-        let watcher_sub = connect(endpoint.clone()).await.unwrap();
-        let watcher_b = connect(endpoint.clone()).await.unwrap();
-        let unwatched = connect(endpoint).await.unwrap();
-
-        let mut sub_top = watcher_top.subscribe();
-        let mut sub_sub = watcher_sub.subscribe();
-        let mut sub_b = watcher_b.subscribe();
-        let mut sub_unwatched = unwatched.subscribe();
-
-        {
-            let client = watcher_top.client();
-            let path = repo_a.clone();
-            tokio::task::spawn_blocking(move || client.files_watch(&path).unwrap())
-                .await
-                .unwrap();
-        }
-        {
-            let client = watcher_sub.client();
-            let path = repo_a_sub.clone();
-            tokio::task::spawn_blocking(move || client.files_watch(&path).unwrap())
-                .await
-                .unwrap();
-        }
-        {
-            let client = watcher_b.client();
-            let path = repo_b.clone();
-            tokio::task::spawn_blocking(move || client.files_watch(&path).unwrap())
-                .await
-                .unwrap();
-        }
-
-        // Phase 1: marking in repo_a reaches top watcher and subtree watcher only.
-        {
-            let client = unwatched.client();
-            let path = repo_a.clone();
-            tokio::task::spawn_blocking(move || {
-                client
-                    .changes_set_viewed(
-                        &path,
-                        &ChangesTarget::Uncommitted,
-                        "src/lib.rs",
-                        None,
-                        None,
-                        true,
-                    )
-                    .unwrap();
-            })
-            .await
-            .unwrap();
-        }
-        core.events.emit("test/barrier", &1u64);
-
-        let top_events = collect_until_barrier(&mut *sub_top, 1).await;
-        let sub_events = collect_until_barrier(&mut *sub_sub, 1).await;
-        let b_events = collect_until_barrier(&mut *sub_b, 1).await;
-        let unwatched_events = collect_until_barrier(&mut *sub_unwatched, 1).await;
-
-        assert_eq!(top_events.len(), 1);
-        assert_eq!(sub_events.len(), 1);
-        assert!(b_events.is_empty());
-        assert!(unwatched_events.is_empty());
-        let decoded: ChangesViewed = serde_json::from_value(sub_events[0].payload.clone()).unwrap();
-        assert_eq!(decoded.path, "src/lib.rs");
-        assert!(decoded.viewed);
-
-        // Phase 2: after top unwatches, only watcher_sub gets repo_a; watcher_b only gets repo_b.
-        {
-            let client = watcher_top.client();
-            let path = repo_a.clone();
-            tokio::task::spawn_blocking(move || client.files_unwatch(&path).unwrap())
-                .await
-                .unwrap();
-        }
-        {
-            let client = unwatched.client();
-            let path_a = repo_a.clone();
-            let path_b = repo_b.clone();
-            tokio::task::spawn_blocking(move || {
-                client
-                    .changes_set_viewed(
-                        &path_a,
-                        &ChangesTarget::Uncommitted,
-                        "src/lib.rs",
-                        None,
-                        None,
-                        false,
-                    )
-                    .unwrap();
-                client
-                    .changes_set_viewed(
-                        &path_b,
-                        &ChangesTarget::Uncommitted,
-                        "b.txt",
-                        None,
-                        None,
-                        true,
-                    )
-                    .unwrap();
-            })
-            .await
-            .unwrap();
-        }
-        core.events.emit("test/barrier", &2u64);
-
-        let top_events_2 = collect_until_barrier(&mut *sub_top, 2).await;
-        let sub_events_2 = collect_until_barrier(&mut *sub_sub, 2).await;
-        let b_events_2 = collect_until_barrier(&mut *sub_b, 2).await;
-        let unwatched_events_2 = collect_until_barrier(&mut *sub_unwatched, 2).await;
-
-        assert!(top_events_2.is_empty());
-        assert!(unwatched_events_2.is_empty());
-        assert_eq!(sub_events_2.len(), 1);
-        assert_eq!(b_events_2.len(), 1);
-        let sub_decoded: ChangesViewed =
-            serde_json::from_value(sub_events_2[0].payload.clone()).unwrap();
-        assert_eq!(sub_decoded.path, "src/lib.rs");
-        assert!(!sub_decoded.viewed);
-        let b_decoded: ChangesViewed =
-            serde_json::from_value(b_events_2[0].payload.clone()).unwrap();
-        assert_eq!(b_decoded.path, "b.txt");
-        assert!(b_decoded.viewed);
-
-        drop((sub_top, sub_sub, sub_b, sub_unwatched));
-        watcher_b.shutdown(true).unwrap();
-        tokio::time::timeout(SHUTDOWN_TIMEOUT * 2, server)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        drop((watcher_top, watcher_sub, watcher_b, unwatched));
-    }
-}
+#[path = "server_tests.rs"]
+mod tests;

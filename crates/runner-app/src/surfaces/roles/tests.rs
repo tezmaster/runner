@@ -398,7 +398,7 @@ fn role_page_harness(label: &str) -> RolePageHarness {
     });
     let label = label.to_owned();
     let host = cx.add_window(|window, cx| {
-        let mut root = NativeRoot::new(
+        NativeRoot::new(
             label,
             temp.path().join("logs"),
             None,
@@ -406,11 +406,7 @@ fn role_page_harness(label: &str) -> RolePageHarness {
             store.clone(),
             window,
             cx,
-        );
-        root.chat_surfaces
-            .open
-            .open(crate::surfaces::side_panel::PanelViewId::Info);
-        root
+        )
     });
     let visual = VisualTestContext::from_window(host.into(), &cx);
     RolePageHarness {
@@ -513,14 +509,17 @@ fn selected_chat_panel_keeps_recorded_values_after_a_shared_role_edit() {
             root.tabs.activate_session("panel-chat");
             root.route = AppRoute::Chat;
             root.sync_active_chat_detail(cx);
-            root.chat_surfaces
-                .open
-                .open(crate::surfaces::side_panel::PanelViewId::Info);
             cx.notify();
         })
         .unwrap();
     page.visual
         .simulate_resize(gpui::size(gpui::px(3000.), gpui::px(900.)));
+    page.visual.run_until_parked();
+    page.host
+        .update(&mut page.visual, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
+        })
+        .unwrap();
     page.visual.run_until_parked();
     assert!(page.visual.debug_bounds("COLUMN_TEXT opus").is_some());
     assert!(page.visual.debug_bounds("COLUMN_TEXT default").is_some());
@@ -1049,6 +1048,231 @@ fn the_prompt_starts_collapsed_and_collapses_again_for_another_role() {
 }
 
 #[test]
+fn clamped_role_prompt_copy_before_show_all_copies_entire_code_block() {
+    let mut page = role_page_harness("role-prompt-clamped-copy");
+    let mut code_lines = vec![
+        "let very_wide_collapsed_role_prompt_line_that_must_overflow_the_card_width_and_show_a_horizontal_scrollbar_when_unwrapped = 1;".to_owned(),
+    ];
+    code_lines.extend((2..=39).map(|index| format!("let line_{index:02} = {index};")));
+    code_lines.push("const SENTINEL_BEYOND_LINE_24: &str = \"full-block-copied\";".into());
+    let expected_code = code_lines.join("\n");
+    let prompt = format!("```rust\n{expected_code}\n```\n");
+    let role = create_test_role(&page.core, "page-code-prompt", Some(prompt));
+
+    page.open_role("page-code-prompt");
+    assert!(!page.read(|root| root.role_surfaces.prompt_expanded));
+    assert!(
+        page.visual.debug_bounds("ROLE_PROMPT_TOGGLE").is_some(),
+        "40-line code block prompt starts collapsed with Show all toggle"
+    );
+    let collapsed = page.visual.debug_bounds("ROLE_PROMPT_TEXT").unwrap();
+
+    // Hover the visible header bar and click Copy BEFORE expanding via Show all.
+    let header_selector: &'static str =
+        Box::leak(format!("COMPACT_MD_CODE_HEADER role-prompt-{} 0", role.id).into_boxed_str());
+    let copy_selector: &'static str =
+        Box::leak(format!("COMPACT_MD_CODE_COPY role-prompt-{} 0", role.id).into_boxed_str());
+    let copied_selector: &'static str =
+        Box::leak(format!("COMPACT_MD_CODE_COPIED role-prompt-{} 0", role.id).into_boxed_str());
+    let wrap_selector: &'static str =
+        Box::leak(format!("COMPACT_MD_CODE_WRAP role-prompt-{} 0", role.id).into_boxed_str());
+    let line1_selector: &'static str =
+        Box::leak(format!("COMPACT_MD_TEXT role-prompt-{} 1", role.id).into_boxed_str());
+    let collapsed_sb_selector: &'static str =
+        Box::leak(format!("COMPACT_MD_CODE_SCROLLBAR role-prompt-{} 23", role.id).into_boxed_str());
+
+    let wrapped_line1_h = page
+        .visual
+        .debug_bounds(line1_selector)
+        .unwrap()
+        .size
+        .height;
+    let header = page
+        .visual
+        .debug_bounds(header_selector)
+        .expect("visible code header before Show all");
+    page.visual
+        .simulate_mouse_move(header.center(), None, gpui::Modifiers::default());
+    page.visual.run_until_parked();
+    let copy_btn = page
+        .visual
+        .debug_bounds(copy_selector)
+        .expect("copy button on hover");
+    page.visual
+        .simulate_click(copy_btn.center(), gpui::Modifiers::default());
+    page.visual.run_until_parked();
+
+    assert!(page.visual.debug_bounds(copied_selector).is_some());
+    assert_eq!(
+        page.visual
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(expected_code.as_str()),
+        "Copy before Show all must copy lines beyond the 24-line clamp"
+    );
+
+    // Turning Wrap off while still collapsed unwraps the visible lines and shows
+    // the horizontal scrollbar under the last visible line (row 23).
+    let wrap_btn = page
+        .visual
+        .debug_bounds(wrap_selector)
+        .expect("wrap button on hover");
+    page.visual
+        .simulate_click(wrap_btn.center(), gpui::Modifiers::default());
+    page.visual.run_until_parked();
+    let unwrapped_line1 = page.visual.debug_bounds(line1_selector).unwrap();
+    assert!(
+        unwrapped_line1.size.height < wrapped_line1_h,
+        "line 1 unwraps while collapsed: {:?} vs {wrapped_line1_h:?}",
+        unwrapped_line1.size.height
+    );
+    assert!(
+        page.visual.debug_bounds(collapsed_sb_selector).is_some(),
+        "collapsed unwrapped code block shows its horizontal scrollbar under its last visible line"
+    );
+
+    // Advance halfway through the 2 s Copied timer and scroll horizontally
+    // while still collapsed.
+    page.visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(1000));
+    page.visual.run_until_parked();
+    assert!(
+        page.visual.debug_bounds(copied_selector).is_some(),
+        "Copied stays active 1 s in"
+    );
+    let header_before = page.visual.debug_bounds(header_selector).unwrap();
+    let before_shift = header_before.left() - unwrapped_line1.left();
+    page.visual.simulate_event(gpui::ScrollEvent {
+        position: gpui::point(header_before.center().x, unwrapped_line1.center().y),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(-80.), px(0.))),
+        ..Default::default()
+    });
+    page.visual.run_until_parked();
+    let scrolled_line1 = page.visual.debug_bounds(line1_selector).unwrap();
+    let scrolled_shift = header_before.left() - scrolled_line1.left();
+    assert!(
+        scrolled_shift > before_shift,
+        "horizontal wheel scrolled collapsed block: {scrolled_shift:?} vs {before_shift:?}"
+    );
+
+    // Clicking Show all expands the card while preserving Wrap=off, horizontal
+    // scroll offset and the active Copied confirmation.
+    page.click("ROLE_PROMPT_TOGGLE");
+    assert!(page.read(|root| root.role_surfaces.prompt_expanded));
+    let expanded = page.visual.debug_bounds("ROLE_PROMPT_TEXT").unwrap();
+    assert!(
+        expanded.size.height > collapsed.size.height,
+        "collapsed presentation is preserved before Show all: {collapsed:?} vs {expanded:?}"
+    );
+    let expanded_header = page.visual.debug_bounds(header_selector).unwrap();
+    let expanded_line1 = page.visual.debug_bounds(line1_selector).unwrap();
+    assert_eq!(
+        expanded_line1.size.height, unwrapped_line1.size.height,
+        "line 1 stays unwrapped after Show all"
+    );
+    assert_eq!(
+        expanded_header.left() - expanded_line1.left(),
+        scrolled_shift,
+        "horizontal scroll offset survives Show all"
+    );
+    assert!(
+        page.visual.debug_bounds(copied_selector).is_some(),
+        "Copied confirmation survives Show all"
+    );
+
+    // Collapsing back via Show less preserves Wrap=off, horizontal offset and
+    // the original 2 s Copied deadline.
+    page.click("ROLE_PROMPT_TOGGLE");
+    assert!(!page.read(|root| root.role_surfaces.prompt_expanded));
+    let recollapsed_header = page.visual.debug_bounds(header_selector).unwrap();
+    let recollapsed_line1 = page.visual.debug_bounds(line1_selector).unwrap();
+    assert_eq!(
+        recollapsed_line1.size.height, unwrapped_line1.size.height,
+        "line 1 stays unwrapped after Show less"
+    );
+    assert_eq!(
+        recollapsed_header.left() - recollapsed_line1.left(),
+        scrolled_shift,
+        "horizontal scroll offset survives Show less"
+    );
+    assert!(
+        page.visual.debug_bounds(copied_selector).is_some(),
+        "Copied confirmation survives Show less"
+    );
+    page.visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(999));
+    page.visual.run_until_parked();
+    assert!(
+        page.visual.debug_bounds(copied_selector).is_some(),
+        "Copied stays active at 1,999 ms from original Copy"
+    );
+    page.visual
+        .executor()
+        .advance_clock(std::time::Duration::from_millis(1));
+    page.visual.run_until_parked();
+    assert!(
+        page.visual.debug_bounds(copied_selector).is_none(),
+        "Copied clears at its original 2,000 ms deadline"
+    );
+
+    // Navigating away and reopening the role resets Wrap back to default.
+    create_test_role(&page.core, "page-other-reset", Some("Short.".into()));
+    page.open_role("page-other-reset");
+    page.open_role("page-code-prompt");
+    assert_eq!(
+        page.visual
+            .debug_bounds(line1_selector)
+            .unwrap()
+            .size
+            .height,
+        wrapped_line1_h,
+        "reopening the role resets Wrap to default"
+    );
+}
+
+#[test]
+fn clamped_role_prompt_preserves_prefix_boundary_before_setext_heading_and_sentinel() {
+    let mut page = role_page_harness("role-prompt-setext-boundary");
+    let prefix_lines = (1..=24)
+        .map(|index| format!("Plain prompt line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let prompt = format!("{prefix_lines}\n===\n\n```rust\nconst SENTINEL_PAST_24: u8 = 1;\n```\n");
+    let role = create_test_role(&page.core, "page-setext-prompt", Some(prompt));
+
+    page.open_role("page-setext-prompt");
+    assert!(!page.read(|root| root.role_surfaces.prompt_expanded));
+    assert!(page.visual.debug_bounds("ROLE_PROMPT_TOGGLE").is_some());
+
+    // Prefix parses as 24 plain paragraph rows; the sentinel code block past
+    // line 25 (`===`) must not appear before Show all.
+    let prefix_last_row: &'static str =
+        Box::leak(format!("COMPACT_MD_TEXT role-prompt-{} 23", role.id).into_boxed_str());
+    let sentinel_header: &'static str =
+        Box::leak(format!("COMPACT_MD_CODE_HEADER role-prompt-{} 1", role.id).into_boxed_str());
+    assert!(
+        page.visual.debug_bounds(prefix_last_row).is_some(),
+        "collapsed card renders the 24-line prefix"
+    );
+    assert!(
+        page.visual.debug_bounds(sentinel_header).is_none(),
+        "sentinel past the Setext boundary stays hidden before Show all"
+    );
+
+    // Clicking Show all reveals the full page (Setext heading row 0 + sentinel
+    // code block header at row 1).
+    page.click("ROLE_PROMPT_TOGGLE");
+    assert!(page.read(|root| root.role_surfaces.prompt_expanded));
+    assert!(
+        page.visual.debug_bounds(sentinel_header).is_some(),
+        "Show all reveals the sentinel code block after the Setext heading"
+    );
+}
+
+#[test]
 fn edit_edits_in_place_and_cancel_discards_the_draft() {
     let mut page = role_page_harness("role-edit-cancel");
     let role = create_test_role(&page.core, "page-coder", Some("Ship it.".into()));
@@ -1352,6 +1576,7 @@ fn a_search_with_no_matches_keeps_the_count() {
     use crate::surfaces::AppRoute;
 
     let mut page = role_page_harness("role-list-no-matches");
+    let _ = create_test_role(&page.core, "seeded-role", None);
     let total = runner_daemon::ops::role::role_list(&page.core)
         .unwrap()
         .len();
@@ -1604,14 +1829,6 @@ fn edit_details_opens_the_role_page_in_edit_mode() {
 
 /// Records the width layout offers a text leaf, in the order offered.
 struct MeasureProbe(std::rc::Rc<std::cell::RefCell<Vec<gpui::AvailableSpace>>>);
-
-impl gpui::IntoElement for MeasureProbe {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
 
 impl gpui::Element for MeasureProbe {
     type RequestLayoutState = ();
@@ -2177,52 +2394,78 @@ fn chat_panel_opens_role_clamps_toggles_and_resets_on_another_chat() {
             root.tabs.activate_session("first-panel-chat");
             root.route = AppRoute::Chat;
             root.sync_active_chat_detail(cx);
-            root.chat_surfaces
-                .open
-                .open(crate::surfaces::side_panel::PanelViewId::Info);
             cx.notify();
         })
         .unwrap();
     page.visual
         .simulate_resize(gpui::size(gpui::px(1440.), gpui::px(3000.)));
     page.visual.run_until_parked();
+    page.host
+        .update(&mut page.visual, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
     assert!(page.visual.debug_bounds("CHAT_PANEL_OPEN_ROLE").is_some());
     assert!(page
         .visual
         .debug_bounds("CHAT_PANEL_PROMPT_TOGGLE")
         .is_some());
-    let collapsed = page
-        .visual
-        .debug_bounds("CHAT_PANEL_PROMPT_TEXT")
-        .unwrap()
-        .size
-        .height;
-    page.click("CHAT_PANEL_PROMPT_TOGGLE");
-    assert!(page.read(|root| root.chat_panel_prompt_expanded));
     assert!(
-        page.visual
-            .debug_bounds("CHAT_PANEL_PROMPT_TEXT")
-            .unwrap()
-            .size
-            .height
-            > collapsed
+        page.visual.debug_bounds("CHAT_PANEL_PROMPT").is_none(),
+        "S2 system prompt starts collapsed by default"
     );
     page.click("CHAT_PANEL_PROMPT_TOGGLE");
-    assert!(!page.read(|root| root.chat_panel_prompt_expanded));
+    assert!(page.read(|root| root
+        .side_panel
+        .info_prompt_expanded
+        .contains("first-panel-chat")));
+    assert!(page.visual.debug_bounds("CHAT_PANEL_PROMPT").is_some());
     page.click("CHAT_PANEL_PROMPT_TOGGLE");
+    assert!(!page.read(|root| root
+        .side_panel
+        .info_prompt_expanded
+        .contains("first-panel-chat")));
+    assert!(page.visual.debug_bounds("CHAT_PANEL_PROMPT").is_none());
+    page.click("CHAT_PANEL_PROMPT_TOGGLE");
+    assert!(page.read(|root| root
+        .side_panel
+        .info_prompt_expanded
+        .contains("first-panel-chat")));
+
+    // Switching to another chat starts collapsed independently.
     page.host
-        .update(&mut page.visual, |root, _, cx| {
+        .update(&mut page.visual, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
             root.tabs.activate_session("second-panel-chat");
             root.sync_active_chat_detail(cx);
-            root.chat_surfaces
-                .open
-                .open(crate::surfaces::side_panel::PanelViewId::Info);
             cx.notify();
         })
         .unwrap();
     page.visual.run_until_parked();
-    assert!(!page.read(|root| root.chat_panel_prompt_expanded));
+    page.host
+        .update(&mut page.visual, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+    assert!(!page.read(|root| root
+        .side_panel
+        .info_prompt_expanded
+        .contains("second-panel-chat")));
+    assert!(page.visual.debug_bounds("CHAT_PANEL_PROMPT").is_none());
     page.click("CHAT_PANEL_PROMPT_TOGGLE");
+    assert!(page.read(|root| root
+        .side_panel
+        .info_prompt_expanded
+        .contains("second-panel-chat")));
+    page.host
+        .update(&mut page.visual, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
+        })
+        .unwrap();
+
+    // Archived chats open their own S2 Info popover and toggle prompt independently.
     for id in ["first-archived-panel-chat", "second-archived-panel-chat"] {
         let archived = runner_daemon::ops::session::session_get(&page.core, id)
             .unwrap()
@@ -2234,54 +2477,61 @@ fn chat_panel_opens_role_clamps_toggles_and_resets_on_another_chat() {
             })
             .unwrap();
         page.visual.run_until_parked();
-        assert_eq!(
-            page.read(|root| root.chat_panel_prompt_session.clone()),
-            Some(id.into())
-        );
-        assert!(!page.read(|root| root.chat_panel_prompt_expanded));
-        page.click("CHAT_PANEL_PROMPT_TOGGLE");
         page.host
-            .update(&mut page.visual, |root, _, cx| {
-                root.sync_active_chat_detail(cx);
-                root.chat_surfaces
-                    .open
-                    .open(crate::surfaces::side_panel::PanelViewId::Info);
-                cx.notify();
+            .update(&mut page.visual, |root, window, cx| {
+                root.toggle_archived_chat_info_popover(window, cx);
             })
             .unwrap();
         page.visual.run_until_parked();
-        assert!(page.read(|root| root.chat_panel_prompt_expanded));
+        assert!(!page.read(|root| root.side_panel.info_prompt_expanded.contains(id)));
+        page.click("CHAT_PANEL_PROMPT_TOGGLE");
+        assert!(page.read(|root| root.side_panel.info_prompt_expanded.contains(id)));
+        assert!(page.visual.debug_bounds("CHAT_PANEL_PROMPT").is_some());
     }
+
+    // Open role link from the popover navigates to RoleDetail.
     page.host
         .update(&mut page.visual, |root, _, cx| {
             root.set_route(AppRoute::Chat, cx);
             root.sync_active_chat_detail(cx);
-            root.chat_surfaces
-                .open
-                .open(crate::surfaces::side_panel::PanelViewId::Info);
             cx.notify();
         })
         .unwrap();
     page.visual.run_until_parked();
-    assert!(!page.read(|root| root.chat_panel_prompt_expanded));
+    page.host
+        .update(&mut page.visual, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
     page.click("CHAT_PANEL_OPEN_ROLE");
     assert_eq!(
         page.read(|root| root.route.clone()),
         AppRoute::RoleDetail("panel-coder".into())
     );
+
+    // Runtime chat without a role has no Open role link or System prompt toggle.
     page.host
         .update(&mut page.visual, |root, _, cx| {
             root.tabs.activate_session("runtime-panel-chat");
             root.set_route(AppRoute::Chat, cx);
             root.sync_active_chat_detail(cx);
-            root.chat_surfaces
-                .open
-                .open(crate::surfaces::side_panel::PanelViewId::Info);
             cx.notify();
         })
         .unwrap();
     page.visual.run_until_parked();
-    assert!(!page.read(|root| root.chat_panel_prompt_expanded));
+    page.host
+        .update(&mut page.visual, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
+        })
+        .unwrap();
+    page.visual.run_until_parked();
+    assert!(page.visual.debug_bounds("S2_CHAT_INFO_CARD").is_some());
+    assert!(page.visual.debug_bounds("CHAT_PANEL_OPEN_ROLE").is_none());
+    assert!(page
+        .visual
+        .debug_bounds("CHAT_PANEL_PROMPT_TOGGLE")
+        .is_none());
 }
 
 #[test]

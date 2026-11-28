@@ -85,6 +85,7 @@ fn start_message_test_mission(conn: &mut Connection, app_data_dir: &Path) -> (St
             title: "Message mission".into(),
             goal_override: Some("Ship it".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -156,6 +157,7 @@ fn start_rejects_goal_override_over_cap() {
             title: "Try".into(),
             goal_override: Some(oversized),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -181,6 +183,7 @@ fn start_rejects_crew_with_no_roles() {
             title: "Try".into(),
             goal_override: None,
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -210,6 +213,7 @@ fn start_rejects_empty_title() {
             title: "   ".into(),
             goal_override: None,
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -555,6 +559,7 @@ fn mission_resume_skips_sessions_already_marked_running() {
                 title: "Resume mission".into(),
                 goal_override: None,
                 cwd: None,
+                worktree: None,
                 started_by_session_id: None,
                 no_report: false,
             },
@@ -609,6 +614,7 @@ fn mission_resume_leaves_the_link_unchanged() {
                 title: "Linked resume".into(),
                 goal_override: None,
                 cwd: None,
+                worktree: None,
                 started_by_session_id: Some("chat".into()),
                 no_report: true,
             },
@@ -654,6 +660,7 @@ fn mission_resume_reports_completed_sessions_when_a_later_resume_fails() {
                 title: "Partial resume mission".into(),
                 goal_override: None,
                 cwd: None,
+                worktree: None,
                 started_by_session_id: None,
                 no_report: false,
             },
@@ -834,6 +841,7 @@ fn start_writes_two_opening_events_and_sidecar() {
             title: "first mission".into(),
             goal_override: None,
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -905,6 +913,7 @@ fn start_infers_project_from_cwd_for_the_row_and_sidebar_node() {
             title: "inferred project".into(),
             goal_override: None,
             cwd: Some(cwd.to_string_lossy().into_owned()),
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -945,6 +954,7 @@ fn start_in_the_root_scope_ignores_a_cwd_inside_a_project() {
             title: "recents mission".into(),
             goal_override: None,
             cwd: Some(cwd.clone()),
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -979,6 +989,7 @@ fn start_explicit_cwd_overrides_project_default() {
             title: "override cwd".into(),
             goal_override: None,
             cwd: Some("/override".into()),
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1005,6 +1016,7 @@ fn start_records_bypass_permissions() {
             title: "Bypass".into(),
             goal_override: None,
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1037,6 +1049,7 @@ fn start_unknown_project_creates_no_mission() {
             title: "unknown project".into(),
             goal_override: None,
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1071,6 +1084,7 @@ fn start_uses_explicit_mission_goal() {
             title: "m".into(),
             goal_override: Some("override goal".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1097,6 +1111,7 @@ fn a_resumed_member_keeps_empty_mission_goal() {
             title: "m".into(),
             goal_override: None,
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1143,6 +1158,7 @@ fn stop_marks_completed_and_appends_event() {
             title: "m".into(),
             goal_override: Some("go".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1186,6 +1202,7 @@ fn delete_refuses_non_archived_mission() {
             title: "m".into(),
             goal_override: None,
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1219,6 +1236,7 @@ fn delete_archived_removes_mission_and_session_rows() {
             title: "m".into(),
             goal_override: None,
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1394,6 +1412,7 @@ fn stop_rejects_already_stopped_mission() {
             title: "m".into(),
             goal_override: Some("go".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1418,7 +1437,9 @@ async fn restore_log_failure_keeps_mission_archived_without_a_sidebar_node() {
     std::fs::rename(log.path(), log.path().with_extension("saved")).unwrap();
     std::fs::create_dir(log.path()).unwrap();
 
-    assert!(mission_unarchive_impl(&state, id.clone()).await.is_err());
+    assert!(mission_unarchive_impl(&state, id.clone(), false)
+        .await
+        .is_err());
     let conn = state.db.get().unwrap();
     let after = get(&conn, &id).unwrap();
     assert_eq!(after.status, MissionStatus::Completed);
@@ -1451,7 +1472,9 @@ async fn restore_repairs_legacy_completed_unarchived_missions() {
             [&id],
         )
         .unwrap();
-    let reopened = mission_unarchive_impl(&state, id.clone()).await.unwrap();
+    let reopened = mission_unarchive_impl(&state, id.clone(), false)
+        .await
+        .unwrap();
     assert_eq!(reopened.status, MissionStatus::Running);
     assert!(state.routers.get(&id).is_some());
     assert!(state.buses.get(&id).is_some());
@@ -1475,6 +1498,7 @@ fn legacy_completed_unarchived_mission_archives_without_second_terminal_event() 
             title: "m".into(),
             goal_override: Some("go".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1553,6 +1577,7 @@ fn list_filters_by_crew_and_orders_by_started_at_desc() {
             title: "first".into(),
             goal_override: Some("x".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1576,6 +1601,7 @@ fn list_filters_by_crew_and_orders_by_started_at_desc() {
             title: "second".into(),
             goal_override: Some("y".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1591,6 +1617,7 @@ fn list_filters_by_crew_and_orders_by_started_at_desc() {
             title: "other crew".into(),
             goal_override: Some("z".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1628,6 +1655,7 @@ fn concurrent_missions_on_same_crew_are_allowed() {
             title: "first".into(),
             goal_override: Some("go".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1643,6 +1671,7 @@ fn concurrent_missions_on_same_crew_are_allowed() {
             title: "second".into(),
             goal_override: Some("go".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1711,6 +1740,7 @@ fn concurrent_stop_appends_exactly_one_terminal_event() {
             title: "m".into(),
             goal_override: Some("go".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1786,6 +1816,7 @@ fn read_events_returns_appended_in_order() {
             title: "m".into(),
             goal_override: None,
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1823,6 +1854,7 @@ fn mission_activity_from_log_defaults_busy_until_all_live_slots_idle() {
             title: "m".into(),
             goal_override: None,
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1904,6 +1936,7 @@ fn mission_activity_uses_running_slot_handles_only() {
             title: "m".into(),
             goal_override: None,
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1986,6 +2019,7 @@ fn pending_ask_count_from_log_pairs_questions_with_responses() {
             title: "m".into(),
             goal_override: None,
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -2072,6 +2106,7 @@ fn start_rolls_back_row_when_log_append_fails() {
             title: "m".into(),
             goal_override: Some("go".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -2110,6 +2145,7 @@ fn list_excludes_archived_missions() {
             title: "live".into(),
             goal_override: Some("go".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -2160,6 +2196,7 @@ fn stop_sets_archived_at_alongside_status() {
             title: "m".into(),
             goal_override: Some("go".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -2194,6 +2231,7 @@ fn aborted_missions_stay_visible_in_list() {
             title: "m".into(),
             goal_override: Some("go".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -2241,6 +2279,7 @@ fn migration_backfills_archived_at_for_completed_rows() {
             title: "old".into(),
             goal_override: Some("g".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -2302,6 +2341,7 @@ fn running_ids_filters_status_and_archive() {
             title: "running-1".into(),
             goal_override: Some("g".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -2318,6 +2358,7 @@ fn running_ids_filters_status_and_archive() {
             title: "running-2".into(),
             goal_override: Some("g".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -2334,6 +2375,7 @@ fn running_ids_filters_status_and_archive() {
             title: "completed".into(),
             goal_override: Some("g".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -2355,6 +2397,7 @@ fn running_ids_filters_status_and_archive() {
             title: "running-archived".into(),
             goal_override: Some("g".into()),
             cwd: None,
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -2374,4 +2417,159 @@ fn running_ids_filters_status_and_archive() {
         vec![m_running_first, m_running_second],
         "only non-archived running rows, ordered by started_at"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mission_archive_and_log_ops_release_db_pool_before_router_unregister_and_flock_1377() {
+    use fs2::FileExt as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    static MISSION_SQL_COUNT: AtomicUsize = AtomicUsize::new(0);
+    fn bump_mission_sql(_: &str) {
+        MISSION_SQL_COUNT.fetch_add(1, Ordering::AcqRel);
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let state = Arc::new(crate::test_support::test_core_in(tmp.path().to_owned()));
+    let (crew_id, mission_id) = {
+        let mut conn = state.db.get().unwrap();
+        let crew_id = seed_crew(&conn, "C1377");
+        add_role(&mut conn, &crew_id, "lead");
+        let out = start(
+            &mut conn,
+            &state.app_data_dir,
+            StartMissionInput {
+                project_id: None,
+                crew_id: Some(crew_id.clone()),
+                title: "m1377".into(),
+                goal_override: Some("g".into()),
+                cwd: None,
+                worktree: None,
+                started_by_session_id: None,
+                no_report: false,
+            },
+        )
+        .unwrap();
+        conn.trace(Some(bump_mission_sql));
+        (crew_id, out.mission.id)
+    };
+
+    // 1. Hold exclusive flock on events.ndjson; verify mission_post_impl, mission_feed, and
+    // mission_list_summary_impl drop their DbPool checkout before waiting on EventLog::open.
+    let mission_dir = event_log::mission_dir(&state.app_data_dir, Some(&crew_id), &mission_id);
+    let (_stage_guard, mut stage_rx) = super::LogOpenStageProbeGuard::install(mission_dir.clone());
+    let log_path = mission_dir.join("events.ndjson");
+    let locked_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&log_path)
+        .unwrap();
+    locked_file.lock_exclusive().unwrap();
+
+    let post_state = Arc::clone(&state);
+    let post_mission = mission_id.clone();
+    let post_task = tokio::task::spawn_blocking(move || {
+        crate::daemon::block_on(mission_post_impl(
+            &post_state,
+            PostMessageInput {
+                mission_id: post_mission,
+                from: None,
+                to: Default::default(),
+                text: "hello".into(),
+            },
+        ))
+        .unwrap()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), stage_rx.recv())
+        .await
+        .expect("mission_post_impl reached EventLog::open stage")
+        .expect("stage probe open");
+    assert!(
+        state.db.try_get().is_some(),
+        "mission_post_impl must drop DbPool conn before EventLog::open flock"
+    );
+    assert!(!post_task.is_finished());
+
+    let feed_state = Arc::clone(&state);
+    let feed_mission = mission_id.clone();
+    let feed_task = tokio::task::spawn_blocking(move || {
+        super::feed::mission_feed(
+            &feed_state,
+            runner_core::protocol::mission::MissionFeedArgs {
+                mission_id: feed_mission,
+                since_offset: None,
+                order: Default::default(),
+                limit: None,
+            },
+        )
+        .unwrap()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), stage_rx.recv())
+        .await
+        .expect("mission_feed reached EventLog::open stage")
+        .expect("stage probe open");
+    assert!(
+        state.db.try_get().is_some(),
+        "mission_feed must drop DbPool conn before EventLog::open flock"
+    );
+    assert!(!feed_task.is_finished());
+
+    let summary_state = Arc::clone(&state);
+    let summary_crew = crew_id.clone();
+    let summary_task = tokio::task::spawn_blocking(move || {
+        crate::daemon::block_on(mission_list_summary_impl(
+            &summary_state,
+            Some(summary_crew),
+        ))
+        .unwrap()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), stage_rx.recv())
+        .await
+        .expect("summaries reached EventLog::open stage")
+        .expect("stage probe open");
+    assert!(
+        state.db.try_get().is_some(),
+        "summaries must drop DbPool conn before EventLog::open flock"
+    );
+    assert!(!summary_task.is_finished());
+
+    locked_file.unlock().unwrap();
+    drop(locked_file);
+    post_task.await.unwrap();
+    feed_task.await.unwrap();
+    summary_task.await.unwrap();
+
+    // 2. Hold RouterRegistry lock so mission_archive_impl blocks at routers.unregister; verify
+    // stop() committed and dropped its DbPool connection beforehand.
+    let (unlock_routers, router_holder) = state.routers.lock_for_test();
+    let archive_state = Arc::clone(&state);
+    let archive_mission = mission_id.clone();
+    let archive_task = tokio::task::spawn_blocking(move || {
+        crate::daemon::block_on(mission_archive_impl(&archive_state, archive_mission)).unwrap()
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(conn) = state.db.try_get() {
+                if get(&conn, &mission_id).unwrap().status == MissionStatus::Completed {
+                    return;
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect(
+        "mission_archive_impl must commit stop() and drop DbPool conn before routers.unregister",
+    );
+    assert!(!archive_task.is_finished());
+
+    let _ = unlock_routers.send(());
+    router_holder.join().unwrap();
+    let archived = archive_task.await.unwrap();
+    assert_eq!(archived.status, MissionStatus::Completed);
+    {
+        let mut conn = state.db.get().unwrap();
+        conn.trace(None);
+    }
 }

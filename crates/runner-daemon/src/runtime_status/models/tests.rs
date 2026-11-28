@@ -127,7 +127,7 @@ mod process_tests {
                 command,
                 pool,
                 discovery: state(),
-                env: Arc::new(RwLock::new(LoginShellEnv::default())),
+                env: Arc::new(RwLock::new(crate::test_support::isolated_shell_env(None))),
                 runtime,
             }
         }
@@ -165,14 +165,18 @@ mod process_tests {
     }
 
     fn state() -> SharedDiscoveryState {
-        Arc::new(RwLock::new(crate::shell_path::DiscoveryState::startup(
-            None, None,
-        )))
+        let mut discovery = crate::shell_path::DiscoveryState::startup(None, None);
+        discovery.checking = false;
+        Arc::new(RwLock::new(discovery))
     }
 
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::write(
+            &path,
+            format!("#!/bin/sh\nPATH=\"/usr/bin:/bin${{PATH:+:$PATH}}\"\n{body}\n"),
+        )
+        .unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         path
     }
@@ -206,7 +210,7 @@ printf '%s' '{"models":[{"slug":"cached-model","visibility":"list"}]}'"#,
                 shell: None,
                 outcome: crate::shell_path::DiscoveryOutcome::Ok,
                 duration_ms: 0,
-                env: LoginShellEnv::default(),
+                env: crate::test_support::isolated_shell_env(None),
             },
         )
         .unwrap();
@@ -624,4 +628,70 @@ fn discovery_catalog_golden() {
             home.path(),
         ),
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn model_discovery_reprobes_replaced_opencode_and_skips_v1_serve() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let binary = dir.path().join("opencode");
+    std::fs::write(&binary, "#!/bin/sh\necho '2.0.29'\n").unwrap();
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let command = binary.to_str().unwrap();
+    let mut state = crate::shell_path::DiscoveryState::startup(None, None);
+    state.versions.record_override_probe(
+        Runtime::OpenCode,
+        command.into(),
+        super::super::versions::executable_fingerprint(command),
+        Some("2.0.29".into()),
+    );
+    assert_eq!(
+        state.versions.installed(Runtime::OpenCode, command),
+        Some("2.0.29")
+    );
+
+    let v1 = dir.path().join("opencode.v1");
+    std::fs::write(
+        &v1,
+        r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "1.19.5"
+  exit 0
+fi
+echo "unexpected:$*" >> "${0%/*}/unexpected"
+exit 1
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&v1, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&v1, &binary).unwrap();
+    let pool = Arc::new(crate::db::open_fixture_pool(&dir.path().join("runner.db")).unwrap());
+    let env = Arc::new(std::sync::RwLock::new(LoginShellEnv {
+        path: Some(dir.path().display().to_string()),
+        vars: [(
+            crate::runtime_status::TEST_ISOLATE_PATH_ENV.into(),
+            "1".into(),
+        )]
+        .into(),
+    }));
+    let discovery = Arc::new(std::sync::RwLock::new(state));
+    request(
+        &pool,
+        &env,
+        &discovery,
+        &EventChannel::new(),
+        &[Runtime::OpenCode],
+        true,
+    );
+    assert!(!dir.path().join("unexpected").exists());
+    let guard = discovery.read().unwrap();
+    assert_eq!(
+        guard.versions.installed(Runtime::OpenCode, command),
+        Some("1.19.5")
+    );
+    let entry = guard.models.runtimes.get(&Runtime::OpenCode).unwrap();
+    assert!(!entry.in_flight);
+    assert!(entry.last_attempt.is_none());
+    assert!(entry.cached.is_none());
 }

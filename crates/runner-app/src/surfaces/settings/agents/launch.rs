@@ -29,20 +29,16 @@ fn switch_copy(
             "ui.launch_catalog_description",
             "Off: -c features.remote_plugin=false",
         ),
+        RuntimeLaunchOption::TuiWorkspace => (
+            "ui.launch_tui_workspace",
+            "ui.launch_tui_workspace_description",
+            "Off: -c features.tui_workspace=false",
+        ),
         RuntimeLaunchOption::StatusHooks => (
             "ui.launch_status_hooks",
+            "ui.launch_activity_hooks_description",
             match runtime {
-                Runtime::Codex => "ui.launch_codex_hooks_description",
-                Runtime::ClaudeCode => "ui.launch_claude_hooks_description",
-                Runtime::Pi => "ui.launch_pi_hooks_description",
-                _ => "ui.launch_activity_hooks_description",
-            },
-            match runtime {
-                Runtime::Codex => "On: --enable hooks --dangerously-bypass-hook-trust -c hooks.…",
-                Runtime::ClaudeCode => "On: --settings {\"hooks\":{…}}",
-                Runtime::Pi => "On: -e <Runner status extension>",
                 Runtime::Copilot => "On: --plugin-dir <Runner status plugin>",
-                Runtime::OpenCode => "On: OPENCODE_CLI_CONFIG_CONTENT=<Runner status plugin>",
                 _ => "On: <Runner status hooks>",
             },
         ),
@@ -156,6 +152,7 @@ impl AgentsPane {
         for option in [
             RuntimeLaunchOption::Bypass,
             RuntimeLaunchOption::RemotePluginCatalog,
+            RuntimeLaunchOption::TuiWorkspace,
             RuntimeLaunchOption::StatusHooks,
         ] {
             if !option.supported(name) {
@@ -192,7 +189,11 @@ impl AgentsPane {
                                     )
                                     .child(Badge::new(
                                         crate::i18n::text(
-                                            if option == RuntimeLaunchOption::RemotePluginCatalog {
+                                            if matches!(
+                                                option,
+                                                RuntimeLaunchOption::RemotePluginCatalog
+                                                    | RuntimeLaunchOption::TuiWorkspace
+                                            ) {
                                                 "ui.launch_chats_and_missions"
                                             } else {
                                                 "ui.launch_chats"
@@ -494,6 +495,7 @@ pub(super) fn preview_note(note: &RuntimeCommandNote) -> SharedString {
         Note::ClaudeBypass => "ui.launch_claude_bypass",
         Note::AntigravityBypass => "ui.launch_antigravity_bypass",
         Note::CatalogOff => "ui.launch_catalog_off",
+        Note::TuiWorkspaceOff => "ui.launch_tui_workspace_off",
         Note::CustomFlags => "ui.launch_custom_flags_note",
         Note::StatusHooks => "ui.launch_status_hooks_chats",
         Note::HooksBypass => "ui.launch_hooks_bypass",

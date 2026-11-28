@@ -17,8 +17,8 @@ use runner_app::ui::{
 use runner_core::protocol::skills::{parse_skill_document, GlobalState, SkillCatalog, SkillEntry};
 
 use crate::app_store::AppStore;
-use crate::surfaces::mission_markdown;
 use crate::theme;
+use crate::ui::markdown;
 
 fn catalog_caption(runtime: Runtime) -> &'static str {
     crate::runtime_ui::runtime_ui(runtime).skills_caption
@@ -652,6 +652,10 @@ impl EventEmitter<CatalogUpdate> for SkillDetail {}
 impl EventEmitter<SaveNotice> for SkillDetail {}
 
 impl SkillDetail {
+    pub(crate) fn is_open(&self) -> bool {
+        self.skill.is_some()
+    }
+
     fn new(app_store: Entity<AppStore>, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| {
             TextField::textarea(cx.focus_handle(), "", "", 16, true)
@@ -1267,13 +1271,10 @@ impl SkillDetail {
                                 },
                             )),
                     )
-                    .child(mission_markdown::render_markdown(
-                        "skill-preview-document",
-                        &mission_markdown::parse_blocks(&doc.body),
+                    .child(markdown::render_compact(
+                        &format!("skill-preview-{}", skill.entry.path.display()),
+                        &doc.body,
                         cx.entity_id(),
-                        None,
-                        theme::accent(),
-                        None,
                         cx,
                     ))
                     .into_any_element()

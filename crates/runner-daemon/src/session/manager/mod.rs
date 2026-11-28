@@ -49,6 +49,7 @@ mod capture;
 mod direct_spawn;
 mod events;
 mod fork;
+mod input_writer;
 mod lifecycle;
 mod mission_spawn;
 mod output;
@@ -62,6 +63,7 @@ pub mod terminal;
 #[cfg(windows)]
 pub(crate) mod windows_shutdown;
 
+pub use direct_spawn::DirectLaunch;
 pub use events::*;
 use events::{drop_streak_is_loggable, emit_role_activity, open_mission_event_log, AppendOutcome};
 use shell::{is_terminal_shell, resolve_shell_resume_cwd};
@@ -128,6 +130,8 @@ struct SessionHandle {
     /// cleanup stalled — observed live as a stuck "Archiving…" pill
     /// on the chat page.
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// This process's PTY input; dropping the handle drops whatever it has not written.
+    input: input_writer::InputQueue,
 }
 
 #[cfg(windows)]
@@ -187,12 +191,66 @@ struct DeliveryGate {
 /// Latest PTY size waiting for a resize storm to quiesce.
 struct PendingResize {
     generation: u64,
+    stamp: u64,
     cols: u16,
     rows: u16,
     deadline: Instant,
     suppressed: u32,
     ioctl_count: u32,
+    deferred_during_lifecycle: bool,
     pool: Arc<DbPool>,
+}
+
+pub(super) struct PendingResizePersist {
+    state: Arc<Mutex<SessionState>>,
+    stamp: u64,
+    cols: u16,
+    rows: u16,
+    latest_stamp: Arc<AtomicU64>,
+    persist_gate: Arc<Mutex<u64>>,
+}
+
+impl PendingResizePersist {
+    fn is_current(&self) -> bool {
+        self.latest_stamp.load(Ordering::Acquire) == self.stamp
+    }
+
+    pub(super) fn run(
+        self,
+        persist_size: impl FnOnce(u16, u16, &dyn Fn() -> bool) -> bool,
+    ) -> bool {
+        if !self.is_current() {
+            return false;
+        }
+        let persisted = {
+            let mut last_persisted = self.persist_gate.lock().unwrap();
+            if *last_persisted >= self.stamp || !self.is_current() {
+                return false;
+            }
+            let is_current = || self.is_current();
+            let ok = persist_size(self.cols, self.rows, &is_current);
+            if ok {
+                *last_persisted = self.stamp;
+            }
+            ok
+        };
+        if persisted {
+            let mut state = self.state.lock().unwrap();
+            if state.current_resize_stamp() == self.stamp {
+                state.last_requested_size_dirty = false;
+            }
+        }
+        persisted
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OptimisticCompletion {
+    pub(crate) prev_session_unread: Option<i64>,
+    pub(crate) written_session_unread: i64,
+    pub(crate) tab_id: Option<String>,
+    pub(crate) prev_tab_completed_at: Option<String>,
+    pub(crate) written_tab_completed_at: Option<String>,
 }
 
 #[derive(Default)]
@@ -202,18 +260,24 @@ struct SessionState {
     pending_spawn: bool,
     delivery_runtime: String,
     turn_started: u64,
+    #[cfg(all(test, unix))]
+    program_turn_confirmed: u64,
+    #[cfg(all(test, unix))]
+    turn_notify: Arc<Condvar>,
     /// The latest line the router typed, and whether the agent has reported a turn from it.
     delivery_line: Option<String>,
     delivery_prompted: bool,
     handle: Option<SessionHandle>,
     model: SessionModel,
+    optimistic_completion: Option<OptimisticCompletion>,
     delivery_gate: Arc<DeliveryGate>,
     mission_status_sink: Option<ForwarderEmitCtx>,
     output_seq: u64,
     controller: terminal::Controller,
     terminal: Option<Arc<runner_terminal::terminal::TerminalModel>>,
     terminal_started_at: Option<terminal::TerminalStartedAt>,
-    terminal_input: Option<std::sync::mpsc::Sender<Vec<u8>>>,
+    osc_title_tracker: Option<(String, Arc<Mutex<terminal::OscTitleTracker>>)>,
+    terminal_input: Option<terminal::TerminalInput>,
     terminal_input_worker: Option<thread::JoinHandle<()>>,
     subscribers: Vec<(u64, Arc<terminal::FrameQueue>)>,
     companion_terminals: Vec<Weak<terminal::CompanionTerminal>>,
@@ -221,6 +285,8 @@ struct SessionState {
     /// handle exists. Spawn and resume reconcile this under the state lock.
     last_requested_size: Option<(u16, u16)>,
     last_requested_size_dirty: bool,
+    resize_stamp: Arc<AtomicU64>,
+    resize_persist_gate: Arc<Mutex<u64>>,
     /// Present while resize persistence awaits settlement.
     pending_resize: Option<PendingResize>,
     resuming: bool,
@@ -229,6 +295,32 @@ struct SessionState {
 }
 
 impl SessionState {
+    pub(super) fn bump_resize_stamp(&mut self) -> u64 {
+        self.resize_stamp
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    pub(super) fn current_resize_stamp(&self) -> u64 {
+        self.resize_stamp.load(Ordering::Acquire)
+    }
+
+    pub(super) fn prepare_resize_persist(
+        &self,
+        state: &Arc<Mutex<SessionState>>,
+        cols: u16,
+        rows: u16,
+        stamp: u64,
+    ) -> PendingResizePersist {
+        PendingResizePersist {
+            state: Arc::clone(state),
+            stamp,
+            cols,
+            rows,
+            latest_stamp: Arc::clone(&self.resize_stamp),
+            persist_gate: Arc::clone(&self.resize_persist_gate),
+        }
+    }
     fn delivery_readiness(
         &self,
         delivery: &DeliveryGateState,
@@ -238,7 +330,7 @@ impl SessionState {
     }
 
     /// A report waits for an idle session on every runtime, so it never lands
-    /// in a turn the person started, and a draft holds it without a cap (#748).
+    /// in a turn the person started, and shares the screen-observed draft cap (#1409).
     fn report_readiness(
         &self,
         delivery: &DeliveryGateState,
@@ -285,16 +377,20 @@ impl SessionState {
                 _ => R::Drafting,
             };
         }
+        // Preserve Claude Code's existing queueing during a synthetic Busy, but every newly
+        // qualifying runtime must keep its unconfirmed-submit hold.
+        if self.model.unconfirmed_busy()
+            && (report || self.delivery_runtime != Runtime::ClaudeCode.key())
+        {
+            return R::Unconfirmed;
+        }
         let idle = self.model.activity() == Some(SessionActivityState::Idle);
         if !idle
             && !report
             && runner_core::protocol::runtime_metadata::for_key(&self.delivery_runtime)
-                .queues_input_mid_turn()
+                .accepts_input_mid_turn()
         {
             return R::Working;
-        }
-        if self.model.unconfirmed_busy() {
-            return R::Unconfirmed;
         }
         R::Ready { idle }
     }
@@ -338,6 +434,7 @@ pub struct SessionManager {
     /// way Terminal.app's children would (issues #109 / #152).
     shell_env: Arc<RwLock<crate::shell_path::LoginShellEnv>>,
     discovery_state: crate::runtime_status::SharedDiscoveryState,
+    runtime_events: RwLock<Option<crate::events::EventChannel>>,
     launch_gate: Mutex<Option<Instant>>,
     /// Cancellation flags for in-flight background mission spawns,
     /// keyed by `mission_id`. `mission_start` registers a fresh flag
@@ -358,12 +455,24 @@ pub struct SessionManager {
     pub(crate) session_end: Arc<windows_shutdown::SessionEnd>,
     resize_settle_ms: AtomicU64,
     resize_generation: AtomicU64,
+    input_deadline_ms: AtomicU64,
     terminal_palette: Mutex<runner_terminal::palette::TerminalPalette>,
     terminal_control: Mutex<terminal::ControlState>,
+    control_group_revision: AtomicU64,
     #[cfg(test)]
     wake_baseline_read: Mutex<Option<std::sync::mpsc::Sender<()>>>,
     #[cfg(test)]
     terminal_retention_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    live_session_scan_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    agy_summary_poll_count: AtomicU64,
+    #[cfg(test)]
+    agy_capture_exit_count: AtomicU64,
+    #[cfg(test)]
+    install_checkout_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    after_install_snapshot_hooks: Mutex<HashMap<String, Box<dyn FnOnce() + Send>>>,
 }
 
 /// RAII guard that releases a session state's `resuming` flag on drop. The
@@ -459,6 +568,10 @@ impl SessionManager {
         *self.hook_endpoint.write().unwrap() = Some(endpoint);
     }
 
+    pub fn set_runtime_events(&self, events: crate::events::EventChannel) {
+        *self.runtime_events.write().unwrap() = Some(events);
+    }
+
     pub(crate) fn admit_hook(
         &self,
         report: runner_core::protocol::HookReport,
@@ -477,6 +590,7 @@ impl SessionManager {
             delivery_listeners: Mutex::new(HashMap::new()),
             shell_env,
             discovery_state,
+            runtime_events: RwLock::new(None),
             launch_gate: Mutex::new(None),
             pending_mission_cancels: Mutex::new(HashMap::new()),
             runtime,
@@ -486,13 +600,73 @@ impl SessionManager {
             session_end: Arc::default(),
             resize_settle_ms: AtomicU64::new(RESIZE_SETTLE_MS),
             resize_generation: AtomicU64::new(0),
+            input_deadline_ms: AtomicU64::new(input_writer::INPUT_WRITE_DEADLINE.as_millis() as u64),
             terminal_palette: Mutex::new(runner_terminal::palette::RUNNER),
             terminal_control: Mutex::default(),
+            control_group_revision: AtomicU64::new(0),
             #[cfg(test)]
             wake_baseline_read: Mutex::default(),
             #[cfg(test)]
             terminal_retention_read: Mutex::default(),
+            #[cfg(test)]
+            live_session_scan_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            agy_summary_poll_count: AtomicU64::new(0),
+            #[cfg(test)]
+            agy_capture_exit_count: AtomicU64::new(0),
+            #[cfg(test)]
+            install_checkout_hooks: Mutex::default(),
+            #[cfg(test)]
+            after_install_snapshot_hooks: Mutex::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_install_checkout_hook(
+        &self,
+        session_id: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.install_checkout_hooks
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_install_checkout_hook(&self, session_id: &str) {
+        if let Some(hook) = self
+            .install_checkout_hooks
+            .lock()
+            .unwrap()
+            .remove(session_id)
+        {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_after_install_snapshot_hook(
+        &self,
+        session_id: &str,
+        hook: impl FnOnce() + Send + 'static,
+    ) {
+        self.after_install_snapshot_hooks
+            .lock()
+            .unwrap()
+            .insert(session_id.to_owned(), Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_after_install_snapshot_hook(&self, session_id: &str) {
+        if let Some(hook) = self
+            .after_install_snapshot_hooks
+            .lock()
+            .unwrap()
+            .remove(session_id)
+        {
+            hook();
+        }
     }
 
     pub fn start_runtime_watchers(
@@ -529,6 +703,83 @@ impl SessionManager {
     #[cfg(test)]
     pub(crate) fn set_resize_settle_ms(&self, ms: u64) {
         self.resize_settle_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Applies to the writers of handles that have not written input yet.
+    #[cfg(test)]
+    pub(crate) fn set_input_deadline(&self, deadline: Duration) {
+        self.input_deadline_ms
+            .store(deadline.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_queued_input(&self, session_id: &str, queued: usize) {
+        self.test_input_writer(session_id).wait_until_queued(queued);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wait_for_idle_input(&self, session_id: &str) {
+        self.test_input_writer(session_id).wait_until_idle();
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn wait_for_turn_started(&self, session_id: &str, before: u64) -> u64 {
+        let state = self.session_state(session_id).expect("session state");
+        let notify = Arc::clone(&state.lock().unwrap().turn_notify);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut guard = state.lock().unwrap();
+        while guard.turn_started == before {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "turn_started for {session_id} stayed at {before}"
+            );
+            let (next, _) = notify.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+        }
+        guard.turn_started
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn program_turn_confirmed_count(&self, session_id: &str) -> u64 {
+        self.session_state(session_id)
+            .expect("session state")
+            .lock()
+            .unwrap()
+            .program_turn_confirmed
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn wait_for_program_turn_confirmed(&self, session_id: &str, before: u64) -> u64 {
+        let state = self.session_state(session_id).expect("session state");
+        let notify = Arc::clone(&state.lock().unwrap().turn_notify);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut guard = state.lock().unwrap();
+        while guard.program_turn_confirmed == before {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "program_turn_confirmed for {session_id} stayed at {before}"
+            );
+            let (next, _) = notify.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+        }
+        guard.program_turn_confirmed
+    }
+
+    #[cfg(test)]
+    fn test_input_writer(&self, session_id: &str) -> Arc<input_writer::InputWriter> {
+        let state = self.session_state(session_id).expect("session state");
+        let state = state.lock().unwrap();
+        self.input_writer(state.handle.as_ref().expect("live session"))
+    }
+
+    fn input_writer(&self, handle: &SessionHandle) -> Arc<input_writer::InputWriter> {
+        handle.input.writer(
+            &self.runtime,
+            &handle.runtime_session,
+            Duration::from_millis(self.input_deadline_ms.load(Ordering::Relaxed)),
+        )
     }
 }
 

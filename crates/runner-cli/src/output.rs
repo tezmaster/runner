@@ -10,11 +10,18 @@ pub enum View {
     Status,
     ProjectList,
     Project,
+    WorktreeCreate,
+    WorktreeList,
+    WorktreeRemove,
     RoleList,
     Role,
+    RoleImport,
     CrewList,
     Crew,
     CrewShow,
+    CrewImport,
+    TemplateExport { to_file: bool },
+    TemplateImportDryRun,
     MissionList,
     Mission,
     MissionShow,
@@ -37,6 +44,12 @@ pub fn print(response: &ToolResponse, json: bool, quiet: bool, view: View) {
         }
         return;
     }
+    if matches!(view, View::TemplateExport { to_file: false }) {
+        if let Some(toml) = response.value.get("toml").and_then(Value::as_str) {
+            print!("{toml}");
+            return;
+        }
+    }
     for line in render_default(view, &response.value) {
         println!("{line}");
     }
@@ -51,13 +64,36 @@ fn machine_lines(
     if json {
         Some(vec![response.raw_json.clone()])
     } else if quiet {
-        Some(if matches!(view, View::RoleChange(_)) {
-            vec![response.value["handle"]
+        Some(match view {
+            View::RoleChange(_) => vec![response.value["handle"]
                 .as_str()
                 .unwrap_or_default()
-                .to_owned()]
-        } else {
-            ids(&response.value)
+                .to_owned()],
+            View::WorktreeCreate | View::WorktreeRemove => vec![response.value["path"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()],
+            View::WorktreeList => array(response.value.get("worktrees").unwrap_or(&Value::Null))
+                .iter()
+                .filter_map(|row| row.get("path").and_then(Value::as_str).map(str::to_owned))
+                .collect(),
+            View::TemplateExport { to_file: true } => vec![response.value["path"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()],
+            View::TemplateExport { to_file: false } => vec![response.value["filename"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()],
+            View::CrewImport => ids(response.value.get("crew").unwrap_or(&Value::Null)),
+            View::RoleImport => ids(response.value.get("roles").unwrap_or(&Value::Null)),
+            View::TemplateImportDryRun => {
+                array(response.value.get("roles").unwrap_or(&Value::Null))
+                    .iter()
+                    .filter_map(|row| row.get("handle").and_then(Value::as_str).map(str::to_owned))
+                    .collect()
+            }
+            _ => ids(&response.value),
         })
     } else {
         None
@@ -88,11 +124,20 @@ fn render_default(view: View, value: &Value) -> Vec<String> {
         View::Status => render_status(value),
         View::ProjectList => render_project_list(value),
         View::Project => render_project(value),
+        View::WorktreeCreate => vec![text(value.get("path"))],
+        View::WorktreeList => render_worktree_list(value),
+        View::WorktreeRemove => vec![format!("Removed worktree {}", text(value.get("path")))],
         View::RoleList => render_role_list(value),
         View::Role => render_role(value),
+        View::RoleImport => render_role_import(value),
         View::CrewList => render_crew_list(value),
         View::Crew => render_crew(value),
-        View::CrewShow => render_crew_show(value),
+        View::CrewShow | View::CrewImport => render_crew_show(value),
+        View::TemplateExport { to_file: true } => {
+            vec![format!("Exported template to {}", text(value.get("path")))]
+        }
+        View::TemplateExport { to_file: false } => vec![text(value.get("toml"))],
+        View::TemplateImportDryRun => render_template_import_dry_run(value),
         View::MissionList => render_mission_list(value),
         View::Mission => render_mission(value),
         View::MissionShow => render_mission_show(value),
@@ -129,6 +174,42 @@ fn render_project(value: &Value) -> Vec<String> {
         ("ID", value.get("id")),
         ("PATH", value.get("cwd")),
     ])
+}
+
+fn render_worktree_list(value: &Value) -> Vec<String> {
+    let rows = array(value.get("worktrees").unwrap_or(&Value::Null))
+        .iter()
+        .map(|row| {
+            let branch = row
+                .get("branch")
+                .and_then(Value::as_str)
+                .unwrap_or("(detached)");
+            let managed = if row.get("managed").and_then(Value::as_bool).unwrap_or(false) {
+                "managed"
+            } else {
+                "-"
+            };
+            let locked = row.get("locked").and_then(Value::as_bool).unwrap_or(false);
+            let prunable = row
+                .get("prunable")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let state = match (locked, prunable) {
+                (true, true) => "locked, prunable",
+                (true, false) => "locked",
+                (false, true) => "prunable",
+                (false, false) => "ok",
+            };
+            vec![
+                branch.to_owned(),
+                cell(row.get("kind")),
+                managed.to_owned(),
+                state.to_owned(),
+                text(row.get("path")),
+            ]
+        })
+        .collect();
+    table(&["BRANCH", "KIND", "RUNNER", "STATE", "PATH"], rows)
 }
 
 fn render_role_list(value: &Value) -> Vec<String> {
@@ -185,6 +266,79 @@ fn render_role(value: &Value) -> Vec<String> {
     lines
 }
 
+fn render_role_import(value: &Value) -> Vec<String> {
+    value
+        .get("roles")
+        .and_then(Value::as_array)
+        .and_then(|roles| roles.first())
+        .map(render_role)
+        .unwrap_or_default()
+}
+
+fn render_template_import_dry_run(value: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    let kind = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("template");
+    if kind == "crew" {
+        lines.extend(key_values(&[
+            ("DRY RUN", Some(&Value::String("crew".into()))),
+            ("CREW", value.get("crew_name")),
+        ]));
+    } else {
+        lines.extend(key_values(&[(
+            "DRY RUN",
+            Some(&Value::String("role".into())),
+        )]));
+    }
+    let role_rows = array(value.get("roles").unwrap_or(&Value::Null))
+        .iter()
+        .map(|row| {
+            vec![
+                cell(row.get("handle")),
+                cell(row.get("display_name")),
+                cell(row.get("runtime")),
+                cell(row.get("model")),
+                cell(row.get("effort")),
+            ]
+        })
+        .collect::<Vec<_>>();
+    if !role_rows.is_empty() {
+        lines.push(String::new());
+        lines.extend(table(
+            &["ROLE HANDLE", "NAME", "RUNTIME", "MODEL", "EFFORT"],
+            role_rows,
+        ));
+    }
+    let slot_rows = array(value.get("slots").unwrap_or(&Value::Null))
+        .iter()
+        .map(|row| {
+            vec![
+                cell(row.get("slot_handle")),
+                cell(row.get("role_handle")),
+                cell(row.get("runtime")),
+                cell(row.get("model_override")),
+                cell(row.get("effort_override")),
+            ]
+        })
+        .collect::<Vec<_>>();
+    if !slot_rows.is_empty() {
+        lines.push(String::new());
+        lines.extend(table(
+            &[
+                "SLOT",
+                "ROLE",
+                "RUNTIME",
+                "MODEL OVERRIDE",
+                "EFFORT OVERRIDE",
+            ],
+            slot_rows,
+        ));
+    }
+    lines
+}
+
 fn render_crew_list(value: &Value) -> Vec<String> {
     let rows = array(value)
         .iter()
@@ -218,6 +372,16 @@ fn render_crew(value: &Value) -> Vec<String> {
 fn render_crew_show(value: &Value) -> Vec<String> {
     let crew = value.get("crew").unwrap_or(&Value::Null);
     let mut lines = render_crew(crew);
+    let roles_by_id: std::collections::HashMap<&str, &Value> = value
+        .get("roles")
+        .and_then(Value::as_array)
+        .map(|roles| {
+            roles
+                .iter()
+                .filter_map(|role| role.get("id").and_then(Value::as_str).map(|id| (id, role)))
+                .collect()
+        })
+        .unwrap_or_default();
     let rows = value
         .get("slots")
         .and_then(Value::as_array)
@@ -225,7 +389,14 @@ fn render_crew_show(value: &Value) -> Vec<String> {
             slots
                 .iter()
                 .map(|slot| {
-                    let role = slot.get("role").unwrap_or(&Value::Null);
+                    let role = slot
+                        .get("role")
+                        .or_else(|| {
+                            slot.get("role_id")
+                                .and_then(Value::as_str)
+                                .and_then(|id| roles_by_id.get(id).copied())
+                        })
+                        .unwrap_or(&Value::Null);
                     let runtime = effective_slot_value(slot, role, "runtime_override", "runtime");
                     let runtime_changed = slot
                         .get("runtime_override")
@@ -1686,6 +1857,84 @@ mod role_change_tests {
         assert_eq!(
             machine_lines(&response, false, true, View::SessionShow).unwrap(),
             vec!["session"]
+        );
+    }
+
+    #[test]
+    fn worktree_views_print_path_table_and_removal() {
+        let created = serde_json::json!({
+            "path": "/repo/.worktrees/feat-x",
+            "branch": "feat/x",
+            "main_checkout": "/repo",
+            "created": true,
+        });
+        assert_eq!(
+            render_default(View::WorktreeCreate, &created),
+            vec!["/repo/.worktrees/feat-x"]
+        );
+        assert_eq!(
+            machine_lines(
+                &ToolResponse {
+                    raw_json: created.to_string(),
+                    value: created.clone()
+                },
+                false,
+                true,
+                View::WorktreeCreate
+            )
+            .unwrap(),
+            vec!["/repo/.worktrees/feat-x"]
+        );
+
+        let listed = serde_json::json!({
+            "main_checkout": "/repo",
+            "worktrees": [
+                {
+                    "path": "/repo",
+                    "branch": "main",
+                    "commit": "abc1234",
+                    "kind": "main",
+                    "locked": false,
+                    "prunable": false,
+                    "managed": false
+                },
+                {
+                    "path": "/repo/.worktrees/feat-x",
+                    "branch": "feat/x",
+                    "commit": "abc1234",
+                    "kind": "linked",
+                    "locked": false,
+                    "prunable": false,
+                    "managed": true
+                },
+                {
+                    "path": "/outside/wt",
+                    "branch": null,
+                    "commit": "abc1234",
+                    "kind": "linked",
+                    "locked": true,
+                    "prunable": true,
+                    "managed": false
+                }
+            ]
+        });
+        assert_eq!(
+            render_default(View::WorktreeList, &listed),
+            vec![
+                "BRANCH      KIND    RUNNER   STATE             PATH",
+                "main        main    -        ok                /repo",
+                "feat/x      linked  managed  ok                /repo/.worktrees/feat-x",
+                "(detached)  linked  -        locked, prunable  /outside/wt",
+            ]
+        );
+
+        let removed = serde_json::json!({
+            "path": "/repo/.worktrees/feat-x",
+            "branch": "feat/x"
+        });
+        assert_eq!(
+            render_default(View::WorktreeRemove, &removed),
+            vec!["Removed worktree /repo/.worktrees/feat-x"]
         );
     }
 }

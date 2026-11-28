@@ -77,16 +77,21 @@ impl NativeRoot {
             .iter()
             .map(|session| session.session_id.as_str())
             .collect::<std::collections::HashSet<_>>();
-        self.pane_action_menus
-            .retain(|id, _| direct_visible.contains(id.as_str()));
-        self.session_exit_codes
-            .retain(|id, _| direct_visible.contains(id.as_str()));
+        self.panes
+            .retain_action_menus(|id| direct_visible.contains(id));
+        self.chat_lifecycle
+            .retain_exit_codes(|id| direct_visible.contains(id));
     }
 
     pub(crate) fn dismiss_sidebar_transients(&mut self, cx: &mut Context<Self>) {
         self.sidebar.update(cx, |sidebar, sidebar_cx| {
             sidebar.dismiss_transients(sidebar_cx)
         });
+        if let Some(sidebar) = self.remote_client.sidebar() {
+            sidebar.update(cx, |sidebar, sidebar_cx| {
+                sidebar.dismiss_transients(sidebar_cx)
+            });
+        }
         self.project_modal = None;
         self._project_cwd_subscription = None;
         self.project_delete_confirm = None;
@@ -103,6 +108,11 @@ impl NativeRoot {
             self.sidebar.update(cx, |sidebar, sidebar_cx| {
                 sidebar.clear_shortcut_pills(sidebar_cx)
             });
+            if let Some(sidebar) = self.remote_client.sidebar() {
+                sidebar.update(cx, |sidebar, sidebar_cx| {
+                    sidebar.clear_shortcut_pills(sidebar_cx)
+                });
+            }
         }
         self.sync_window_activation(window, cx);
     }
@@ -141,23 +151,10 @@ impl NativeRoot {
         let member_ids = layout.session_ids();
         let viewed_session_id = layout.focused_session_id().map(str::to_owned);
         if !window.is_window_active() {
-            self.report_current_subjects(cx);
-            let _ = self.core(cx).mark_blurred(&self.window_label);
+            self.report_current_subjects_and_focus(Some(false), None, cx);
             return;
         }
-        match self.core(cx).node_mark_viewed(
-            &self.window_label,
-            &tab_id,
-            member_ids,
-            viewed_session_id.as_deref(),
-        ) {
-            Ok(Some(updated)) => {
-                self.app_store
-                    .update(cx, |store, store_cx| store.replace_node(updated, store_cx));
-            }
-            Ok(None) => {}
-            Err(error) => self.error = Some(error.to_string().into()),
-        }
+        self.enqueue_tab_viewed(tab_id, member_ids, viewed_session_id, cx);
     }
 
     pub(crate) fn sync_active_project_from_active_tab(&mut self, cx: &mut Context<Self>) {

@@ -27,6 +27,7 @@ mod role;
 mod session;
 mod shared;
 mod status;
+mod worktree;
 
 use ask::*;
 use chat::*;
@@ -42,6 +43,7 @@ use role::*;
 use session::*;
 use shared::*;
 use status::*;
+use worktree::*;
 
 pub fn run(cli: Cli) -> i32 {
     if let Command::Remote { command } = &cli.command {
@@ -66,10 +68,12 @@ pub fn run(cli: Cli) -> i32 {
         return code;
     }
     let session = env::session_id();
-    if let Err(error) = validate_remote(&cli, &context).and_then(|()| match &cli.command {
-        Command::Mission { command } => require_chat(command, session.as_deref()),
-        _ => Ok(()),
-    }) {
+    if let Err(error) = validate_remote_with(&cli, &context, runner_cli::client::mission_title)
+        .and_then(|()| match &cli.command {
+            Command::Mission { command } => require_chat(command, session.as_deref()),
+            _ => Ok(()),
+        })
+    {
         eprintln!("{}", error.message);
         return error.code;
     }
@@ -170,7 +174,74 @@ fn same_mission(target: Option<&str>, mission: &MissionEnv) -> bool {
     target.is_none_or(|target| mission.mission_id.starts_with(target))
 }
 
+fn cross_mission_write<'a>(
+    cli: &Cli,
+    context: &'a BusContext,
+) -> Option<(&'static str, &'static str, &'a MissionEnv)> {
+    let BusContext::Mission(mission) = context else {
+        return None;
+    };
+    let (command, action, target) = match &cli.command {
+        Command::Msg {
+            command: MsgCommand::Post {
+                mission: target, ..
+            },
+        } => (
+            "runner msg post",
+            "posting to another mission isn't allowed",
+            target.as_deref(),
+        ),
+        Command::Signal {
+            mission: target, ..
+        } => (
+            "runner signal",
+            "signaling another mission isn't allowed",
+            target.as_deref(),
+        ),
+        Command::Ask(args) => (
+            "runner ask",
+            "asking in another mission isn't allowed",
+            args.mission.as_deref(),
+        ),
+        _ => return None,
+    };
+    (!same_mission(target, mission)).then_some((command, action, mission))
+}
+
+fn cross_mission_error(
+    command: &str,
+    action: &str,
+    mission_id: &str,
+    title: Option<&str>,
+) -> CliError {
+    let current = match title.map(str::trim).filter(|title| !title.is_empty()) {
+        Some(title) => format!("{title:?}"),
+        None => mission_id.to_owned(),
+    };
+    CliError::usage(format!(
+        "{command}: you're in mission {current}; {action} — ask the person"
+    ))
+}
+
+#[cfg(test)]
 fn validate_remote(cli: &Cli, context: &BusContext) -> Result<(), CliError> {
+    validate_remote_with(cli, context, |_| None)
+}
+
+fn validate_remote_with(
+    cli: &Cli,
+    context: &BusContext,
+    lookup_title: impl FnOnce(&str) -> Option<String>,
+) -> Result<(), CliError> {
+    if let Some((command, action, mission)) = cross_mission_write(cli, context) {
+        let title = lookup_title(&mission.mission_id);
+        return Err(cross_mission_error(
+            command,
+            action,
+            &mission.mission_id,
+            title.as_deref(),
+        ));
+    }
     match &cli.command {
         Command::Mission {
             command: MissionCommand::AddRole { .. },
@@ -202,6 +273,35 @@ fn validate_remote(cli: &Cli, context: &BusContext) -> Result<(), CliError> {
             }
             parse_env(&fields.env)?;
             validate_permission(fields.permission.as_deref())?;
+            Ok(())
+        }
+        Command::Role {
+            command: RoleCommand::Import {
+                runtime, handle, ..
+            },
+        } => {
+            if let Some(runtime) = runtime.as_deref() {
+                parse_agent_runtime(runtime)?;
+            }
+            if let Some(handle) = handle.as_deref() {
+                let clean = handle.trim().strip_prefix('@').unwrap_or(handle.trim());
+                if clean.is_empty() {
+                    return Err(CliError::usage(
+                        "runner role import: --handle must not be empty",
+                    ));
+                }
+                if let Some(reason) = runner_core::slot_handle::validate_slot_handle(clean) {
+                    return Err(CliError::usage(format!(
+                        "runner role import: invalid --handle {handle:?}: {reason}"
+                    )));
+                }
+            }
+            Ok(())
+        }
+        Command::Crew {
+            command: CrewCommand::Import { map_runtime, .. },
+        } => {
+            parse_runtime_mappings(map_runtime)?;
             Ok(())
         }
         Command::Crew {
@@ -382,6 +482,7 @@ async fn run_connected(
         Command::Remote { .. } | Command::Daemon { .. } | Command::Hook { .. } => unreachable!(),
         Command::Status => unreachable!(),
         Command::Project { command } => run_project(client, command).await,
+        Command::Worktree { command } => run_worktree(client, command).await,
         Command::Role { command } => run_role(client, command).await,
         Command::Crew { command } => run_crew(client, command).await,
         Command::Mission { command } => run_mission(client, command, context, session).await,

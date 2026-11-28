@@ -193,10 +193,62 @@ impl Fixture {
         let question = serde_json::json!({"id":EVENTS[1],"ts":STAMP,"crew_id":CREW,"mission_id":"mission-running","kind":"signal","from":"human","type":"human_question","payload":{"prompt":"Ship?","choices":["yes","no"],"on_behalf_of":"coder"}});
         std::fs::write(active.join("events.ndjson"), format!("{question}\n")).unwrap();
         std::fs::write(self.data.join("ui-settings.json"), r#"{"resumeOnLaunch":false,"disabledAgents":["codex","claude-code","antigravity","pi","copilot","trae"]}"#).unwrap();
+        std::fs::write(
+            self.directory.join("sample.role.toml"),
+            concat!(
+                "version = 1\n",
+                "kind = \"role\"\n\n",
+                "[role]\n",
+                "handle = \"planner\"\n",
+                "display_name = \"Planner\"\n",
+                "runtime = \"codex\"\n",
+                "model = \"gpt-5\"\n",
+                "effort = \"high\"\n",
+                "system_prompt = \"\"\"\nPlan carefully.\n\"\"\"\n",
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            self.directory.join("sample.crew.toml"),
+            concat!(
+                "version = 1\n",
+                "kind = \"crew\"\n\n",
+                "[crew]\n",
+                "name = \"Starter\"\n",
+                "conventions = \"\"\"\nKeep changes small.\n\"\"\"\n\n",
+                "[[roles]]\n",
+                "handle = \"coder\"\n",
+                "display_name = \"Coder\"\n",
+                "runtime = \"codex\"\n",
+                "system_prompt = \"\"\"\nWrite code.\n\"\"\"\n\n",
+                "[[slots]]\n",
+                "handle = \"coder\"\n",
+                "role = \"coder\"\n",
+            ),
+        )
+        .unwrap();
     }
 
     fn start(&mut self) {
+        self.start_with_path(false);
+    }
+
+    fn start_with_path(&mut self, include_git: bool) {
         let stderr = std::fs::File::create(self.directory.as_path().join("daemon-stderr")).unwrap();
+        let path_env = if include_git {
+            let mut dirs = vec![self.data.join("bin")];
+            if let Some(git) = std::env::var("PATH")
+                .ok()
+                .and_then(|p| runner_core::protocol::runtime_paths::find_executable("git", &p))
+            {
+                if let Some(parent) = git.parent() {
+                    dirs.push(parent.to_path_buf());
+                }
+            }
+            std::env::join_paths(dirs).unwrap()
+        } else {
+            self.data.join("bin").into_os_string()
+        };
         let mut cmd = Command::new(&self.daemon);
         cmd.args(["--app-data-dir"])
             .arg(&self.data)
@@ -209,7 +261,7 @@ impl Fixture {
             .arg("--mcp-endpoint")
             .arg(&self.mcp.0)
             .arg("--isolated")
-            .env("PATH", self.data.join("bin"))
+            .env("PATH", path_env)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(stderr);
@@ -430,11 +482,16 @@ cli_cases! {
     project_create => vec!["project", "create", "New", "--path", "."],
     project_rename => vec!["project", "rename", "Runner", "Renamed"],
     project_delete => vec!["project", "delete", "Runner", "--force"],
+    worktree_create => vec!["worktree", "create", "feat/x"],
+    worktree_list => vec!["worktree", "list"],
+    worktree_remove => vec!["worktree", "remove", "feat/x"],
     role_list => vec!["role", "list"],
     role_show => vec!["role", "show", "coder"],
     role_create => vec!["role", "create", "new", "--runtime", "codex"],
     role_update => vec!["role", "update", "coder", "--model", "updated", "--speed", "standard"],
     role_delete => vec!["role", "delete", "unused"],
+    role_export => vec!["role", "export", "coder"],
+    role_import => vec!["role", "import", "sample.role.toml"],
     crew_list => vec!["crew", "list"],
     crew_show => vec!["crew", "show", "Peer"],
     crew_create => vec!["crew", "create", "New"],
@@ -445,6 +502,8 @@ cli_cases! {
     crew_remove => vec!["crew", "remove", "Peer", "reviewer"],
     crew_lead => vec!["crew", "lead", "Peer", "reviewer"],
     crew_order => vec!["crew", "order", "Peer", "reviewer", "coder"],
+    crew_export => vec!["crew", "export", "Peer"],
+    crew_import => vec!["crew", "import", "sample.crew.toml"],
     mission_list => vec!["mission", "list", "--crew", "Peer"],
     mission_show => vec!["mission", "show", MISSION],
     mission_start => vec!["mission", "start", "--crew", "Peer", "--title", "ship", "--goal", "ship", "--cwd", "not-a-directory"],
@@ -740,6 +799,7 @@ offline_goldens! {
     remote_revoke => vec!["remote", "revoke", "--help"],
     remote_reset_identity => vec!["remote", "reset-identity", "--help"],
     project => vec!["project", "--help"],
+    worktree => vec!["worktree", "--help"],
     role => vec!["role", "--help"],
     crew => vec!["crew", "--help"],
     mission => vec!["mission", "--help"],
@@ -755,11 +815,16 @@ offline_goldens! {
     project_create => vec!["project", "create", "--help"],
     project_rename => vec!["project", "rename", "--help"],
     project_delete => vec!["project", "delete", "--help"],
+    worktree_create => vec!["worktree", "create", "--help"],
+    worktree_list => vec!["worktree", "list", "--help"],
+    worktree_remove => vec!["worktree", "remove", "--help"],
     role_list => vec!["role", "list", "--help"],
     role_show => vec!["role", "show", "--help"],
     role_create => vec!["role", "create", "--help"],
     role_update => vec!["role", "update", "--help"],
     role_delete => vec!["role", "delete", "--help"],
+    role_export => vec!["role", "export", "--help"],
+    role_import => vec!["role", "import", "--help"],
     crew_list => vec!["crew", "list", "--help"],
     crew_show => vec!["crew", "show", "--help"],
     crew_create => vec!["crew", "create", "--help"],
@@ -770,6 +835,8 @@ offline_goldens! {
     crew_remove => vec!["crew", "remove", "--help"],
     crew_lead => vec!["crew", "lead", "--help"],
     crew_order => vec!["crew", "order", "--help"],
+    crew_export => vec!["crew", "export", "--help"],
+    crew_import => vec!["crew", "import", "--help"],
     mission_list => vec!["mission", "list", "--help"],
     mission_show => vec!["mission", "show", "--help"],
     mission_start => vec!["mission", "start", "--help"],
@@ -888,7 +955,7 @@ fn render_case(case: &Case) -> String {
         conn.execute("UPDATE missions SET linked_session_id = ?1, report_to_chat = 0 WHERE id = 'mission-running'", [SESSION]).unwrap();
     }
     if case.running {
-        fixture.start();
+        fixture.start_with_path(!help && case.args.first().copied() == Some("worktree"));
     }
     let mut result = String::new();
     record(&mut result, &fixture, &case.args, case.inside, case.running);
@@ -1333,4 +1400,163 @@ fn session_archive_with_missions_succeeds_with_empty_list_when_no_unarchived_lin
     let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(json["session_id"], SESSION);
     assert_eq!(json["archived_mission_ids"], serde_json::json!([]));
+}
+
+#[test]
+fn cross_mission_writes_are_refused_by_built_cli_with_title_and_offline_id_fallback() {
+    use runner_core::event_log::EventLog;
+    use runner_core::model::EventKind;
+
+    let mut fixture = Fixture::new();
+    let other_log = fixture
+        .data
+        .join("crews")
+        .join(CREW)
+        .join("missions/mission-running/events.ndjson");
+    let before_other = std::fs::read_to_string(&other_log).unwrap();
+    let before_own = std::fs::read_to_string(&fixture.log).unwrap();
+    let own_event_log = EventLog::open(fixture.log.parent().unwrap()).unwrap();
+    let other_event_log = EventLog::open(other_log.parent().unwrap()).unwrap();
+    let before_own_count = own_event_log.read_from(0).unwrap().len();
+    let before_other_count = other_event_log.read_from(0).unwrap().len();
+
+    let cases: &[(&[&str], &str, &str)] = &[
+        (
+            &["msg", "post", "hello", "--mission", "mission-running"],
+            "runner msg post",
+            "posting to another mission isn't allowed",
+        ),
+        (
+            &[
+                "msg",
+                "post",
+                "hello",
+                "--mission",
+                "mission-running",
+                "--as",
+                "coder",
+            ],
+            "runner msg post",
+            "posting to another mission isn't allowed",
+        ),
+        (
+            &["signal", "ask_human", "--mission", "mission-running"],
+            "runner signal",
+            "signaling another mission isn't allowed",
+        ),
+        (
+            &[
+                "signal",
+                "ask_human",
+                "--mission",
+                "mission-running",
+                "--as",
+                "coder",
+            ],
+            "runner signal",
+            "signaling another mission isn't allowed",
+        ),
+        (
+            &["ask", "Ship?", "--mission", "mission-running"],
+            "runner ask",
+            "asking in another mission isn't allowed",
+        ),
+        (
+            &[
+                "ask",
+                "--human",
+                "Ship?",
+                "--choices",
+                "yes,no",
+                "--mission",
+                "mission-running",
+                "--as",
+                "coder",
+            ],
+            "runner ask",
+            "asking in another mission isn't allowed",
+        ),
+    ];
+
+    // Daemon not running: remove SSH_CONNECTION so local autostart would run if the refusal path
+    // fell through to SocketClient::connect, then verify exit 2, ID fallback, and no daemon start.
+    for &(args, command, action) in cases {
+        let output = fixture
+            .command(true)
+            .env_remove("SSH_CONNECTION")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "offline {args:?}");
+        assert!(output.stdout.is_empty(), "offline {args:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap().trim(),
+            format!("{command}: you're in mission {MISSION}; {action} — ask the person"),
+            "offline {args:?}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&other_log).unwrap(), before_other);
+    assert_eq!(std::fs::read_to_string(&fixture.log).unwrap(), before_own);
+    assert!(
+        matches!(
+            SocketTransport::connect(&fixture.endpoint, hello()),
+            Err(ConnectError::NotRunning)
+        ),
+        "refused cross-mission writes must not start the daemon"
+    );
+    #[cfg(unix)]
+    assert!(
+        !fixture.endpoint.0.exists(),
+        "refused cross-mission writes must not create the daemon socket"
+    );
+
+    // Daemon running: resolves the caller's mission title, refuses with exit 2, and leaves other log untouched.
+    fixture.start();
+    for &(args, command, action) in cases {
+        let output = fixture.command(true).args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "online {args:?}");
+        assert!(output.stdout.is_empty(), "online {args:?}");
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap().trim(),
+            format!("{command}: you're in mission \"Fixture mission\"; {action} — ask the person"),
+            "online {args:?}"
+        );
+    }
+    assert_eq!(std::fs::read_to_string(&other_log).unwrap(), before_other);
+    assert_eq!(std::fs::read_to_string(&fixture.log).unwrap(), before_own);
+
+    // Own mission prefix still takes the local path; off-bus writes to mission-running still succeed.
+    let own = fixture
+        .command(true)
+        .args(["msg", "post", "own-mission-ok", "--mission", "mission-f"])
+        .output()
+        .unwrap();
+    assert!(
+        own.status.success(),
+        "own prefix failed: {}",
+        String::from_utf8_lossy(&own.stderr)
+    );
+    let own_events = own_event_log.read_from(0).unwrap();
+    assert_eq!(own_events.len(), before_own_count + 1);
+    let own_appended = &own_events.last().unwrap().event;
+    assert_eq!(own_appended.kind, EventKind::Message);
+    assert_eq!(own_appended.from, "coder");
+    assert_eq!(own_appended.payload["text"], "own-mission-ok");
+
+    let off_bus = fixture
+        .command(false)
+        .args(["msg", "post", "from-person", "--mission", "mission-running"])
+        .output()
+        .unwrap();
+    assert!(
+        off_bus.status.success(),
+        "off-bus post failed: {}",
+        String::from_utf8_lossy(&off_bus.stderr)
+    );
+    let other_events = other_event_log.read_from(0).unwrap();
+    assert_eq!(other_events.len(), before_other_count + 1);
+    let other_appended = &other_events.last().unwrap().event;
+    assert_eq!(other_appended.kind, EventKind::Message);
+    assert_eq!(other_appended.from, "human");
+    assert_eq!(other_appended.payload["text"], "from-person");
 }

@@ -19,13 +19,18 @@ pub(crate) fn handle_key(
     if terminal_ime::terminal_key_route(composing, key, option_is_meta) != TerminalKeyRoute::Raw {
         return Ok(false);
     }
-    let sent = terminal.send_key(
-        &key.key,
-        key.modifiers.control,
-        key.modifiers.alt,
-        key.modifiers.shift,
-        key.key_char.as_deref(),
-    )?;
+    let sent = if let Some(editing) = terminal_ime::macos_editing_key(key) {
+        terminal.send_key_bytes(editing.bytes, editing.kind)?;
+        true
+    } else {
+        terminal.send_key(
+            &key.key,
+            key.modifiers.control,
+            key.modifiers.alt,
+            key.modifiers.shift,
+            key.key_char.as_deref(),
+        )?
+    };
     if sent {
         terminal.scroll_to_bottom();
         cx.stop_propagation();
@@ -69,14 +74,13 @@ pub(crate) fn paste_text_from_clipboard(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alacritty_terminal::index::{Column, Line, Point, Side};
-    use alacritty_terminal::selection::SelectionType;
     use gpui::TestAppContext;
     use runner_core::protocol::terminal::{
         TerminalAttachment, TerminalController, TerminalFrame, TerminalMetadata, TerminalSnapshot,
         TerminalSubscription,
     };
     use runner_core::protocol::{DaemonClient, EventSubscription, Request, Response, Transport};
+    use runner_terminal::{Column, GridPoint as Point, Line, SelectionKind as SelectionType, Side};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -85,6 +89,7 @@ mod tests {
         inputs: Mutex<Vec<Vec<u8>>>,
         observed: Mutex<Vec<runner_core::protocol::terminal::InputEvent>>,
         fail: AtomicBool,
+        controller: Mutex<Option<TerminalController>>,
     }
     struct Frames;
     impl TerminalSubscription for Frames {
@@ -119,7 +124,12 @@ mod tests {
                     activity: None,
                     cols: 10,
                     rows: 2,
-                    controller: TerminalController::Desktop,
+                    controller: self
+                        .controller
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or(TerminalController::Desktop),
                     bytes: b"first\r\nsecond\r\nthird\r\nfourth\x1b[?2004h".to_vec(),
                     unfinished_len: 0,
                     preceding_char: None,
@@ -151,7 +161,24 @@ mod tests {
         terminal: Arc<TerminalMirror>,
         root_focus: gpui::FocusHandle,
         terminal_focus: gpui::FocusHandle,
+        start_chat_focus: gpui::FocusHandle,
         switches: usize,
+        maximizes: usize,
+        confirmed_start_chat: usize,
+    }
+
+    impl ShortcutTerminal {
+        fn new(terminal: Arc<TerminalMirror>, cx: &mut gpui::Context<Self>) -> Self {
+            Self {
+                terminal,
+                root_focus: cx.focus_handle(),
+                terminal_focus: cx.focus_handle(),
+                start_chat_focus: cx.focus_handle(),
+                switches: 0,
+                maximizes: 0,
+                confirmed_start_chat: 0,
+            }
+        }
     }
 
     impl gpui::Render for ShortcutTerminal {
@@ -167,12 +194,23 @@ mod tests {
                 .on_action(
                     cx.listener(|this, _: &crate::SwitchSidebarView, _, _| this.switches += 1),
                 )
+                .on_action(
+                    cx.listener(|this, _: &crate::ToggleMaximizePane, _, _| this.maximizes += 1),
+                )
                 .child(
                     gpui::div()
                         .key_context("Terminal")
                         .track_focus(&self.terminal_focus)
                         .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                             handle_key(&this.terminal, false, &event.keystroke, false, cx).unwrap();
+                        })),
+                )
+                .child(
+                    gpui::div()
+                        .key_context("StartChat")
+                        .track_focus(&self.start_chat_focus)
+                        .on_action(cx.listener(|this, _: &crate::ConfirmStartChat, _, _| {
+                            this.confirmed_start_chat += 1;
                         })),
                 )
         }
@@ -191,12 +229,7 @@ mod tests {
         ctrl_period.meta = false;
         ctrl_period.ctrl = true;
         let overrides = KeymapOverrides::from([("switch-sidebar-view".into(), Some(ctrl_period))]);
-        let window = cx.add_window(|_, cx| ShortcutTerminal {
-            terminal: terminal.clone(),
-            root_focus: cx.focus_handle(),
-            terminal_focus: cx.focus_handle(),
-            switches: 0,
-        });
+        let window = cx.add_window(|_, cx| ShortcutTerminal::new(terminal.clone(), cx));
         for (seq, output, expected) in [
             (1, b"\x1b[>1u".as_slice(), b"\x1b[46;5u".as_slice()),
             (2, b"\x1b[<u".as_slice(), b".".as_slice()),
@@ -248,9 +281,9 @@ mod tests {
                     let mut term = replay::replay_bytes(80, 24, b"> ");
                     let mut tracker = InputTracker::new(start);
                     tracker.initial_observation(start);
-                    tracker.observe_input(&observed[0], start, &term);
+                    tracker.observe_input(&observed[0], start, &term.screen());
                     replay::feed(&mut term, b".");
-                    tracker.observe_output(start + Duration::from_millis(1), &term);
+                    tracker.observe_output(start + Duration::from_millis(1), &term.screen());
                     assert_eq!(
                         tracker.latest_observation().state,
                         if seq == 1 {
@@ -389,5 +422,278 @@ mod tests {
                 assert!(host.inputs.lock().unwrap().is_empty());
             }
         });
+    }
+
+    #[gpui::test]
+    fn macos_editing_chords_send_control_bytes_or_yield_to_user_overrides(cx: &mut TestAppContext) {
+        use crate::keymap::{self, KeymapOverrides, TerminalCtrlKeys};
+        use runner_core::protocol::terminal::{InputEvent, InputKind};
+
+        let (host, terminal) = fixture();
+        let window = cx.add_window(|_, cx| ShortcutTerminal::new(terminal.clone(), cx));
+        cx.update(|cx| {
+            keymap::install_bindings(
+                cx,
+                &KeymapOverrides::new(),
+                TerminalCtrlKeys::RunnerFirst,
+                false,
+            )
+        });
+        window
+            .update(cx, |view, window, cx| view.terminal_focus.focus(window, cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        // Chords write the exact control bytes across primary, alt screen, and kitty modes.
+        for (seq, output) in [
+            (1, b"".as_slice()),
+            (2, b"\x1b[?1049h\x1b[?1h\x1b[>1u".as_slice()),
+        ] {
+            if !output.is_empty() {
+                terminal.test_feed(seq, output);
+            }
+            for (chord, expected_bytes, expected_kind) in [
+                ("cmd-left", b"\x01".as_slice(), InputKind::Navigate),
+                ("cmd-right", b"\x05".as_slice(), InputKind::Navigate),
+                ("cmd-backspace", b"\x15".as_slice(), InputKind::Edit),
+            ] {
+                host.inputs.lock().unwrap().clear();
+                host.observed.lock().unwrap().clear();
+                terminal.scroll_local(1);
+                terminal.start_selection(
+                    SelectionType::Simple,
+                    Point::new(Line(0), Column(0)),
+                    Side::Left,
+                );
+                terminal.update_selection(Point::new(Line(0), Column(3)), Side::Right);
+
+                cx.simulate_keystrokes(window.into(), chord);
+                cx.run_until_parked();
+
+                if cfg!(target_os = "macos") {
+                    assert_eq!(
+                        *host.inputs.lock().unwrap(),
+                        [expected_bytes.to_vec()],
+                        "{chord} seq={seq}"
+                    );
+                    assert_eq!(
+                        *host.observed.lock().unwrap(),
+                        [InputEvent::Key {
+                            kind: expected_kind
+                        }],
+                        "{chord} seq={seq}"
+                    );
+                    assert_eq!(terminal.scroll_state().display_offset, 0, "{chord}");
+                    assert!(terminal.selection_text().is_none(), "{chord}");
+                } else {
+                    assert!(host.inputs.lock().unwrap().is_empty(), "{chord}");
+                    assert!(host.observed.lock().unwrap().is_empty(), "{chord}");
+                    if seq == 1 {
+                        assert!(terminal.scroll_state().display_offset > 0, "{chord}");
+                    }
+                }
+            }
+        }
+        terminal.test_feed(3, b"\x1b[?1049l\x1b[?1l\x1b[<u");
+
+        // Other cmd chords and modified variants still route to the app, not the terminal.
+        let default_switch =
+            keymap::binding_strings(&keymap::entry("switch-sidebar-view").unwrap().default)[0]
+                .clone();
+        for chord in [
+            default_switch.as_str(),
+            "cmd-.",
+            "cmd-k",
+            "shift-cmd-left",
+            "alt-cmd-right",
+            "ctrl-cmd-backspace",
+        ] {
+            host.inputs.lock().unwrap().clear();
+            let switches = window.read_with(cx, |view, _| view.switches).unwrap();
+            cx.simulate_keystrokes(window.into(), chord);
+            cx.run_until_parked();
+            assert!(host.inputs.lock().unwrap().is_empty(), "{chord}");
+            if chord == default_switch {
+                window
+                    .read_with(cx, |view, _| assert_eq!(view.switches, switches + 1))
+                    .unwrap();
+            }
+        }
+
+        // A Runner shortcut rebound to any of these chords wins over the terminal key.
+        for chord in ["cmd-left", "cmd-right", "cmd-backspace"] {
+            let override_combo =
+                keymap::combo_from_keystroke(&Keystroke::parse(chord).unwrap()).unwrap();
+            let overrides =
+                KeymapOverrides::from([("switch-sidebar-view".into(), Some(override_combo))]);
+            cx.update(|cx| {
+                keymap::install_bindings(cx, &overrides, TerminalCtrlKeys::RunnerFirst, false)
+            });
+            host.inputs.lock().unwrap().clear();
+            host.observed.lock().unwrap().clear();
+            let switches = window.read_with(cx, |view, _| view.switches).unwrap();
+            cx.simulate_keystrokes(window.into(), chord);
+            cx.run_until_parked();
+            window
+                .read_with(cx, |view, _| assert_eq!(view.switches, switches + 1))
+                .unwrap();
+            assert!(host.inputs.lock().unwrap().is_empty(), "{chord}");
+            assert!(host.observed.lock().unwrap().is_empty(), "{chord}");
+        }
+
+        // Write errors propagate without scrolling, and non-desktop control suppresses writes.
+        #[cfg(target_os = "macos")]
+        {
+            terminal.scroll_local(1);
+            assert!(terminal.scroll_state().display_offset > 0);
+            host.fail.store(true, Ordering::Relaxed);
+            cx.update(|cx| {
+                let err = handle_key(
+                    &terminal,
+                    false,
+                    &Keystroke::parse("cmd-backspace").unwrap(),
+                    false,
+                    cx,
+                );
+                assert!(err.is_err());
+                assert!(terminal.scroll_state().display_offset > 0);
+            });
+
+            let non_desktop_host = Arc::new(Host {
+                controller: Mutex::new(Some(TerminalController::None)),
+                ..Default::default()
+            });
+            let non_desktop = TerminalMirror::attach(
+                DaemonClient::new(non_desktop_host.clone()),
+                "shared-input-none".into(),
+                Arc::new(|| {}),
+            )
+            .unwrap();
+            cx.update(|cx| {
+                for chord in ["cmd-left", "cmd-right", "cmd-backspace"] {
+                    assert!(handle_key(
+                        &non_desktop,
+                        false,
+                        &Keystroke::parse(chord).unwrap(),
+                        false,
+                        cx
+                    )
+                    .unwrap());
+                }
+            });
+            assert!(non_desktop_host.inputs.lock().unwrap().is_empty());
+            assert!(non_desktop_host.observed.lock().unwrap().is_empty());
+        }
+    }
+
+    #[gpui::test]
+    fn ctrl_enter_reaches_focused_terminal_without_stealing_runner_enter_bindings(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::keymap::{self, KeymapOverrides, TerminalCtrlKeys};
+        use runner_core::protocol::terminal::{InputEvent, InputKind};
+
+        let (host, terminal) = fixture();
+        let window = cx.add_window(|_, cx| ShortcutTerminal::new(terminal.clone(), cx));
+        cx.update(|cx| {
+            keymap::install_bindings(
+                cx,
+                &KeymapOverrides::new(),
+                TerminalCtrlKeys::RunnerFirst,
+                false,
+            )
+        });
+
+        // Focused terminal sends CSI 13;5u under Kitty disambiguate and LF in legacy mode,
+        // without triggering StartChat's ConfirmStartChat binding.
+        for (seq, output, expected) in [
+            (1, b"\x1b[>5u".as_slice(), b"\x1b[13;5u".as_slice()),
+            (2, b"\x1b[<u".as_slice(), b"\n".as_slice()),
+        ] {
+            terminal.test_feed(seq, output);
+            window
+                .update(cx, |view, window, cx| view.terminal_focus.focus(window, cx))
+                .unwrap();
+            cx.run_until_parked();
+            host.inputs.lock().unwrap().clear();
+            host.observed.lock().unwrap().clear();
+            cx.simulate_keystrokes(window.into(), "ctrl-enter");
+            cx.run_until_parked();
+            assert_eq!(
+                *host.inputs.lock().unwrap(),
+                [expected.to_vec()],
+                "seq={seq}"
+            );
+            assert_eq!(
+                *host.observed.lock().unwrap(),
+                [InputEvent::Key {
+                    kind: InputKind::Navigate
+                }],
+                "seq={seq}"
+            );
+            window
+                .read_with(cx, |view, _| assert_eq!(view.confirmed_start_chat, 0))
+                .unwrap();
+        }
+
+        // ToggleMaximizePane's default chord still fires while a terminal has focus.
+        let maximize_chord = keymap::platform_default("shift-cmd-enter");
+        host.inputs.lock().unwrap().clear();
+        cx.simulate_keystrokes(window.into(), &maximize_chord);
+        cx.run_until_parked();
+        window
+            .read_with(cx, |view, _| assert_eq!(view.maximizes, 1))
+            .unwrap();
+        assert!(host.inputs.lock().unwrap().is_empty());
+
+        // StartChat's ConfirmStartChat binding still fires in StartChat context.
+        let confirm_chord = keymap::platform_default("cmd-enter");
+        window
+            .update(cx, |view, window, cx| {
+                view.start_chat_focus.focus(window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        host.inputs.lock().unwrap().clear();
+        cx.simulate_keystrokes(window.into(), &confirm_chord);
+        cx.run_until_parked();
+        window
+            .read_with(cx, |view, _| assert_eq!(view.confirmed_start_chat, 1))
+            .unwrap();
+        assert!(host.inputs.lock().unwrap().is_empty());
+
+        // A user shortcut explicitly rebound to ctrl-enter follows TerminalCtrlKeys.
+        let ctrl_enter_combo =
+            keymap::combo_from_keystroke(&Keystroke::parse("ctrl-enter").unwrap()).unwrap();
+        let overrides =
+            KeymapOverrides::from([("switch-sidebar-view".into(), Some(ctrl_enter_combo))]);
+        terminal.test_feed(3, b"\x1b[>1u");
+        for mode in [
+            TerminalCtrlKeys::RunnerFirst,
+            TerminalCtrlKeys::TerminalFirst,
+        ] {
+            cx.update(|cx| keymap::install_bindings(cx, &overrides, mode, false));
+            window
+                .update(cx, |view, window, cx| view.terminal_focus.focus(window, cx))
+                .unwrap();
+            cx.run_until_parked();
+            let switches = window.read_with(cx, |view, _| view.switches).unwrap();
+            host.inputs.lock().unwrap().clear();
+            cx.simulate_keystrokes(window.into(), "ctrl-enter");
+            cx.run_until_parked();
+            window
+                .read_with(cx, |view, _| {
+                    assert_eq!(
+                        view.switches,
+                        switches + usize::from(mode == TerminalCtrlKeys::RunnerFirst)
+                    );
+                })
+                .unwrap();
+            if mode == TerminalCtrlKeys::TerminalFirst {
+                assert_eq!(*host.inputs.lock().unwrap(), [b"\x1b[13;5u".to_vec()]);
+            } else {
+                assert!(host.inputs.lock().unwrap().is_empty());
+            }
+        }
     }
 }

@@ -39,6 +39,10 @@ pub struct SpawnSpec {
     /// passes this through unchanged; PATH composition / mission-bus
     /// env vars are decided by the caller.
     pub env: BTreeMap<String, String>,
+    /// Environment variable names that must be unset in the spawned child even
+    /// when inherited from the daemon's process/registry environment or
+    /// login-shell capture.
+    pub env_remove: Vec<String>,
     /// `true` for mission sessions (which get the bundled runner CLI
     /// plus mission-bus env). `false` for direct chats (off-bus
     /// invariant — see PR #51). The runtime uses this only to log /
@@ -63,6 +67,30 @@ pub struct SpawnSpec {
     /// the right size before the first paint. `None` falls back to
     /// the runner config's `default-size`.
     pub initial_size: Option<(u16, u16)>,
+}
+
+impl SpawnSpec {
+    /// Removes `name` from `self.env` and records it in `self.env_remove` so
+    /// the spawned child also unsets any inherited process/registry value.
+    pub fn remove_env(&mut self, name: &str, fold_case: bool) {
+        self.env.retain(|existing, _| {
+            if fold_case {
+                !existing.eq_ignore_ascii_case(name)
+            } else {
+                existing != name
+            }
+        });
+        let already_listed = self.env_remove.iter().any(|existing| {
+            if fold_case {
+                existing.eq_ignore_ascii_case(name)
+            } else {
+                existing == name
+            }
+        });
+        if !already_listed {
+            self.env_remove.push(name.to_owned());
+        }
+    }
 }
 
 #[derive(Default)]
@@ -257,6 +285,9 @@ impl From<RuntimeError> for crate::error::Error {
 
 pub type RuntimeResult<T> = std::result::Result<T, RuntimeError>;
 
+/// Writes input to one process of a session, never to a later process that reuses its id.
+pub type BoundInput = Box<dyn FnMut(&[u8]) -> RuntimeResult<()> + Send>;
+
 /// The session runtime trait. Frontend operations never touch this — they
 /// go through `SessionManager`, which in turn delegates
 /// to a `dyn SessionRuntime` for the per-session PTY work.
@@ -289,6 +320,12 @@ pub trait SessionRuntime: Send + Sync {
     /// sequences. Caller is responsible for using a supported key
     /// name.
     fn send_key(&self, session: &RuntimeSession, key: &str) -> RuntimeResult<()>;
+
+    /// Input bound to the session's current process, for the manager's queued writes. A runtime
+    /// returning `None` takes them through `send_bytes`, and a bare `\r` through `send_key("Enter")`.
+    fn bind_input(&self, _session: &RuntimeSession) -> Option<BoundInput> {
+        None
+    }
 
     /// Frontend resize event. The runtime is expected to debounce
     /// internally if multiple `resize` calls land back-to-back.
@@ -389,7 +426,7 @@ impl OutputStream {
                     }
                 }
                 RuntimeOutput::TerminalEvent(event) => {
-                    let Some(state) = event.state() else { continue };
+                    let state = event.state();
                     return Ok(TestOutput::StatusTransition {
                         state,
                         source: StatusSource::Forwarder,

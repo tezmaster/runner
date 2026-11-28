@@ -1,15 +1,13 @@
-use alacritty_terminal::grid::Dimensions as _;
-use alacritty_terminal::index::{Column, Line, Point, Side};
-use alacritty_terminal::selection::SelectionType;
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::TermMode;
-use alacritty_terminal::vte::ansi::CursorShape;
+use runner_terminal::{
+    Column, CursorShape, GridPoint as Point, Line, SelectionKind as SelectionType, Side,
+    TerminalModeFlags as TermMode,
+};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::session::manager::{
-    ExitEvent, OutputEvent, SessionEvents, SessionSpawnedEvent, SessionUpdatedEvent,
+    DirectLaunch, ExitEvent, OutputEvent, SessionEvents, SessionSpawnedEvent, SessionUpdatedEvent,
 };
 
 use super::support::{TerminalBridge, TerminalSession, UserInputMode};
@@ -48,6 +46,14 @@ fn terminal_titles_persist_topics_and_ignore_directory_status_and_reset() {
     let terminal =
         TerminalSession::attach(core.clone(), row.id.clone(), 80, 24, Arc::new(|| {})).unwrap();
     assert_eq!(terminal.title(), "Previous topic");
+    assert_eq!(
+        session::get_row(&conn, &row.id)
+            .unwrap()
+            .unwrap()
+            .title
+            .as_deref(),
+        Some("Manual name")
+    );
     for (seq, data, expected, writes) in [
         (1, "\x1b[22;0t\x1b]0;⠋ Cars\x07", "Cars", 1),
         (2, "\x1b]0;⠙ Cars\x1b\\\x1b]2;Cars\x07", "Cars", 1),
@@ -81,7 +87,7 @@ fn terminal_titles_persist_topics_and_ignore_directory_status_and_reset() {
             stored.live_title.as_deref(),
             (!expected.is_empty()).then_some(expected)
         );
-        assert_eq!(stored.title.as_deref(), Some("Manual name"));
+        assert_eq!(stored.title, None);
         let count: usize = conn
             .query_row("SELECT COUNT(*) FROM title_writes", [], |row| row.get(0))
             .unwrap();
@@ -97,6 +103,126 @@ fn terminal_titles_persist_topics_and_ignore_directory_status_and_reset() {
     assert_eq!(detail.live_title.as_deref(), Some("Last topic"));
     let reopened = TerminalSession::attach(core, row.id, 80, 24, Arc::new(|| {})).unwrap();
     assert_eq!(reopened.title(), "Last topic");
+}
+
+#[test]
+fn replayed_or_progress_titles_keep_the_runner_name_until_a_new_title_arrives() {
+    use crate::repo::session::{self, SessionRowDb};
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    let conn = core.db.get().unwrap();
+    for (id, runtime, cwd, steps) in [
+        (
+            "pi-fork",
+            "pi",
+            "/repos/runner",
+            [
+                ("\x1b]0;π - Cars - runner\x07", "Cars", true),
+                ("\x1b]0;π - Cars - runner\x07", "Cars", true),
+                ("\x1b]0;π - Trucks - runner\x07", "Trucks", false),
+            ],
+        ),
+        (
+            "codex-progress",
+            "codex",
+            "/Users/jason/repos/yicheng47",
+            [
+                ("\x1b]0;⠙ renaming... ⠙ | yicheng47\x07", "Cars", true),
+                ("\x1b]0;Cars | yicheng47\x07", "Cars", true),
+                ("\x1b]0;Trucks | yicheng47\x07", "Trucks", false),
+            ],
+        ),
+    ] {
+        let mut row = SessionRowDb::new_running(id.into());
+        row.agent_runtime = Some(runtime.into());
+        row.agent_command = Some(runtime.into());
+        row.cwd = Some(cwd.into());
+        row.title = Some("Cars (fork)".into());
+        row.live_title = Some("Cars".into());
+        session::insert(&conn, &row).unwrap();
+        let terminal =
+            TerminalSession::attach(core.clone(), row.id.clone(), 80, 24, Arc::new(|| {})).unwrap();
+        for (seq, (data, live, named)) in steps.into_iter().enumerate() {
+            terminal.feed_output(&output(seq as u64 + 1, data)).unwrap();
+            flush_terminal_events(&terminal);
+            assert_eq!(terminal.title(), live, "{id} {data:?}");
+            let stored = session::get_row(&conn, &row.id).unwrap().unwrap();
+            assert_eq!(stored.live_title.as_deref(), Some(live), "{id} {data:?}");
+            assert_eq!(
+                stored.title.as_deref(),
+                named.then_some("Cars (fork)"),
+                "{id} {data:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn pi_terminal_titles_ignore_subprocess_osc_and_persist_branded_topics() {
+    use crate::repo::session::{self, SessionRowDb};
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    let conn = core.db.get().unwrap();
+    let mut row = SessionRowDb::new_running("replay-race".into());
+    row.agent_runtime = Some("pi".into());
+    row.agent_command = Some("pi".into());
+    row.cwd = Some(r"C:\Users\jason\runner".into());
+    session::insert(&conn, &row).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE title_writes (title TEXT);
+            CREATE TRIGGER record_title AFTER UPDATE OF live_title ON sessions
+            BEGIN INSERT INTO title_writes VALUES (NEW.live_title); END;",
+    )
+    .unwrap();
+    let terminal =
+        TerminalSession::attach(core.clone(), row.id.clone(), 80, 24, Arc::new(|| {})).unwrap();
+    assert_eq!(terminal.title(), "");
+
+    for (seq, data, expected, writes) in [
+        (1, "\x1b]0;npm view pi-hashline-edit-pro version\x07", "", 0),
+        (
+            2,
+            "\x1b]2;C:\\Windows\\system32\\cmd.exe - npm view pi-hashline-edit-pro version\x07",
+            "",
+            0,
+        ),
+        (3, "\x1b]0;π - runner\x07", "", 0),
+        (
+            4,
+            "\x1b]0;π - Fix login bug - runner\x07",
+            "Fix login bug",
+            1,
+        ),
+        (
+            5,
+            "\x1b]0;npm view pi-hashline-edit-pro version\x07",
+            "Fix login bug",
+            1,
+        ),
+        (6, "\x1b]0;π - runner\x07", "Fix login bug", 1),
+        (
+            7,
+            "\x1b]2;pi - Renamed topic - runner\x1b\\",
+            "Renamed topic",
+            2,
+        ),
+    ] {
+        terminal.feed_output(&output(seq, data)).unwrap();
+        flush_terminal_events(&terminal);
+        assert_eq!(terminal.title(), expected);
+        let stored = session::get_row(&conn, &row.id).unwrap().unwrap();
+        assert_eq!(
+            stored.live_title.as_deref(),
+            (!expected.is_empty()).then_some(expected)
+        );
+        let count: usize = conn
+            .query_row("SELECT COUNT(*) FROM title_writes", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, writes);
+    }
+
+    let reopened = TerminalSession::attach(core, row.id, 80, 24, Arc::new(|| {})).unwrap();
+    assert_eq!(reopened.title(), "Renamed topic");
 }
 
 #[test]
@@ -160,7 +286,7 @@ fn test_core_with_runtime(root: &std::path::Path, runtime: Arc<dyn SessionRuntim
     let windows = Arc::new(crate::windows::WindowRegistry::new());
     windows.register("main");
     let runtime_shell_env = Arc::new(std::sync::RwLock::new(
-        crate::shell_path::LoginShellEnv::default(),
+        crate::test_support::isolated_shell_env(None),
     ));
     let runtime_discovery = Arc::new(std::sync::RwLock::new(
         crate::shell_path::DiscoveryState::startup(None, None),
@@ -177,7 +303,10 @@ fn test_core_with_runtime(root: &std::path::Path, runtime: Arc<dyn SessionRuntim
         runtime_shell_env,
         runtime_discovery,
         usage: Arc::new(crate::usage::UsageService::default()),
-        claude_accounts: Arc::new(crate::claude_accounts::AccountService::without_authentication()),
+        telemetry: Arc::new(crate::telemetry::TelemetryService::without_network()),
+        claude_accounts: Arc::new(
+            crate::runtimes::claude_code::accounts::AccountService::without_authentication(),
+        ),
         buses: crate::event_bus::BusRegistry::new(),
         routers: crate::router::RouterRegistry::new(),
         mission_roster_locks: Default::default(),
@@ -254,12 +383,7 @@ fn terminal_url_detection_follows_soft_wraps_but_not_hard_line_breaks() {
     assert_eq!(wrapped.start, Point::new(Line(0), Column(2)));
     assert_eq!(wrapped.end, Point::new(Line(1), Column(11)));
 
-    {
-        let mut term = terminal.term.lock();
-        term.grid_mut()[Line(0)][Column(13)]
-            .flags
-            .remove(Flags::WRAPLINE);
-    }
+    terminal.test_set_wrapline(Point::new(Line(0), Column(13)), false);
     assert_eq!(
         terminal
             .link_at(Point::new(Line(0), Column(3)))
@@ -641,17 +765,15 @@ fn osc52_writes_are_emitted_as_session_clipboard_events() {
         .sessions
         .spawn_direct(
             &role,
-            None,
-            None,
-            None,
-            None,
-            Some(temp.path().to_str().unwrap()),
-            Some(80),
-            Some(24),
+            DirectLaunch {
+                cwd: Some(temp.path().to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
             &core.app_data_dir,
             Arc::clone(&core.db),
             Arc::new(core.session_events()),
-            None,
         )
         .unwrap();
     let mut events = core.events.subscribe();
@@ -782,17 +904,15 @@ fn hidden_terminal_answers_each_query_once() {
             .sessions
             .spawn_direct(
                 &role,
-                None,
-                None,
-                None,
-                None,
-                Some(temp.path().to_str().unwrap()),
-                Some(80),
-                Some(24),
+                DirectLaunch {
+                    cwd: Some(temp.path().to_str().unwrap().into()),
+                    cols: Some(80),
+                    rows: Some(24),
+                    ..Default::default()
+                },
                 &core.app_data_dir,
                 Arc::clone(&core.db),
                 Arc::new(core.session_events()),
-                None,
             )
             .unwrap();
         assert!(bridge.session(&spawned.id).is_some());
@@ -881,17 +1001,15 @@ fn keys_follow_the_apps_kitty_keyboard_mode() {
         .sessions
         .spawn_direct(
             &role,
-            None,
-            None,
-            None,
-            None,
-            Some(temp.path().to_str().unwrap()),
-            Some(80),
-            Some(24),
+            DirectLaunch {
+                cwd: Some(temp.path().to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
             &core.app_data_dir,
             Arc::clone(&core.db),
             Arc::new(core.session_events()),
-            None,
         )
         .unwrap();
     let session = bridge.session(&spawned.id).unwrap();
@@ -1044,17 +1162,15 @@ fn a_subscribed_tui_learns_of_a_scheme_flip() {
         .sessions
         .spawn_direct(
             &role,
-            None,
-            None,
-            None,
-            None,
-            Some(temp.path().to_str().unwrap()),
-            Some(80),
-            Some(24),
+            DirectLaunch {
+                cwd: Some(temp.path().to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
             &core.app_data_dir,
             Arc::clone(&core.db),
             Arc::new(core.session_events()),
-            None,
         )
         .unwrap();
     assert!(bridge.session(&spawned.id).is_some());
@@ -1138,10 +1254,7 @@ fn registry_creates_on_first_output_and_survives_view_drop() {
 
     events.output(&output(2, "second-marker"));
     let reopened = bridge.session("replay-race").unwrap();
-    let rendered = {
-        let term = reopened.term.lock();
-        visible_lines(&*term).join("\n")
-    };
+    let rendered = reopened.visible_lines().join("\n");
     assert!(rendered.contains("first-markersecond-marker"));
 }
 
@@ -1237,7 +1350,7 @@ fn registry_replaces_terminal_on_respawn_and_resets_first_paint() {
     assert_eq!(activity.last_seq, 2);
     assert_eq!(activity.tui_ready_seq, 2);
     assert_eq!(activity.first_paint_seq, 2);
-    let rendered = visible_lines(&*fresh.term.lock()).join("\n");
+    let rendered = fresh.visible_lines().join("\n");
     assert!(rendered.contains("new-child"));
     assert!(!rendered.contains("old-child"));
 }
@@ -1310,9 +1423,11 @@ fn terminal_configuration_applies_scrollback_and_cursor_shape() {
         .feed_output(&output(1, &"configured line\r\n".repeat(20)))
         .unwrap();
 
-    let term = terminal.term.lock();
-    assert_eq!(term.history_size(), 3);
-    assert_eq!(term.renderable_content().cursor.shape, CursorShape::Beam);
+    terminal.with_screen(|screen| {
+        let view = screen.view();
+        assert_eq!(view.history_size(), 3);
+        assert_eq!(view.cursor().shape, CursorShape::Beam);
+    });
 }
 
 #[test]
@@ -1348,21 +1463,10 @@ fn terminal_selection_matches_xterm_words_wraps_and_line_copy() {
     .unwrap();
     terminal.configure(100, CursorShape::Block, true);
     assert!(terminal.cell_is_whitespace(Point::new(Line(100), Column(100))));
-    {
-        let mut term = terminal.term.lock();
-        for (column, character) in "foo/bar,".chars().enumerate() {
-            term.grid_mut()[Line(0)][Column(column)].c = character;
-        }
-        for (column, character) in "abcdefgh".chars().enumerate() {
-            term.grid_mut()[Line(1)][Column(column)].c = character;
-        }
-        term.grid_mut()[Line(1)][Column(7)]
-            .flags
-            .insert(Flags::WRAPLINE);
-        for (column, character) in "ijk".chars().enumerate() {
-            term.grid_mut()[Line(2)][Column(column)].c = character;
-        }
-    }
+    terminal.test_set_row_text(Line(0), "foo/bar,");
+    terminal.test_set_row_text(Line(1), "abcdefgh");
+    terminal.test_set_wrapline(Point::new(Line(1), Column(7)), true);
+    terminal.test_set_row_text(Line(2), "ijk");
 
     terminal.start_selection(
         SelectionType::Semantic,
@@ -1494,7 +1598,7 @@ fn bytes_output(seq: u64, bytes: &[u8]) -> OutputEvent {
 }
 
 fn screen(terminal: &TerminalSession) -> Vec<String> {
-    visible_lines(&*terminal.term.lock())
+    terminal.visible_lines()
 }
 
 fn sync_deadline(terminal: &TerminalSession) -> Option<Instant> {
@@ -1538,12 +1642,12 @@ fn a_synchronized_update_without_its_end_marker_flushes_at_its_deadline() {
 
     assert!(wait_until(Duration::from_secs(2), || screen(&terminal)[0] == "redrawn"));
     assert!(Instant::now() >= deadline);
-    {
-        let term = terminal.term.lock();
-        assert_eq!(visible_lines(&*term)[..2], ["redrawn", ">"]);
-        assert!(term.mode().contains(TermMode::SHOW_CURSOR));
-        assert_eq!(term.grid().cursor.point, Point::new(Line(1), Column(2)));
-    }
+    terminal.with_screen(|screen| {
+        let view = screen.view();
+        assert_eq!(view.visible_lines()[..2], ["redrawn", ">"]);
+        assert!(view.mode().contains(TermMode::SHOW_CURSOR));
+        assert_eq!(view.raw_cursor_point(), Point::new(Line(1), Column(2)));
+    });
     assert_eq!(sync_deadline(&terminal), None);
 
     terminal.feed_output(&output(3, "\x1b[?2026l")).unwrap();
@@ -1625,7 +1729,7 @@ fn a_flush_scheduled_for_a_dropped_session_does_nothing() {
     let terminal = populated_terminal(test_core(temp.path()));
     terminal.feed_output(&output(2, HELD_REDRAW)).unwrap();
     let deadline = sync_deadline(&terminal).expect("the redraw is held");
-    let term = Arc::clone(&terminal.term);
+    let observer = terminal.test_grid_observer();
     let session = Arc::downgrade(&terminal);
 
     drop(terminal);
@@ -1635,10 +1739,7 @@ fn a_flush_scheduled_for_a_dropped_session_does_nothing() {
     std::thread::sleep(
         deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(100),
     );
-    assert_eq!(
-        visible_lines(&*term.lock())[..2],
-        ["old prompt", "old output"]
-    );
+    assert_eq!(observer.visible_lines()[..2], ["old prompt", "old output"]);
 }
 
 #[test]
@@ -1698,17 +1799,15 @@ fn da1_has_one_reply_with_zero_one_and_two_mirrors() {
             .sessions
             .spawn_direct(
                 &role,
-                None,
-                None,
-                None,
-                None,
-                Some(temp.path().to_str().unwrap()),
-                Some(80),
-                Some(24),
+                DirectLaunch {
+                    cwd: Some(temp.path().to_str().unwrap().into()),
+                    cols: Some(80),
+                    rows: Some(24),
+                    ..Default::default()
+                },
                 &core.app_data_dir,
                 Arc::clone(&core.db),
                 Arc::new(core.session_events()),
-                None,
             )
             .unwrap();
         let client = crate::daemon::InProcessTransport::client(core.clone());
@@ -1807,13 +1906,9 @@ fn attach_and_output_share_the_sequence_parse_lock() {
         let mut attachment = crate::daemon::InProcessTransport::client(core.clone())
             .attach("frames")
             .unwrap();
-        let mut restored = runner_terminal::replay::replay_bytes(
-            attachment.snapshot.cols,
-            attachment.snapshot.rows,
-            &attachment.snapshot.bytes,
-        );
-        let mut parser: alacritty_terminal::vte::ansi::Processor =
-            alacritty_terminal::vte::ansi::Processor::new();
+        let mut restored =
+            runner_terminal::replay::new_term(attachment.snapshot.cols, attachment.snapshot.rows);
+        restored.advance(&attachment.snapshot.bytes);
         let mut seq = attachment.snapshot.seq;
         writer.join().unwrap();
         while seq < 32 {
@@ -1823,21 +1918,21 @@ fn attach_and_output_share_the_sequence_parse_lock() {
             };
             assert_eq!(next, seq + 1);
             seq = next;
-            parser.advance(&mut restored, &bytes);
+            restored.advance(&bytes);
         }
         let model = core.sessions.terminal_model("frames").unwrap();
-        let original = model.term.lock();
-        assert_eq!(restored.history_size(), original.history_size());
-        assert_eq!(restored.grid().cursor, original.grid().cursor);
-        for line in -(original.history_size() as i32)..original.screen_lines() as i32 {
-            for column in 0..original.columns() {
-                assert_eq!(
-                    restored.grid()[Line(line)][Column(column)],
-                    original.grid()[Line(line)][Column(column)]
-                );
-            }
-        }
-        assert_eq!(restored.mode(), original.mode());
+        let original = model.with_screen(|screen| screen.snapshot_state());
+        let restored_state = restored.snapshot_state();
+        assert_eq!(
+            restored_state.active_grid.history_size,
+            original.active_grid.history_size
+        );
+        assert_eq!(
+            restored_state.active_grid.cursor,
+            original.active_grid.cursor
+        );
+        assert_eq!(restored_state.active_grid.rows, original.active_grid.rows);
+        assert_eq!(restored_state.mode, original.mode);
     }
 }
 
@@ -1867,10 +1962,7 @@ fn desktop_resize_keeps_the_mirror_at_the_browser_size() {
         .output_activity()
         .last_seq
         == 2));
-    assert_eq!(
-        visible_lines(&mirror.term.lock()),
-        visible_lines(&model.term.lock())
-    );
+    assert_eq!(mirror.visible_lines(), model.visible_lines());
 
     core.sessions.release_browser("mirror-size", 1);
     assert!(wait_until(Duration::from_secs(2), || mirror
@@ -1909,10 +2001,7 @@ fn desktop_resize_updates_the_origin_mirror_in_frame_order() {
             .last_seq
             == (index as u64 + 1) * 2));
         assert_eq!(mirror.size(), (cols, rows));
-        assert_eq!(
-            visible_lines(&mirror.term.lock()),
-            visible_lines(&model.term.lock())
-        );
+        assert_eq!(mirror.visible_lines(), model.visible_lines());
     }
 }
 
@@ -1963,26 +2052,31 @@ fn mirror_attach_preserves_rep_after_cursor_and_charset_changes() {
     let client = crate::daemon::InProcessTransport::client(core.clone());
     let mirror = TerminalMirror::attach(client, "rep".into(), Arc::new(|| {})).unwrap();
     let model = core.sessions.terminal_model("rep").unwrap();
-    assert_eq!(
-        visible_lines(&mirror.term.lock()),
-        visible_lines(&model.term.lock())
-    );
+    assert_eq!(mirror.visible_lines(), model.visible_lines());
     core.sessions
         .ingest_output_chunk("rep", None, b"\x1b[3b", events.as_ref());
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let original = model.term.lock();
-        let restored = mirror.term.lock();
-        if visible_lines(&restored) == visible_lines(&original) {
-            assert_eq!(restored.grid().cursor, original.grid().cursor);
+        let matched = model.with_screen(|original| {
+            mirror.with_screen(|restored| {
+                if restored.view().visible_lines() == original.view().visible_lines() {
+                    assert_eq!(
+                        restored.snapshot_state().active_grid.cursor,
+                        original.snapshot_state().active_grid.cursor
+                    );
+                    true
+                } else {
+                    false
+                }
+            })
+        });
+        if matched {
             break;
         }
         assert!(
             Instant::now() < deadline,
             "mirror lost REP continuation state"
         );
-        drop(restored);
-        drop(original);
         std::thread::yield_now();
     }
 }
@@ -2214,17 +2308,15 @@ fn browser_input_uses_the_terminal_queue_and_the_desktop_input_observation() {
         .sessions
         .spawn_direct(
             &role,
-            None,
-            None,
-            None,
-            None,
-            Some(temp.path().to_str().unwrap()),
-            Some(80),
-            Some(24),
+            DirectLaunch {
+                cwd: Some(temp.path().to_str().unwrap().into()),
+                cols: Some(80),
+                rows: Some(24),
+                ..Default::default()
+            },
             &core.app_data_dir,
             core.db.clone(),
             Arc::new(core.session_events()),
-            None,
         )
         .unwrap();
     let (input, queued) = std::sync::mpsc::channel();
@@ -2233,7 +2325,7 @@ fn browser_input_uses_the_terminal_queue_and_the_desktop_input_observation() {
         .unwrap()
         .lock()
         .unwrap()
-        .terminal_input = Some(input);
+        .terminal_input = Some(super::TerminalInput::new(input));
     let model = core.sessions.terminal_model(&spawned.id).unwrap();
     let backend = DaemonCore(Arc::downgrade(&core));
     core.sessions
@@ -2241,17 +2333,18 @@ fn browser_input_uses_the_terminal_queue_and_the_desktop_input_observation() {
         .unwrap();
     model.publish_input(model.feed_output(1, "\x1b[2;1H❯ Try a task".as_bytes()));
     let before = model.input_reset_guard();
-    let terminal = model.term.lock();
     let (start, started) = std::sync::mpsc::channel();
     let input_core = Arc::downgrade(&core);
     let session = spawned.id.clone();
-    let input_thread = std::thread::spawn(move || {
-        start.send(()).unwrap();
-        DaemonCore(input_core).input(&session, 1, b"h").unwrap();
+    let (input_thread, premature) = model.with_screen(|_| {
+        let input_thread = std::thread::spawn(move || {
+            start.send(()).unwrap();
+            DaemonCore(input_core).input(&session, 1, b"h").unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let premature = queued.recv_timeout(Duration::from_millis(250));
+        (input_thread, premature)
     });
-    started.recv_timeout(Duration::from_secs(2)).unwrap();
-    let premature = queued.recv_timeout(Duration::from_millis(250));
-    drop(terminal);
     assert!(
         matches!(premature, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
         "input became available before its observation could read the pre-echo grid"
@@ -2340,7 +2433,7 @@ fn companion_snapshot_rep_continuation_fixtures_match_host() {
         core.sessions
             .ingest_output_chunk("rep", None, output, events.as_ref());
         let model = core.sessions.terminal_model("rep").unwrap();
-        assert_eq!(visible_lines(&model.term.lock())[0], "abcccc");
+        assert_eq!(model.visible_lines()[0], "abcccc");
     }
 }
 
@@ -2351,6 +2444,10 @@ async fn companion_next(
         loop {
             if let Some(bytes) = adapter.next(true).await.unwrap() {
                 return serde_json::from_slice(&bytes).unwrap();
+            }
+            if adapter.has_terminal_work() {
+                adapter.changed().await.unwrap();
+                continue;
             }
             tokio::task::yield_now().await;
         }
@@ -2381,17 +2478,15 @@ async fn companion_backlog_sends_final_snapshot_after_exit_for_both_queue_limits
             .sessions
             .spawn_direct(
                 &role,
-                None,
-                None,
-                None,
-                None,
-                Some(temp.path().to_str().unwrap()),
-                Some(80),
-                Some(24),
+                DirectLaunch {
+                    cwd: Some(temp.path().to_str().unwrap().into()),
+                    cols: Some(80),
+                    rows: Some(24),
+                    ..Default::default()
+                },
                 &core.app_data_dir,
                 core.db.clone(),
                 Arc::new(core.session_events()),
-                None,
             )
             .unwrap();
         let backend = Arc::new(DaemonCore(Arc::downgrade(&core)));
@@ -2550,10 +2645,8 @@ async fn companion_final_snapshot_outlives_registry_without_retaining_the_termin
         .any(|w| w == b"FINAL-MARKER"));
     assert!(source.attach().is_err(), "final state is consumed once");
     let mut term = runner_terminal::replay::new_term(20, 8);
-    let mut parser: alacritty_terminal::vte::ansi::Processor =
-        alacritty_terminal::vte::ansi::Processor::new();
-    parser.advance(&mut term, &final_attachment.snapshot.bytes);
-    assert!(term.grid().history_size() <= 2);
+    term.advance(&final_attachment.snapshot.bytes);
+    assert!(term.history_size() <= 2);
 }
 
 fn prepare_control_tab(
@@ -2925,4 +3018,238 @@ fn moving_a_pane_adopts_its_destination_without_old_tab_teardown_releasing_it() 
         );
         core.sessions.drain_terminal_workers();
     }
+}
+
+#[test]
+fn split_tab_if_free_claims_and_resizes_free_or_same_channel_panes_without_stealing() {
+    use runner_core::companion::Controller;
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    prepare_control_tab(&core, &["left", "right"], &[]);
+    core.sessions
+        .browser_resize("left", 1, "First", 90, 28, true, false, &core.db)
+        .unwrap();
+    core.sessions.release_browser_channel(1);
+    assert_eq!(
+        core.sessions.browser_controller("left", 2),
+        Controller::None
+    );
+    assert_eq!(
+        core.sessions.browser_controller("right", 2),
+        Controller::None
+    );
+
+    // Reconnecting with IfFree claims the free split tab and resizes every pane.
+    core.sessions
+        .browser_resize("left", 2, "Reconnected", 104, 31, false, false, &core.db)
+        .unwrap();
+    core.sessions
+        .browser_resize("right", 2, "Reconnected", 72, 39, false, false, &core.db)
+        .unwrap();
+    assert_eq!(core.sessions.browser_controller("left", 2), Controller::You);
+    assert_eq!(
+        core.sessions.browser_controller("right", 2),
+        Controller::You
+    );
+    assert_eq!(
+        core.sessions.terminal_model("left").unwrap().size(),
+        (104, 31)
+    );
+    assert_eq!(
+        core.sessions.terminal_model("right").unwrap().size(),
+        (72, 39)
+    );
+
+    // If one pane is None while a sibling is already owned by this same channel, IfFree claims it
+    // instead of leaving it uncontrolled, while another channel or Desktop is never stolen from.
+    core.sessions.release_browser("right", 2);
+    assert_eq!(
+        core.sessions.browser_controller("right", 2),
+        Controller::None
+    );
+    core.sessions
+        .browser_resize("right", 3, "Other", 60, 20, false, false, &core.db)
+        .unwrap();
+    assert_eq!(
+        core.sessions.browser_controller("right", 2),
+        Controller::None
+    );
+    assert_eq!(core.sessions.browser_controller("left", 2), Controller::You);
+
+    core.sessions
+        .browser_resize("right", 2, "Reconnected", 76, 41, false, false, &core.db)
+        .unwrap();
+    assert_eq!(
+        core.sessions.browser_controller("right", 2),
+        Controller::You
+    );
+    assert_eq!(
+        core.sessions.terminal_model("right").unwrap().size(),
+        (76, 41)
+    );
+
+    core.sessions
+        .take_back_terminal("left", 110, 42, &core.db)
+        .unwrap();
+    core.sessions
+        .browser_resize("right", 2, "Reconnected", 60, 20, false, false, &core.db)
+        .unwrap();
+    assert_eq!(
+        core.sessions.browser_controller("left", 2),
+        Controller::Desktop
+    );
+    assert_eq!(
+        core.sessions.browser_controller("right", 2),
+        Controller::Desktop
+    );
+
+    // Passive split growth: when channel 2 owns the tab, adding a new pane inherits channel 2 and
+    // IfFree resizes it; when Desktop owns the tab, adding a new pane inherits Desktop and IfFree
+    // preserves Desktop ownership and size.
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    let tab_id = crate::repo::node::find_for_session(&core.db.get().unwrap(), "left")
+        .unwrap()
+        .unwrap()
+        .id;
+    core.sessions
+        .prepare_unlisted_terminal("split-client-owned", (80, 24), &core.db, &events)
+        .unwrap();
+    core.sessions
+        .browser_resize("left", 2, "Reconnected", 104, 31, true, false, &core.db)
+        .unwrap();
+    crate::ops::node::node_tab_upsert(
+        &core,
+        runner_core::protocol::node::NodeTabUpsertInput {
+            id: tab_id.clone(),
+            parent_id: None,
+            name: "Split".into(),
+            layout: serde_json::json!({ "slots": ["left", "right", "split-client-owned"] })
+                .to_string(),
+        },
+    )
+    .unwrap();
+    core.sessions
+        .browser_resize(
+            "split-client-owned",
+            2,
+            "Reconnected",
+            88,
+            34,
+            false,
+            false,
+            &core.db,
+        )
+        .unwrap();
+    assert_eq!(
+        core.sessions.browser_controller("split-client-owned", 2),
+        Controller::You
+    );
+    assert_eq!(
+        core.sessions
+            .terminal_model("split-client-owned")
+            .unwrap()
+            .size(),
+        (88, 34)
+    );
+
+    core.sessions
+        .take_back_terminal("left", 112, 40, &core.db)
+        .unwrap();
+    core.sessions
+        .prepare_unlisted_terminal("split-desktop-owned", (96, 28), &core.db, &events)
+        .unwrap();
+    crate::ops::node::node_tab_upsert(
+        &core,
+        runner_core::protocol::node::NodeTabUpsertInput {
+            id: tab_id,
+            parent_id: None,
+            name: "Split".into(),
+            layout: serde_json::json!({
+                "slots": ["left", "right", "split-client-owned", "split-desktop-owned"]
+            })
+            .to_string(),
+        },
+    )
+    .unwrap();
+    core.sessions
+        .browser_resize(
+            "split-desktop-owned",
+            2,
+            "Reconnected",
+            64,
+            22,
+            false,
+            false,
+            &core.db,
+        )
+        .unwrap();
+    assert_eq!(
+        core.sessions.browser_controller("left", 2),
+        Controller::Desktop
+    );
+    assert_eq!(
+        core.sessions.browser_controller("split-desktop-owned", 2),
+        Controller::Desktop
+    );
+    assert_eq!(
+        core.sessions
+            .terminal_model("split-desktop-owned")
+            .unwrap()
+            .size(),
+        (96, 28)
+    );
+    core.sessions.drain_terminal_workers();
+}
+
+#[test]
+fn release_browser_channel_touches_only_sessions_owned_by_that_channel_1377() {
+    let temp = tempfile::tempdir().unwrap();
+    let core = test_core(temp.path());
+    let events: Arc<dyn SessionEvents> = Arc::new(core.session_events());
+    for id in ["wedged", "ch1-owned", "ch2-owned"] {
+        core.sessions
+            .prepare_unlisted_terminal(id, (80, 24), &core.db, &events)
+            .unwrap();
+    }
+    core.sessions
+        .browser_resize("ch1-owned", 1, "Phone", 80, 24, true, false, &core.db)
+        .unwrap();
+    core.sessions
+        .browser_resize("ch2-owned", 2, "Tablet", 80, 24, true, false, &core.db)
+        .unwrap();
+
+    // Hold `wedged`'s SessionState lock on another thread for the entire channel release check.
+    let wedged_state = core.sessions.session_state("wedged").unwrap();
+    let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        let _guard = wedged_state.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        let _ = unlock_rx.recv();
+    });
+    locked_rx.recv().unwrap();
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let sessions = core.sessions.clone();
+    std::thread::spawn(move || {
+        sessions.release_browser_channel(99);
+        sessions.release_browser_channel(1);
+        let _ = done_tx.send(());
+    });
+    done_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("release_browser_channel must not lock unrelated wedged SessionState");
+
+    assert_eq!(
+        core.sessions.browser_controller("ch1-owned", 1),
+        runner_core::companion::Controller::None
+    );
+    assert_eq!(
+        core.sessions.browser_controller("ch2-owned", 2),
+        runner_core::companion::Controller::You
+    );
+
+    let _ = unlock_tx.send(());
+    holder.join().unwrap();
+    core.sessions.drain_terminal_workers();
 }

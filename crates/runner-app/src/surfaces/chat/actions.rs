@@ -16,11 +16,11 @@ impl NativeRoot {
             return;
         }
         let remote = self.front_page_client(cx).is_remote();
+        if self.chat_secondary_state(session_id, cx).secondary {
+            return;
+        }
         if !remote {
-            if self.chat_secondary_state(session_id, cx).secondary {
-                return;
-            }
-            if !self.stopping_sessions.insert(session_id.to_owned()) {
+            if !self.chat_lifecycle.begin_stopping(session_id) {
                 return;
             }
             self.chat_error = None;
@@ -55,13 +55,13 @@ impl NativeRoot {
                     return;
                 };
                 if this.remote_client.ui.epoch != origin_epoch {
-                    this.stopping_sessions.remove(&target);
-                    this.chat_transitions.remove(&target);
+                    this.chat_lifecycle.end_stopping(&target);
+                    this.chat_lifecycle.clear_transition(&target);
                     cx.notify();
                     return;
                 }
-                this.stopping_sessions.remove(&target);
-                this.chat_transitions.remove(&target);
+                this.chat_lifecycle.end_stopping(&target);
+                this.chat_lifecycle.clear_transition(&target);
                 this.refresh_sessions(cx);
                 this.sync_active_chat_detail(cx);
                 match result {
@@ -145,7 +145,7 @@ impl NativeRoot {
                 })
                 && !self.session_lifecycle_disabled(&session_id, cx)
                 && (self.remote_client.is_active()
-                    || !self.chat_transitions.contains_key(&session_id));
+                    || !self.chat_lifecycle.has_transition(&session_id));
             if resumable {
                 if let Some(pane_id) = pane_ids.get(&session_id) {
                     self.resume_chat(pane_id, &session_id, window, cx);
@@ -180,11 +180,11 @@ impl NativeRoot {
             field.select_all(input_cx);
         });
         let focus = input.read(cx).focus_handle();
-        self._pane_rename_focus_subscription =
+        self.panes._rename_focus_subscription =
             Some(cx.on_focus_out(&focus, window, |this, _, window, cx| {
                 this.submit_pane_rename(window, cx)
             }));
-        self.pane_rename = Some(PaneRename {
+        self.panes.rename = Some(PaneRename {
             session_id,
             original: value,
             input,
@@ -198,8 +198,7 @@ impl NativeRoot {
     }
 
     pub(crate) fn cancel_pane_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pane_rename = None;
-        self._pane_rename_focus_subscription = None;
+        self.panes.clear_rename();
         self.focus_active_terminal(window, cx);
         cx.notify();
     }

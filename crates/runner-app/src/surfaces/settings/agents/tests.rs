@@ -81,6 +81,7 @@ fn runtime(state: RuntimeRowState) -> RuntimeExecutableStatus {
         available_version: None,
         min_version: Some("0.149.0".into()),
         below_minimum: false,
+        sign_in: Default::default(),
     }
 }
 
@@ -94,6 +95,7 @@ fn status(runtime: RuntimeExecutableStatus, checking: bool) -> RuntimeStatusResp
             using_last_known_good: false,
             last_known_good_captured_at: None,
         },
+        npm_available: true,
         runtimes: vec![runtime],
     }
 }
@@ -281,6 +283,41 @@ fn update_button_shows_only_with_a_newer_version_and_allows_running_sessions() {
             caption: Some("3 running Codex sessions keep 0.153.4 until they relaunch.".into()),
         })
     );
+
+    // Non-npm self-updatable runtimes below minimum (Antigravity 1.4.7, Grok 1.0.88,
+    // OpenCode 2.0.29) still offer Update in Settings -> Agents, while withheld
+    // OpenCode v1 (1.19.5) does not.
+    for (runtime, display_name, installed) in [
+        (Runtime::Antigravity, "Antigravity CLI", "1.4.7"),
+        (Runtime::Grok, "Grok", "1.0.88"),
+        (Runtime::OpenCode, "OpenCode v2", "2.0.29"),
+    ] {
+        let mut old = versioned(RuntimeRowState::Detected, Some(installed), None);
+        old.name = runtime;
+        old.display_name = display_name.into();
+        old.below_minimum = true;
+        assert_eq!(update_action(&old, 0), Some(UpdateAction { caption: None }));
+    }
+    let mut agy_optional = versioned(RuntimeRowState::Detected, Some("1.5.8"), Some("1.5.17"));
+    agy_optional.name = Runtime::Antigravity;
+    agy_optional.display_name = "Antigravity CLI".into();
+    agy_optional.min_version = Some("1.5.8".into());
+    agy_optional.below_minimum = false;
+    assert_eq!(
+        update_action(&agy_optional, 0),
+        Some(UpdateAction { caption: None })
+    );
+    assert_eq!(
+        version_caption(&agy_optional).as_deref(),
+        Some("1.5.8 → 1.5.17")
+    );
+    for withheld in ["1.19.5", "2.0.0-rc.1"] {
+        let mut opencode_v1 = versioned(RuntimeRowState::Detected, Some(withheld), None);
+        opencode_v1.name = Runtime::OpenCode;
+        opencode_v1.display_name = "OpenCode v2".into();
+        opencode_v1.below_minimum = true;
+        assert_eq!(update_action(&opencode_v1, 0), None);
+    }
 }
 
 #[test]
@@ -313,17 +350,39 @@ fn update_button_sits_before_the_toggle_only_while_an_update_exists() {
     let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
     assert!(window.debug_bounds("AGENT_TOGGLE_codex").is_some());
     assert!(window.debug_bounds("AGENT_UPDATE_codex").is_none());
+
+    // Antigravity shows Update both when below 1.5.8 (even without available_version)
+    // and when a newer manifest version is available.
+    for (installed, available, below_minimum) in
+        [("1.4.7", None, true), ("1.5.8", Some("1.5.17"), false)]
+    {
+        let mut cx = gpui::TestAppContext::single();
+        let mut agy = versioned(RuntimeRowState::Detected, Some(installed), available);
+        agy.name = Runtime::Antigravity;
+        agy.display_name = "Antigravity CLI".into();
+        agy.command = "agy".into();
+        agy.min_version = Some("1.5.8".into());
+        agy.below_minimum = below_minimum;
+        agy.effective_source = Some(RuntimeCommandSource::Detected);
+        let (_temp, pane) = test_pane(vec![agy], false, &mut cx);
+        let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+        assert!(
+            window.debug_bounds("AGENT_UPDATE_antigravity").is_some(),
+            "installed={installed} available={available:?} below_minimum={below_minimum}"
+        );
+    }
 }
 
 #[test]
 fn update_task_row_shows_only_caption_unless_failed_and_omits_output_buttons() {
-    use runner_core::protocol::{RuntimeUpdateState, RuntimeUpdateTask};
+    use runner_core::protocol::{RuntimeTaskKind, RuntimeUpdateState, RuntimeUpdateTask};
 
     let mut stale = versioned(RuntimeRowState::Detected, Some("0.153.4"), Some("0.155.0"));
     stale.effective_source = Some(RuntimeCommandSource::Detected);
     let make_task = |state: RuntimeUpdateState| RuntimeUpdateTask {
         id: "task-codex-1".into(),
         runtime: Runtime::Codex,
+        kind: RuntimeTaskKind::Update,
         state,
         from_version: Some("0.153.4".into()),
         to_version: Some("0.155.0".into()),
@@ -1247,6 +1306,7 @@ fn launch_card_switches_follow_the_runtime_table() {
         for option in [
             runner_core::protocol::runtime::RuntimeLaunchOption::Bypass,
             runner_core::protocol::runtime::RuntimeLaunchOption::RemotePluginCatalog,
+            runner_core::protocol::runtime::RuntimeLaunchOption::TuiWorkspace,
             runner_core::protocol::runtime::RuntimeLaunchOption::StatusHooks,
         ] {
             assert_eq!(
@@ -1501,6 +1561,9 @@ fn antigravity_launch_card_renders_bypass_switch_and_preview_note() {
         .debug_bounds("AGENT_LAUNCH_SWITCH_antigravity_RemotePluginCatalog")
         .is_none());
     assert!(window
+        .debug_bounds("AGENT_LAUNCH_SWITCH_antigravity_TuiWorkspace")
+        .is_none());
+    assert!(window
         .debug_bounds("AGENT_LAUNCH_SWITCH_antigravity_StatusHooks")
         .is_none());
     pane.read_with(&window, |pane, cx| {
@@ -1566,11 +1629,24 @@ fn custom_flags_renders_for_agents_with_and_without_switches_and_matches_copy() 
             ))
             .is_none());
         if runtime_name == Runtime::Codex {
-            let switch_bounds = window
-                .debug_bounds("AGENT_LAUNCH_SWITCH_codex_StatusHooks")
+            assert!(
+                window
+                    .debug_bounds("AGENT_LAUNCH_SWITCH_codex_StatusHooks")
+                    .is_none(),
+                "Codex must not show a Status hooks switch once OSC 7501 owns its status"
+            );
+            let catalog_bounds = window
+                .debug_bounds("AGENT_LAUNCH_SWITCH_codex_RemotePluginCatalog")
+                .unwrap();
+            let tui_workspace_bounds = window
+                .debug_bounds("AGENT_LAUNCH_SWITCH_codex_TuiWorkspace")
                 .unwrap();
             assert!(
-                row_bounds.top() > switch_bounds.bottom(),
+                tui_workspace_bounds.top() >= catalog_bounds.bottom(),
+                "TUI workspace switch should sit below Remote plugin catalog"
+            );
+            assert!(
+                row_bounds.top() > tui_workspace_bounds.bottom(),
                 "custom flags should sit below the switches"
             );
         }
@@ -2059,4 +2135,303 @@ fn custom_flags_warning_saves_keeps_normal_border_and_recomputes_on_reload() {
         })
         .unwrap();
     });
+}
+
+#[test]
+fn not_found_opencode_below_minimum_shows_detected_v1_in_presentation_and_not_installed_page() {
+    let mut row = runtime(RuntimeRowState::NotFound);
+    row.name = Runtime::OpenCode;
+    row.display_name = "OpenCode v2".into();
+    row.command = "opencode".into();
+    row.detected_path = Some("/tmp/bin/opencode".into());
+    row.installed_version = Some("1.19.5".into());
+    row.min_version = Some("2.0.0".into());
+    row.below_minimum = true;
+
+    let presentation = runtime_presentation(&row, Some(DiscoveryOutcome::Ok), None, false);
+    assert_eq!(
+        presentation.caption.as_deref(),
+        Some("OpenCode 1.19.5 was found at /tmp/bin/opencode. Runner only supports OpenCode v2 (2.0.0 or newer).")
+    );
+    assert_eq!(
+        presentation.auto_path.resolve().as_ref(),
+        "Auto — OpenCode 1.19.5 found at /tmp/bin/opencode; Runner only supports OpenCode v2 (2.0.0 or newer)"
+    );
+
+    let mut cx = gpui::TestAppContext::single();
+    let (_temp, pane) = test_pane(vec![row], false, &mut cx);
+    let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+    assert!(window.debug_bounds("AGENTS_NOT_INSTALLED_HEADER").is_some());
+    assert!(window.debug_bounds("AGENT_CARD_opencode").is_some());
+    open_test_page(pane, Runtime::OpenCode, &mut window);
+    assert!(window
+        .debug_bounds("AGENT_UNSUPPORTED_CAPTION_opencode")
+        .is_some());
+    pane.read_with(&window, |pane, cx| {
+        let placeholder = pane.overrides[&Runtime::OpenCode]
+            .read(cx)
+            .placeholder()
+            .to_string();
+        assert!(placeholder.contains("OpenCode 1.19.5"), "{placeholder}");
+        assert!(
+            placeholder.contains("OpenCode v2 (2.0.0 or newer)"),
+            "{placeholder}"
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn settings_agents_renders_open_setup_and_not_installed_install_states() {
+    use runner_core::protocol::{RuntimeTaskKind, RuntimeUpdateState, RuntimeUpdateTask};
+
+    let codex_missing = runtime(RuntimeRowState::NotFound);
+    let mut agy_missing = runtime(RuntimeRowState::NotFound);
+    agy_missing.name = Runtime::Antigravity;
+    agy_missing.display_name = "Antigravity CLI".into();
+    agy_missing.command = "agy".into();
+    agy_missing.min_version = Some("1.5.8".into());
+    let mut trae_missing = runtime(RuntimeRowState::NotFound);
+    trae_missing.name = Runtime::Trae;
+    trae_missing.display_name = "Trae".into();
+    trae_missing.command = "trae".into();
+
+    let mut cx = gpui::TestAppContext::single();
+    let (_temp, pane) = test_pane(
+        vec![
+            codex_missing.clone(),
+            agy_missing.clone(),
+            trae_missing.clone(),
+        ],
+        false,
+        &mut cx,
+    );
+    let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+    assert!(window.debug_bounds("AGENTS_OPEN_SETUP").is_some());
+    assert!(window.debug_bounds("AGENT_INSTALL_ROW_codex").is_some());
+    assert!(window.debug_bounds("AGENT_ROW_INSTALL_codex").is_some());
+    assert!(window
+        .debug_bounds("AGENT_INSTALL_ROW_antigravity")
+        .is_none());
+    assert!(window
+        .debug_bounds("AGENT_ROW_INSTALL_antigravity")
+        .is_none());
+    assert!(window.debug_bounds("AGENT_INSTALL_ROW_trae").is_none());
+    assert!(window.debug_bounds("AGENT_ROW_INSTALL_trae").is_none());
+
+    let mut cx = gpui::TestAppContext::single();
+    let (_temp, pane) = test_pane(vec![codex_missing.clone()], false, &mut cx);
+    pane.update(&mut cx, |pane, _, cx| {
+        let mut snap = status(codex_missing.clone(), false);
+        snap.npm_available = false;
+        pane.apply_status(snap, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+    assert!(window.debug_bounds("AGENT_INSTALL_ROW_codex").is_none());
+    assert!(window.debug_bounds("AGENT_ROW_INSTALL_codex").is_none());
+
+    let make_install = |state: RuntimeUpdateState| RuntimeUpdateTask {
+        id: "install-codex-1".into(),
+        runtime: Runtime::Codex,
+        kind: RuntimeTaskKind::Install,
+        state,
+        from_version: None,
+        to_version: None,
+        installed_version: None,
+        step: String::new(),
+        message: None,
+        exit_code: None,
+        running_sessions: 0,
+    };
+
+    let mut cx = gpui::TestAppContext::single();
+    let (_temp, pane) = test_pane(vec![codex_missing.clone()], false, &mut cx);
+    pane.update(&mut cx, |pane, _, cx| {
+        pane.tasks = vec![make_install(RuntimeUpdateState::Running)];
+        cx.notify();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+    assert!(window.debug_bounds("AGENT_INSTALL_ROW_codex").is_some());
+    assert!(window.debug_bounds("AGENT_TASK_CAPTION_codex").is_some());
+    assert!(window.debug_bounds("AGENT_ROW_INSTALL_codex").is_none());
+    assert!(window.debug_bounds("AGENT_INSTALL_ANSWER_codex").is_none());
+    assert!(window.debug_bounds("AGENT_TASK_RETRY_codex").is_none());
+
+    let mut cx = gpui::TestAppContext::single();
+    let (_temp, pane) = test_pane(vec![codex_missing.clone()], false, &mut cx);
+    pane.update(&mut cx, |pane, _, cx| {
+        pane.tasks = vec![make_install(RuntimeUpdateState::MayNeedInput)];
+        cx.notify();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+    assert!(window.debug_bounds("AGENT_INSTALL_ROW_codex").is_some());
+    assert!(window.debug_bounds("AGENT_TASK_CAPTION_codex").is_some());
+    assert!(window.debug_bounds("AGENT_INSTALL_ANSWER_codex").is_some());
+
+    let mut cx = gpui::TestAppContext::single();
+    let (_temp, pane) = test_pane(vec![codex_missing], false, &mut cx);
+    pane.update(&mut cx, |pane, _, cx| {
+        pane.tasks = vec![make_install(RuntimeUpdateState::Failed)];
+        cx.notify();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+    assert!(window.debug_bounds("AGENT_INSTALL_ROW_codex").is_some());
+    assert!(window.debug_bounds("AGENT_TASK_CAPTION_codex").is_some());
+    assert!(window.debug_bounds("AGENT_TASK_RETRY_codex").is_some());
+}
+
+#[test]
+fn osc7501_runtimes_hide_status_hooks_switch_while_copilot_keeps_it() {
+    for (runtime_name, expect_switch) in [
+        (Runtime::Codex, false),
+        (Runtime::ClaudeCode, false),
+        (Runtime::Pi, false),
+        (Runtime::Grok, false),
+        (Runtime::OpenCode, false),
+        (Runtime::Copilot, true),
+    ] {
+        let mut cx = gpui::TestAppContext::single();
+        let mut row = runtime(RuntimeRowState::Detected);
+        row.name = runtime_name;
+        row.display_name = runtime_name.key().into();
+        let (_temp, pane) = test_pane(vec![row], false, &mut cx);
+        pane.update(&mut cx, |pane, _, cx| {
+            pane.selected_runtime = Some(runtime_name);
+            cx.notify();
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+        assert_eq!(
+            window
+                .debug_bounds(Box::leak(
+                    format!("AGENT_LAUNCH_SWITCH_{runtime_name}_StatusHooks").into_boxed_str()
+                ))
+                .is_some(),
+            expect_switch,
+            "{runtime_name:?} StatusHooks switch visibility mismatch"
+        );
+    }
+}
+
+#[test]
+fn codex_tui_workspace_switch_toggles_preview_and_copy_in_both_locales() {
+    use runner_core::protocol::runtime::{RuntimeCommandNote, RuntimeLaunchOption};
+
+    for (locale, expected_title, expected_note) in [
+        (
+            crate::i18n::Locale::English,
+            "TUI workspace",
+            "TUI workspace off",
+        ),
+        (
+            crate::i18n::Locale::SimplifiedChinese,
+            "TUI 工作区",
+            "TUI 工作区已关闭",
+        ),
+    ] {
+        crate::i18n::testing::with_locale(locale, || {
+            assert_eq!(crate::i18n::text("ui.launch_tui_workspace"), expected_title);
+            assert_eq!(
+                super::launch::preview_note(&RuntimeCommandNote::TuiWorkspaceOff).as_ref(),
+                expected_note
+            );
+            let description = crate::i18n::text("ui.launch_tui_workspace_description");
+            assert!(!description.is_empty());
+            assert!(
+                !description.contains('⌘'),
+                "description must stay platform-neutral: {description}"
+            );
+        });
+    }
+
+    let mut cx = gpui::TestAppContext::single();
+    let (_temp, pane) = test_pane(vec![runtime(RuntimeRowState::Detected)], false, &mut cx);
+    let mut window = gpui::VisualTestContext::from_window(pane.into(), &cx);
+    open_test_page(pane, Runtime::Codex, &mut window);
+    window.run_until_parked();
+
+    let switch_row = window
+        .debug_bounds("AGENT_LAUNCH_SWITCH_codex_TuiWorkspace")
+        .expect("Codex Launch card should render TUI workspace switch");
+    pane.read_with(&window, |pane, _| {
+        for mission in [false, true] {
+            let preview = pane
+                .launch_previews
+                .get(&(Runtime::Codex, mission))
+                .expect("Codex preview should load");
+            let line = preview
+                .lines
+                .iter()
+                .find(|line| line.command.contains("-c features.tui_workspace=false"))
+                .expect("default Codex preview should show -c features.tui_workspace=false");
+            assert_eq!(line.note, RuntimeCommandNote::TuiWorkspaceOff);
+            assert_eq!(line.option, Some(RuntimeLaunchOption::TuiWorkspace));
+        }
+    })
+    .unwrap();
+
+    // Toggle TUI workspace On -> flag disappears from both Chat and Mission previews.
+    let toggle_center = gpui::point(switch_row.right() - px(36.), switch_row.center().y);
+    window.simulate_click(toggle_center, gpui::Modifiers::default());
+    window.run_until_parked();
+    pane.read_with(&window, |pane, _| {
+        let codex = pane
+            .status
+            .as_ref()
+            .unwrap()
+            .runtimes
+            .iter()
+            .find(|r| r.name == Runtime::Codex)
+            .unwrap();
+        assert!(codex.launch_options.tui_workspace);
+        for mission in [false, true] {
+            let preview = &pane.launch_previews[&(Runtime::Codex, mission)];
+            assert!(
+                preview
+                    .lines
+                    .iter()
+                    .all(|line| !line.command.contains("features.tui_workspace=false")),
+                "TUI workspace On should remove flag (mission={mission}): {:?}",
+                preview.lines
+            );
+        }
+    })
+    .unwrap();
+
+    // Toggle back Off -> flag and note return to both previews.
+    let switch_row = window
+        .debug_bounds("AGENT_LAUNCH_SWITCH_codex_TuiWorkspace")
+        .expect("TUI workspace switch should remain rendered after toggling on");
+    let toggle_center = gpui::point(switch_row.right() - px(36.), switch_row.center().y);
+    window.simulate_click(toggle_center, gpui::Modifiers::default());
+    window.run_until_parked();
+    pane.read_with(&window, |pane, _| {
+        let codex = pane
+            .status
+            .as_ref()
+            .unwrap()
+            .runtimes
+            .iter()
+            .find(|r| r.name == Runtime::Codex)
+            .unwrap();
+        assert!(!codex.launch_options.tui_workspace);
+        for mission in [false, true] {
+            let preview = &pane.launch_previews[&(Runtime::Codex, mission)];
+            assert!(preview.lines.iter().any(|line| {
+                line.command.contains("-c features.tui_workspace=false")
+                    && line.note == RuntimeCommandNote::TuiWorkspaceOff
+                    && line.option == Some(RuntimeLaunchOption::TuiWorkspace)
+            }));
+        }
+    })
+    .unwrap();
 }

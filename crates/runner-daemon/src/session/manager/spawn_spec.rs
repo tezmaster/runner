@@ -1,20 +1,44 @@
 use super::*;
 
+#[cfg(target_os = "macos")]
 const LOCALE_VARS: [&str; 3] = ["LANG", "LC_ALL", "LC_CTYPE"];
 use runner_core::protocol::{SESSION_CLI_ENV, SESSION_ID_ENV};
 
-/// Dock-launched GUI apps inherit no locale, so children run in the
+/// Dock-launched macOS GUI apps inherit no locale, so children run in the
 /// POSIX C locale and macOS clipboard tools (claude's `pbpaste`)
 /// decode UTF-8 as Mac Roman — CJK text arrives as mojibake (#461).
 /// Mirror alacritty's minimal macOS fallback: set `LC_CTYPE=UTF-8`
 /// only when no layer supplies a locale (a full `LANG` would also
 /// switch tool message languages). Children inherit the app's own
 /// process env on top of the spec, so a locale there counts too.
+///
+/// Compiled only on macOS (`#[cfg(target_os = "macos")]`): bare `UTF-8` is a
+/// macOS/BSD locale name rejected by MSYS2/Cygwin newlib (forcing Git for
+/// Windows `less` into ASCII `<XX>` escapes, #1433) and glibc on locale-free
+/// Linux environments, whereas Windows Terminal leaves POSIX locale vars unset
+/// so Git for Windows and MSYS2 default to `C.UTF-8`.
+#[cfg(target_os = "macos")]
 pub(super) fn ensure_utf8_locale(env: &mut BTreeMap<String, String>, process_has_locale: bool) {
     if process_has_locale || LOCALE_VARS.iter().any(|var| env.contains_key(*var)) {
         return;
     }
     env.insert("LC_CTYPE".into(), "UTF-8".into());
+}
+
+pub(super) fn apply_launch_env(
+    env: &mut BTreeMap<String, String>,
+    entries: &[(&str, &str)],
+    fold_case: bool,
+) {
+    for &(name, value) in entries {
+        if fold_case {
+            // Windows env names are case-insensitive; a lowercase alias in a
+            // BTreeMap sorts after the canonical uppercase key and would win
+            // when portable-pty folds keys on spawn (#1422).
+            env.retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+        }
+        env.insert(name.into(), value.into());
+    }
 }
 
 /// The environment an agent process starts from. Login-shell vars (the
@@ -23,7 +47,10 @@ pub(super) fn ensure_utf8_locale(env: &mut BTreeMap<String, String>, process_has
 /// layer on top so the user can't accidentally shadow them — PATH comes from
 /// the composed path and a role.env PATH is filtered by
 /// `launch::is_reserved_env_name` — then `extra_env`, the runtime's quiet
-/// flags (#475), and a UTF-8 locale when no layer supplies one.
+/// flags (#475), and on macOS only a `LC_CTYPE=UTF-8` fallback when no layer
+/// supplies a locale (Windows and Linux leave POSIX locale vars unset so Git
+/// for Windows/MSYS2 default to `C.UTF-8` and glibc is never handed bare
+/// `UTF-8`, #1433).
 pub(super) fn agent_env(
     shell_vars: BTreeMap<String, String>,
     role_env: &HashMap<String, String>,
@@ -31,6 +58,11 @@ pub(super) fn agent_env(
     runtime_key: &str,
 ) -> BTreeMap<String, String> {
     let mut env = shell_vars;
+    #[cfg(test)]
+    {
+        env.remove(crate::runtime_status::TEST_ISOLATE_PATH_ENV);
+        env.remove(crate::runtime_status::TEST_FALLBACK_PATH_ENV);
+    }
     for (k, v) in role_env {
         env.insert(k.clone(), v.clone());
     }
@@ -40,13 +72,18 @@ pub(super) fn agent_env(
         env.remove("RUNNER_CREW_ID");
     }
     env.extend(extra_env);
-    for &(name, value) in crate::runtimes::for_key(runtime_key).launch_env() {
-        env.insert(name.into(), value.into());
+    apply_launch_env(
+        &mut env,
+        crate::runtimes::for_key(runtime_key).launch_env(),
+        cfg!(windows),
+    );
+    #[cfg(target_os = "macos")]
+    {
+        let process_has_locale = LOCALE_VARS
+            .iter()
+            .any(|var| std::env::var_os(var).is_some());
+        ensure_utf8_locale(&mut env, process_has_locale);
     }
-    let process_has_locale = LOCALE_VARS
-        .iter()
-        .any(|var| std::env::var_os(var).is_some());
-    ensure_utf8_locale(&mut env, process_has_locale);
     env
 }
 
@@ -73,30 +110,42 @@ impl SessionManager {
         let Some(definition) = crate::runtimes::for_key(&role.runtime).catalog() else {
             return Ok(role.clone());
         };
+        let runtime_events = self
+            .runtime_events
+            .read()
+            .ok()
+            .and_then(|events| events.clone());
         let mut resolved = role.clone();
         if role.command == definition.command {
-            resolved.command = crate::runtime_status::effective_runtime_command(
+            resolved.command = crate::runtime_status::effective_runtime_command_with_events(
                 definition.name,
                 pool,
                 &self.shell_env,
                 &self.discovery_state,
+                runtime_events.as_ref(),
             )?
             .command;
         }
-        let discovery = self
-            .discovery_state
-            .read()
-            .map_err(|_| Error::msg("runtime discovery lock poisoned"))?;
-        let installed = discovery
-            .versions
-            .installed(definition.name, &resolved.command);
-        if crate::runtime_status::versions::below_minimum(installed, definition.min_version) {
-            return Err(runner_core::protocol::runtime::RuntimeVersionGate {
-                runtime: definition.name,
-                installed_version: installed.unwrap().into(),
-                min_version: definition.min_version.unwrap().into(),
+        if let Some(min_version) = definition.min_version {
+            if let Some(installed) = crate::runtime_status::versions::ensure_probed(
+                definition.name,
+                &resolved.command,
+                &self.shell_env,
+                &self.discovery_state,
+                runtime_events.as_ref(),
+            ) {
+                if crate::runtime_status::versions::below_minimum(
+                    Some(installed.as_str()),
+                    Some(min_version),
+                ) {
+                    return Err(runner_core::protocol::runtime::RuntimeVersionGate {
+                        runtime: definition.name,
+                        installed_version: installed,
+                        min_version: min_version.into(),
+                    }
+                    .into());
+                }
             }
-            .into());
         }
         Ok(resolved)
     }
@@ -174,6 +223,7 @@ impl SessionManager {
             command: role.command.clone(),
             args: role.args.clone(),
             env,
+            env_remove: Vec::new(),
             mission,
             shim_dir,
             bundled_bin_dir,
@@ -206,6 +256,7 @@ impl SessionManager {
             command,
             args,
             env: agent_env(shell_env.vars, &HashMap::new(), BTreeMap::new(), ""),
+            env_remove: Vec::new(),
             mission: false,
             shim_dir: None,
             bundled_bin_dir: None,
@@ -245,7 +296,10 @@ impl SessionManager {
         let effective_role = crate::runtimes::apply_launch_options(role, spec.mission, &options);
         let role = &effective_role;
         spec.args.clone_from(&role.args);
-        if !spec.mission && !options.status_hooks {
+        let supports_status_hooks = Runtime::parse(&role.runtime).is_some_and(|runtime| {
+            runner_core::protocol::runtime::RuntimeLaunchOption::StatusHooks.supported(runtime)
+        });
+        if !spec.mission && supports_status_hooks && !options.status_hooks {
             spec.env
                 .insert(crate::runtimes::STATUS_HOOKS_ENV.into(), "false".into());
         }
@@ -319,6 +373,7 @@ impl SessionManager {
                 model: role.model.as_deref(),
                 effort: role.effort.as_deref(),
                 codex_speed: role.codex_speed,
+                codex_tui_workspace: options.tui_workspace,
                 system_prompt: None,
                 first_turn,
             }));
@@ -340,6 +395,7 @@ impl SessionManager {
                 model: role.model.as_deref(),
                 effort: role.effort.as_deref(),
                 codex_speed: role.codex_speed,
+                codex_tui_workspace: options.tui_workspace,
                 system_prompt: system_prompt_path
                     .map(|path| path.to_string_lossy())
                     .as_deref(),
@@ -571,7 +627,10 @@ pub(crate) fn compose_preview_args(
         updated_at: Utc::now(),
     };
     let role = crate::runtimes::apply_launch_options(&role, mission, options);
-    if !mission && !options.status_hooks {
+    if !mission
+        && runner_core::protocol::runtime::RuntimeLaunchOption::StatusHooks.supported(runtime)
+        && !options.status_hooks
+    {
         env.insert(crate::runtimes::STATUS_HOOKS_ENV.into(), "false".into());
     }
     if !options.remote_plugin_catalog {
@@ -602,6 +661,7 @@ pub(crate) fn compose_preview_args(
         model: role.model.as_deref(),
         effort: role.effort.as_deref(),
         codex_speed,
+        codex_tui_workspace: options.tui_workspace,
         system_prompt,
         first_turn: Some(first_turn),
     };
@@ -735,6 +795,10 @@ fn command_lines(
             note = Note::CatalogOff;
             option = Some(OptionKey::RemotePluginCatalog);
         }
+        if code.contains("features.tui_workspace=false") {
+            note = Note::TuiWorkspaceOff;
+            option = Some(OptionKey::TuiWorkspace);
+        }
         if [
             "--ask-for-approval",
             "--sandbox",
@@ -774,22 +838,12 @@ fn command_lines(
             }
             note = if mission {
                 Note::AlwaysInMissions
-            } else if options.status_hooks && options.bypass {
-                Note::HooksBypass
             } else if options.bypass {
                 Note::IdentityBypass
-            } else if options.status_hooks {
-                Note::StatusHooks
             } else {
                 Note::Identity
             };
-            option = if mission {
-                None
-            } else if options.status_hooks {
-                Some(OptionKey::StatusHooks)
-            } else {
-                options.bypass.then_some(OptionKey::Bypass)
-            };
+            option = (!mission && options.bypass).then_some(OptionKey::Bypass);
         }
         if code.contains("hooks.")
             || code.contains("mcp_servers.runner_hooks")
@@ -800,7 +854,14 @@ fn command_lines(
             i += count;
             continue;
         }
-        if arg == "-e" || arg == "--plugin-dir" {
+        if arg == "-e" {
+            note = if mission {
+                Note::AlwaysInMissions
+            } else {
+                Note::Identity
+            };
+            option = None;
+        } else if arg == "--plugin-dir" {
             note = if mission {
                 Note::AlwaysInMissions
             } else if options.status_hooks {
@@ -834,14 +895,8 @@ fn command_lines(
             .iter()
             .filter(|line| line.starts_with("-c hooks."))
             .count();
-        let note = if mission {
-            Note::AlwaysInMissions
-        } else if options.status_hooks {
-            Note::StatusHooks
-        } else {
-            Note::Identity
-        };
-        let option = (!mission && options.status_hooks).then_some(OptionKey::StatusHooks);
+        let note = Note::Identity;
+        let option = None;
         let hook_lines = [
             RuntimeCommandLine {
                 command: "  --enable hooks --dangerously-bypass-hook-trust".into(),
@@ -882,6 +937,7 @@ mod launch_preview_tests {
         let options = RuntimeLaunchOptions {
             bypass: true,
             remote_plugin_catalog: false,
+            tui_workspace: false,
             status_hooks: false,
             custom_flags: String::new(),
         };
@@ -905,10 +961,48 @@ mod launch_preview_tests {
             "--model <model>",
             "model_reasoning_effort=<effort>",
             "features.remote_plugin=false",
+            "features.tui_workspace=false",
             "hooks.<event>=[…] × 2",
             "<first message>",
         ] {
             assert!(text.contains(value), "{value}: {text}");
+        }
+        let tui_workspace_line = preview
+            .lines
+            .iter()
+            .find(|line| line.command.contains("features.tui_workspace=false"))
+            .expect("Codex preview should include -c features.tui_workspace=false when off");
+        assert_eq!(
+            tui_workspace_line.note,
+            runner_core::protocol::runtime::RuntimeCommandNote::TuiWorkspaceOff
+        );
+        assert_eq!(
+            tui_workspace_line.option,
+            Some(runner_core::protocol::runtime::RuntimeLaunchOption::TuiWorkspace)
+        );
+        for mission_flag in [false, true] {
+            let enabled_preview = core.sessions.command_preview(
+                Runtime::Codex,
+                "codex",
+                mission_flag,
+                &RuntimeLaunchOptions {
+                    tui_workspace: true,
+                    ..Default::default()
+                },
+                root.path(),
+                BTreeMap::new(),
+            );
+            assert!(
+                enabled_preview.lines.iter().all(|line| !line
+                    .command
+                    .contains("features.tui_workspace=false")
+                    && line.note
+                        != runner_core::protocol::runtime::RuntimeCommandNote::TuiWorkspaceOff
+                    && line.option
+                        != Some(runner_core::protocol::runtime::RuntimeLaunchOption::TuiWorkspace)),
+                "turning TUI workspace on should omit the flag (mission={mission_flag}): {:?}",
+                enabled_preview.lines
+            );
         }
         let mission = core.sessions.command_preview(
             Runtime::Codex,
@@ -954,6 +1048,7 @@ mod launch_preview_tests {
             model: Some("<model>"),
             effort: Some("<effort>"),
             codex_speed: None,
+            codex_tui_workspace: false,
             system_prompt: None,
             first_turn: Some("<first message>"),
         };
@@ -1041,7 +1136,7 @@ mod launch_preview_tests {
 
     #[test]
     fn antigravity_preview_shows_title_hook_settings_without_disturbing_claude() {
-        use runner_core::protocol::runtime::{RuntimeCommandNote, RuntimeLaunchOption};
+        use runner_core::protocol::runtime::RuntimeCommandNote;
 
         let core = crate::test_support::test_core();
         let root = tempfile::tempdir().unwrap();
@@ -1090,6 +1185,7 @@ mod launch_preview_tests {
             &RuntimeLaunchOptions {
                 bypass: false,
                 remote_plugin_catalog: true,
+                tui_workspace: false,
                 status_hooks: true,
                 custom_flags: String::new(),
             },
@@ -1102,11 +1198,8 @@ mod launch_preview_tests {
             .find(|line| line.command.trim_start().starts_with("--settings "))
             .expect("Claude Code preview should show --settings");
         assert!(claude_settings.command.contains("\"tui\":\"fullscreen\""));
-        assert_eq!(claude_settings.note, RuntimeCommandNote::StatusHooks);
-        assert_eq!(
-            claude_settings.option,
-            Some(RuntimeLaunchOption::StatusHooks)
-        );
+        assert_eq!(claude_settings.note, RuntimeCommandNote::Identity);
+        assert_eq!(claude_settings.option, None);
     }
 
     #[test]
@@ -1289,6 +1382,199 @@ mod launch_preview_tests {
                 assert!(flag_pos + 1 < role_pos);
                 if fork_plan.prepend && !fork_plan.args.is_empty() {
                     assert_eq!(flag_pos, fork_plan.args.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn codex_preview_shows_identity_hooks_without_status_hooks_option_and_ignores_legacy_flag() {
+        use runner_core::protocol::runtime::{RuntimeCommandNote, RuntimeLaunchOption};
+
+        let core = crate::test_support::test_core();
+        let root = tempfile::tempdir().unwrap();
+        // Legacy DB row with status_hooks=false must neither disable Codex's identity hooks
+        // nor emit STATUS_HOOKS_ENV=false on spawn specs.
+        crate::db::set_runtime_launch_option(
+            &core.db,
+            Runtime::Codex,
+            RuntimeLaunchOption::StatusHooks,
+            false,
+        )
+        .unwrap();
+
+        for mission in [false, true] {
+            let preview = core.sessions.command_preview(
+                Runtime::Codex,
+                "codex",
+                mission,
+                &RuntimeLaunchOptions {
+                    bypass: false,
+                    remote_plugin_catalog: true,
+                    tui_workspace: false,
+                    status_hooks: false,
+                    custom_flags: String::new(),
+                },
+                root.path(),
+                BTreeMap::new(),
+            );
+            assert!(
+                preview
+                    .lines
+                    .iter()
+                    .all(|line| line.option != Some(RuntimeLaunchOption::StatusHooks)
+                        && line.note != RuntimeCommandNote::StatusHooks),
+                "Codex preview must not expose a StatusHooks option or note: {:?}",
+                preview.lines
+            );
+            let identity_hook_line = preview
+                .lines
+                .iter()
+                .find(|line| line.command.contains("hooks.<event>=[…] × 2"))
+                .expect("Codex preview should collapse its 2 identity hooks");
+            assert_eq!(identity_hook_line.note, RuntimeCommandNote::Identity);
+            assert_eq!(identity_hook_line.option, None);
+
+            let role = Role {
+                id: "codex-role".into(),
+                handle: "coder".into(),
+                display_name: "Coder".into(),
+                runtime: Runtime::Codex.key().into(),
+                command: "codex".into(),
+                args: Vec::new(),
+                working_dir: None,
+                system_prompt: None,
+                env: HashMap::new(),
+                model: None,
+                effort: None,
+                codex_speed: None,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            };
+            let mut spec = crate::session::runtime::SpawnSpec {
+                session_id: "00000000-0000-0000-0000-000000000042".into(),
+                mission,
+                command: role.command.clone(),
+                args: Vec::new(),
+                agent_runtime: Some(Runtime::Codex),
+                ..Default::default()
+            };
+            let adapter = crate::runtimes::adapter(Runtime::Codex);
+            let plan = adapter.resume_plan(None);
+            core.sessions.apply_runtime_args(
+                &mut spec,
+                &role,
+                &plan,
+                root.path(),
+                None,
+                None,
+                None,
+                Some(&core.db),
+            );
+            assert!(
+                !spec
+                    .env
+                    .contains_key(crate::runtimes::STATUS_HOOKS_ENV),
+                "legacy codex status_hooks=false DB setting must not suppress Codex identity/transcript watcher"
+            );
+            let hooks: Vec<&String> = spec
+                .args
+                .iter()
+                .filter(|arg| arg.starts_with("hooks."))
+                .collect();
+            assert_eq!(hooks.len(), 2, "{hooks:?}");
+            assert!(hooks[0].starts_with("hooks.SessionStart="));
+            assert!(hooks[1].starts_with("hooks.UserPromptSubmit="));
+        }
+
+        // Claude Code and pi likewise drop the StatusHooks option, show identity hooks
+        // only, and ignore legacy status_hooks=false rows.
+        for (runtime, command) in [(Runtime::ClaudeCode, "claude"), (Runtime::Pi, "pi")] {
+            crate::db::set_runtime_launch_option(
+                &core.db,
+                runtime,
+                RuntimeLaunchOption::StatusHooks,
+                false,
+            )
+            .unwrap();
+            for mission in [false, true] {
+                let preview = core.sessions.command_preview(
+                    runtime,
+                    command,
+                    mission,
+                    &RuntimeLaunchOptions {
+                        bypass: false,
+                        remote_plugin_catalog: true,
+                        tui_workspace: false,
+                        status_hooks: false,
+                        custom_flags: String::new(),
+                    },
+                    root.path(),
+                    BTreeMap::new(),
+                );
+                assert!(
+                    preview.lines.iter().all(|line| {
+                        line.option != Some(RuntimeLaunchOption::StatusHooks)
+                            && line.note != RuntimeCommandNote::StatusHooks
+                    }),
+                    "{runtime} preview must not expose a StatusHooks option or note: {:?}",
+                    preview.lines
+                );
+                let role = Role {
+                    id: format!("{runtime}-role"),
+                    handle: "coder".into(),
+                    display_name: "Coder".into(),
+                    runtime: runtime.key().into(),
+                    command: command.into(),
+                    args: Vec::new(),
+                    working_dir: None,
+                    system_prompt: None,
+                    env: HashMap::new(),
+                    model: None,
+                    effort: None,
+                    codex_speed: None,
+                    created_at: Utc::now(),
+                    updated_at: Utc::now(),
+                };
+                let mut spec = crate::session::runtime::SpawnSpec {
+                    session_id: "00000000-0000-0000-0000-000000000043".into(),
+                    mission,
+                    command: role.command.clone(),
+                    args: Vec::new(),
+                    agent_runtime: Some(runtime),
+                    ..Default::default()
+                };
+                let adapter = crate::runtimes::adapter(runtime);
+                let plan = adapter.resume_plan(None);
+                core.sessions.apply_runtime_args(
+                    &mut spec,
+                    &role,
+                    &plan,
+                    root.path(),
+                    None,
+                    None,
+                    None,
+                    Some(&core.db),
+                );
+                assert!(
+                    !spec.env.contains_key(crate::runtimes::STATUS_HOOKS_ENV),
+                    "legacy {runtime} status_hooks=false DB row must not emit STATUS_HOOKS_ENV"
+                );
+                if runtime == Runtime::ClaudeCode {
+                    let pair = spec
+                        .args
+                        .windows(2)
+                        .find(|w| w[0] == "--settings")
+                        .expect("Claude Code spawn must pass --settings");
+                    let settings: serde_json::Value = serde_json::from_str(&pair[1]).unwrap();
+                    let mut keys: Vec<_> = settings["hooks"]
+                        .as_object()
+                        .unwrap()
+                        .keys()
+                        .map(String::as_str)
+                        .collect();
+                    keys.sort_unstable();
+                    assert_eq!(keys, ["SessionStart", "UserPromptSubmit"]);
                 }
             }
         }

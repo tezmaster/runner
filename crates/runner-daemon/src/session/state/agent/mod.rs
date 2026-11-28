@@ -10,14 +10,27 @@ use crate::session::status::{
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AdapterFeedback {
     pub(crate) accepted: bool,
-    pub(crate) read_transcript: bool,
-    pub(crate) compacting: bool,
-    pub(crate) activity: Activity,
-    pub(crate) detail: Option<WorkDetail>,
-    pub(crate) outcome: Option<TurnOutcome>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramOutcomePolicy {
+    /// Guaranteed terminal turn outcome from the runtime's own turn lifecycle
+    /// (e.g. Codex `turn_aborted` / `task_complete`). Settles the turn
+    /// immediately even ahead of PTY OSC 7501 `idle`/`error`.
+    Immediate,
+    /// Interrupt/abort transcript outcome on a runtime with live OSC 7501.
+    /// Applies immediately when no OSC 7501 report is active or once the
+    /// native root is idle; while the native root is Working or Blocked,
+    /// defers until the native terminal boundary.
+    DeferWhileNativeActive,
+    /// Failure transcript outcome used only when native OSC 7501 reporting is
+    /// absent (`program_status` is `None`), because live OSC 7501 already
+    /// emits `state=error` on terminal failure and `state=blocked:kind=auth`
+    /// on auth waits, while transcript errors can precede auto-retry.
+    NativeFallbackOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentEvent {
     ConversationRecovered,
     EditorDraft {
@@ -28,6 +41,63 @@ pub enum AgentEvent {
     PromptSubmitted {
         prompt: String,
     },
+    /// Identity-hook signal (e.g. Codex `SessionStart`) that the runtime got
+    /// past startup/trust prompts; `conversation_changed` marks an actual
+    /// conversation-key switch such as `/clear` or `/new`.
+    ProgramSessionStarted {
+        conversation_changed: bool,
+        compacted: bool,
+    },
+    /// Identity-hook confirmation (e.g. Codex/Claude `UserPromptSubmit` or pi
+    /// `input`) that a delivered turn started when OSC 7501 owns session status.
+    ProgramTurnConfirmed {
+        conversation_changed: bool,
+        prompt: Option<String>,
+    },
+    /// Transcript-reported clean turn end (e.g. Codex `task_complete` without
+    /// error) used only to release startup delivery when no OSC 7501 arrives.
+    ProgramTurnFinished,
+    /// Transcript-reported terminal outcome (`Interrupted` or `Failed`) for a
+    /// turn whose primary status comes from OSC 7501.
+    ProgramTurnOutcome {
+        outcome: TurnOutcome,
+        policy: ProgramOutcomePolicy,
+    },
+    /// Session-correlated native outcome (OpenCode `opencode.db` `session_v2`)
+    /// carrying the originating session ID, `time_idle` timestamp, and whether
+    /// `time_busy > time_idle` already shows a newer turn started on that row.
+    ProgramSessionOutcome {
+        outcome: TurnOutcome,
+        policy: ProgramOutcomePolicy,
+        session_id: String,
+        ended_at_ms: i64,
+        superseded: bool,
+    },
+    /// Session-correlated native turn completion (OpenCode `session_v2`
+    /// `idle_outcome = "succeeded"`), releasing no-OSC first-turn startup and
+    /// confirming that session's idle-inferred completion.
+    ProgramSessionFinished {
+        session_id: String,
+        ended_at_ms: i64,
+        superseded: bool,
+    },
+    /// Narrow runtime wait overlay (pi `ui_prompt_start`/`ui_prompt_end` for
+    /// `kind == "custom"` and `session_shutdown`) that surfaces unannotated
+    /// custom dialogs as Needs you (`WaitReason::Unknown`) and holds delivery
+    /// without arming hook status authority or duplicating a native OSC 7501
+    /// `blocked` wait.
+    ProgramWaitOverlay {
+        active: bool,
+    },
+    /// Identity-hook watcher is unavailable or failed on a runtime whose
+    /// primary status comes from OSC 7501; lets startup fall back to output
+    /// settle when no OSC 7501 arrives without invalidating live OSC 7501.
+    ProgramIdentityUnavailable,
+    /// Native non-hook outcome source (e.g. Grok `updates.jsonl` or OpenCode
+    /// `opencode.db`) is absent or unreadable; lets trusted first-turn startup
+    /// fall back to bounded output settle if OSC 7501 never arrives, while
+    /// keeping live OSC 7501 turns and waits held.
+    ProgramOutcomeUnavailable,
     TurnStarted,
     Working {
         detail: Option<WorkDetail>,
@@ -116,17 +186,6 @@ impl AgentEvent {
     pub(crate) fn conversation_recovered(&self) -> bool {
         matches!(self, Self::ConversationRecovered)
             || matches!(self, Self::Batch { events, .. } if events.iter().any(Self::conversation_recovered))
-    }
-
-    pub(crate) fn needs_feedback(&self) -> bool {
-        match self {
-            Self::Batch { runtime, .. } | Self::Transcript { runtime, .. } => {
-                crate::runtimes::adapter(*runtime)
-                    .status_semantics()
-                    .batch_feedback
-            }
-            _ => false,
-        }
     }
 
     pub(crate) fn startup_ready(&self) -> bool {
@@ -218,21 +277,7 @@ impl AgentModel {
     }
 
     fn feedback(&self, accepted: bool) -> AdapterFeedback {
-        AdapterFeedback {
-            accepted,
-            read_transcript: self.tools != 0
-                || self.value.needs_you()
-                || self.cancelled_tool_result,
-            compacting: self.compacting,
-            activity: self.value.activity,
-            detail: self.value.detail,
-            outcome: self.value.outcome,
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn cancelled_tool_result(&self) -> bool {
-        self.cancelled_tool_result
+        AdapterFeedback { accepted }
     }
 
     fn apply(&mut self, event: AgentEvent, semantics: StatusSemantics, now: i64) -> bool {
@@ -280,7 +325,17 @@ impl AgentModel {
         }
         match event {
             AgentEvent::ConversationRecovered | AgentEvent::BackgroundWork { .. } => unreachable!(),
-            AgentEvent::EditorDraft { .. } | AgentEvent::PromptSubmitted { .. } => return false,
+            AgentEvent::EditorDraft { .. }
+            | AgentEvent::PromptSubmitted { .. }
+            | AgentEvent::ProgramSessionStarted { .. }
+            | AgentEvent::ProgramTurnConfirmed { .. }
+            | AgentEvent::ProgramTurnFinished
+            | AgentEvent::ProgramTurnOutcome { .. }
+            | AgentEvent::ProgramSessionOutcome { .. }
+            | AgentEvent::ProgramSessionFinished { .. }
+            | AgentEvent::ProgramWaitOverlay { .. }
+            | AgentEvent::ProgramIdentityUnavailable
+            | AgentEvent::ProgramOutcomeUnavailable => return false,
             AgentEvent::StartupReady => {
                 self.clear_turn(true);
                 self.value.activity = Activity::Idle;

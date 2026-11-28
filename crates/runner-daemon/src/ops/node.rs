@@ -162,6 +162,8 @@ pub fn node_mission_layout_set(state: &AppCore, node_id: &str, layout: String) -
     repo::node::set_layout(&tx, node_id, &layout)?;
     let row = repo::node::get(&tx, node_id)?.ok_or_else(|| Error::msg("node disappeared"))?;
     tx.commit()?;
+    drop(conn);
+    state.sessions.note_control_layout_changed();
     emit_layout_changed(state);
     emit_unlinked(state, unlinked);
     Ok(row)
@@ -560,13 +562,16 @@ pub(crate) fn record_session_completion(
     windows: &WindowRegistry,
     events: &EventChannel,
     session_id: &str,
+    optimistic: bool,
 ) -> Result<()> {
-    let mut conn = db.get()?;
-    if repo::session::effective_runtime(&conn, session_id)?
-        .as_deref()
-        .and_then(Runtime::parse)
-        .is_some_and(Runtime::is_shell)
-    {
+    let is_shell = {
+        let conn = db.get()?;
+        repo::session::effective_runtime(&conn, session_id)?
+            .as_deref()
+            .and_then(Runtime::parse)
+            .is_some_and(Runtime::is_shell)
+    };
+    if is_shell {
         return Ok(());
     }
     if !sessions.take_completion_armed(&[session_id.to_owned()]) {
@@ -574,26 +579,104 @@ pub(crate) fn record_session_completion(
     }
     let viewed = windows.any_focused_displaying(&[session_id.to_owned()]);
     sessions.record_unread(session_id, viewed);
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    repo::session_attention::record_completion(
-        &tx,
-        session_id,
-        viewed,
-        Utc::now().timestamp_millis(),
-    )?;
-    repo::node::ensure_active_sessions(&tx)?;
-    let Some(tab) = repo::node::find_for_session(&tx, session_id)? else {
+    let now = Utc::now();
+    let since_ms = now.timestamp_millis();
+    let (updated_tab, snapshot) = {
+        let mut conn = db.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let prev_session_unread = repo::session_attention::unread_since(&tx, session_id)?;
+        repo::session_attention::record_completion(&tx, session_id, viewed, since_ms)?;
+        repo::node::ensure_active_sessions(&tx)?;
+        let tab = repo::node::find_for_session(&tx, session_id)?;
+        let (updated_tab, tab_snapshot) = if let Some(tab) = tab {
+            let prev_tab_completed_at = tab.last_completed_at.clone();
+            let tab_viewed = viewed
+                && !repo::session_attention::any_unread(&tx, &repo::node::session_ids(&tab))?;
+            let row = repo::node::record_completion(&tx, &tab.id, tab_viewed, now)?;
+            let written_tab_completed_at = row.as_ref().and_then(|r| r.last_completed_at.clone());
+            (
+                row.map(|_| tab.id.clone()),
+                Some((tab.id, prev_tab_completed_at, written_tab_completed_at)),
+            )
+        } else {
+            (None, None)
+        };
         tx.commit()?;
-        return Ok(());
+        let snapshot = (optimistic && !viewed).then(|| {
+            let (tab_id, prev_tab_completed_at, written_tab_completed_at) = match tab_snapshot {
+                Some((id, prev, written)) => (Some(id), prev, written),
+                None => (None, None, None),
+            };
+            crate::session::manager::OptimisticCompletion {
+                prev_session_unread,
+                written_session_unread: since_ms,
+                tab_id,
+                prev_tab_completed_at,
+                written_tab_completed_at,
+            }
+        });
+        (updated_tab, snapshot)
     };
-    let viewed =
-        viewed && !repo::session_attention::any_unread(&tx, &repo::node::session_ids(&tab))?;
-    let row = repo::node::record_completion(&tx, &tab.id, viewed, Utc::now())?;
-    tx.commit()?;
-    if row.is_some() {
+    sessions.set_optimistic_completion(session_id, snapshot);
+    if let Some(tab_id) = updated_tab {
         events.emit(
             ATTENTION_CHANGED_EVENT,
-            &serde_json::json!({ "tab_id": tab.id }),
+            &serde_json::json!({ "tab_id": tab_id }),
+        );
+    }
+    Ok(())
+}
+
+/// Undoes only the latest optimistic unread completion written from an OSC 7501
+/// `working` → `idle` transition when a native outcome store reports that same
+/// turn as failed or interrupted moments later, preserving prior durable unread
+/// attention, `error_acknowledged_at`, and `last_viewed_at`.
+pub(crate) fn revert_session_completion(
+    db: &DbPool,
+    sessions: &SessionManager,
+    events: &EventChannel,
+    session_id: &str,
+) -> Result<()> {
+    let Some(snapshot) = sessions.take_optimistic_completion(session_id) else {
+        return Ok(());
+    };
+    let (restored, tab_changed) = {
+        let mut conn = db.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let session_restored = repo::session_attention::restore_unread_if_matches(
+            &tx,
+            session_id,
+            snapshot.written_session_unread,
+            snapshot.prev_session_unread,
+        )?;
+        let tab_changed = match (
+            snapshot.tab_id.as_deref(),
+            snapshot.written_tab_completed_at.as_deref(),
+        ) {
+            (Some(tab_id), Some(written)) => {
+                if repo::node::restore_completion_if_matches(
+                    &tx,
+                    tab_id,
+                    written,
+                    snapshot.prev_tab_completed_at.as_deref(),
+                )? {
+                    Some(tab_id.to_owned())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        tx.commit()?;
+        (session_restored, tab_changed)
+    };
+    if restored {
+        sessions.restore_unread_since(session_id, snapshot.prev_session_unread);
+    }
+    if let Some(tab_id) = tab_changed {
+        events.emit(
+            ATTENTION_CHANGED_EVENT,
+            &serde_json::json!({ "tab_id": tab_id }),
         );
     }
     Ok(())
@@ -603,30 +686,33 @@ pub fn mark_direct_sessions_viewed(state: &AppCore, session_ids: &[String]) -> R
     if session_ids.is_empty() {
         return Ok(());
     }
-    let mut conn = state.db.get()?;
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    repo::node::ensure_active_sessions(&tx)?;
-    let mut tab_ids = Vec::new();
-    for session_id in session_ids {
-        if let Some(tab) = repo::node::find_for_session(&tx, session_id)? {
-            if !tab_ids.contains(&tab.id) {
-                tab_ids.push(tab.id);
+    let tab_ids = {
+        let mut conn = state.db.get()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        repo::node::ensure_active_sessions(&tx)?;
+        let mut tab_ids = Vec::new();
+        for session_id in session_ids {
+            if let Some(tab) = repo::node::find_for_session(&tx, session_id)? {
+                if !tab_ids.contains(&tab.id) {
+                    tab_ids.push(tab.id);
+                }
             }
         }
-    }
-    let now = Utc::now();
-    for session_id in session_ids {
-        repo::session_attention::mark_viewed(&tx, session_id, &now.to_rfc3339())?;
-    }
-    for tab_id in &tab_ids {
-        if let Some(tab) = repo::node::get(&tx, tab_id)? {
-            if !repo::session_attention::any_unread(&tx, &repo::node::session_ids(&tab))? {
-                repo::node::mark_viewed(&tx, tab_id, now)?;
+        let now = Utc::now();
+        for session_id in session_ids {
+            repo::session_attention::mark_viewed(&tx, session_id, &now.to_rfc3339())?;
+        }
+        for tab_id in &tab_ids {
+            if let Some(tab) = repo::node::get(&tx, tab_id)? {
+                if !repo::session_attention::any_unread(&tx, &repo::node::session_ids(&tab))? {
+                    repo::node::mark_viewed(&tx, tab_id, now)?;
+                }
             }
         }
-    }
+        tx.commit()?;
+        tab_ids
+    };
     state.sessions.mark_status_viewed(session_ids);
-    tx.commit()?;
     state.events.emit(
         ATTENTION_CHANGED_EVENT,
         &serde_json::json!({ "tab_ids": tab_ids, "session_ids": session_ids }),

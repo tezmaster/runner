@@ -7,7 +7,10 @@ mod modal;
 mod project_field;
 mod render;
 mod role_setup;
+pub(crate) mod setup;
 mod terminal;
+
+pub(crate) use add_role::AddRoleContext;
 
 use self::project_field::{ProjectChoice, ProjectField};
 use super::profile_page::{column_text, section_label, text_action};
@@ -216,7 +219,22 @@ impl StartChatModal {
     }
 
     fn can_submit(&self) -> bool {
-        !self.submitting && self.selected_role().is_some()
+        !self.submitting && !self.loading_catalog() && self.selected_role().is_some()
+    }
+    fn is_remote(&self) -> bool {
+        self.mission_role
+            .as_ref()
+            .is_some_and(add_role::MissionRoleForm::is_remote)
+    }
+    fn loading_catalog(&self) -> bool {
+        self.mission_role
+            .as_ref()
+            .is_some_and(add_role::MissionRoleForm::loading_catalog)
+    }
+    fn catalog_failed(&self) -> bool {
+        self.mission_role
+            .as_ref()
+            .is_some_and(add_role::MissionRoleForm::catalog_failed)
     }
     fn is_composing(&self, cx: &App) -> bool {
         self.model.read(cx).is_composing()
@@ -242,7 +260,7 @@ enum ResetKind {
 
 impl NativeRoot {
     pub(crate) fn create_modal_open(&self) -> bool {
-        self.start_chat_modal.is_some()
+        self.start_chat_modal.is_some() || self.template_import_modal.is_some()
     }
     fn confirm_start_chat(
         &mut self,
@@ -400,6 +418,7 @@ pub(super) mod tests {
             runtime_shell_env,
             runtime_discovery,
         );
+        let _ = runner_daemon::ops::onboarding::complete(&core);
         let mut cx = TestAppContext::single();
         cx.update(|cx| {
             keymap::install_bindings(
@@ -448,7 +467,9 @@ pub(super) mod tests {
                     cx,
                 );
                 if mode == ChatMode::Role {
-                    let form = add_role::MissionRoleForm::fixture(cx);
+                    let client =
+                        crate::surfaces::front_page::FrontPageClient::local(root.core(cx).clone());
+                    let form = add_role::MissionRoleForm::fixture(client, cx);
                     root.start_chat_modal.as_mut().unwrap().mission_role = Some(form);
                 }
             });
@@ -513,6 +534,25 @@ pub(super) mod tests {
         ) -> Option<gpui::Bounds<gpui::Pixels>> {
             self.visual
                 .debug_bounds(Box::leak(selector.to_owned().into_boxed_str()))
+        }
+
+        pub(in crate::surfaces) fn wait(
+            &mut self,
+            mut done: impl FnMut(&mut Self) -> bool,
+            what: &str,
+        ) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                self.visual.run_until_parked();
+                if done(self) {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                std::thread::yield_now();
+            }
         }
 
         fn choose(&mut self, selection: StartChatSelection, value: &str) {

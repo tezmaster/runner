@@ -154,20 +154,6 @@ pub(crate) fn archive_targets_for_chats(
     session_ids
 }
 
-pub(super) fn take_pending_pane_closes(
-    pending: &mut HashMap<String, PendingPaneClose>,
-    attempted: &[String],
-    removed: &[String],
-) -> Vec<PendingPaneClose> {
-    attempted
-        .iter()
-        .filter_map(|session_id| {
-            let close = pending.remove(session_id)?;
-            removed.contains(session_id).then_some(close)
-        })
-        .collect()
-}
-
 pub(super) fn pane_close_after_archive<'a>(
     tabs: &'a [PaneLayout],
     pending: &PendingPaneClose,
@@ -329,6 +315,9 @@ impl NativeRoot {
         let session_ids = archive_targets_for_chats(session_ids, self.tabs.tabs());
         if session_ids.len() > chat_count
             || !self.linked_missions_for_chats(&session_ids, cx).is_empty()
+            || !self
+                .emptied_managed_worktrees(&session_ids, &[], cx)
+                .is_empty()
         {
             self.request_archive_all(None, session_ids, ArchiveAllSource::Chat, window, cx);
         } else {
@@ -354,6 +343,25 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.archive_workspace_sessions_with_worktrees(
+            session_ids,
+            source,
+            pane_close,
+            Vec::new(),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn archive_workspace_sessions_with_worktrees(
+        &mut self,
+        session_ids: Vec<String>,
+        source: ArchiveAllSource,
+        pane_close: Option<PendingPaneClose>,
+        worktree_removals: Vec<WorktreeToRemove>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if session_ids.iter().any(|id| {
             self.launcher_session_pending(id, cx) || self.sidebar_archiving_session(id, cx)
         }) {
@@ -371,7 +379,7 @@ impl NativeRoot {
         };
         let local_plan = if !remote {
             if let (Some(id), Some(close)) = (session_ids.first(), pane_close.clone()) {
-                self.pending_pane_closes.insert(id.clone(), close);
+                self.panes.track_pending_close(id.clone(), close);
             }
             let active = self.active_focused_session_id();
             self.prepare_tab_close(&session_ids, cx);
@@ -430,6 +438,9 @@ impl NativeRoot {
                     Ok(done) => (done.removed, done.archived_missions, done.error),
                     Err(error) => (Vec::new(), Vec::new(), Some(error)),
                 };
+                let should_remove_worktrees = error.is_none()
+                    && (!removed.is_empty() || !archived_missions.is_empty())
+                    && !worktree_removals.is_empty();
                 let root = cx.entity();
                 window.defer(cx, move |window, cx| {
                     root.update(cx, |root, cx| {
@@ -449,8 +460,64 @@ impl NativeRoot {
                         if restore_focus && refreshed {
                             root.settle_active_tab(window, cx);
                         }
+                        if should_remove_worktrees {
+                            root.remove_checked_worktrees(worktree_removals, cx);
+                        }
                     });
                 });
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn execute_archive_mission(
+        &mut self,
+        mission_id: &str,
+        worktree_removals: Vec<WorktreeToRemove>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.front_page_client(cx).is_remote() {
+            return;
+        }
+        let mission_id = mission_id.to_owned();
+        if self.sidebar.read(cx).mission_archiving(&mission_id) {
+            return;
+        }
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.set_mission_archiving(mission_id.clone(), true, cx);
+        });
+        let client = self.front_page_client(cx);
+        let archive_id = mission_id.clone();
+        let task = cx.background_spawn(async move {
+            client
+                .archive_mission_state(archive_id)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update_in(cx, |root, window, cx| {
+                root.sidebar.update(cx, |sidebar, cx| {
+                    sidebar.set_mission_archiving(mission_id.clone(), false, cx);
+                });
+                match result {
+                    Ok(()) => {
+                        root.update_app_settings(cx, true, |settings| {
+                            settings.last_mission_terminal_ids.remove(&mission_id);
+                            true
+                        });
+                        root.leave_archived_mission(&mission_id, Some(false), true, window, cx);
+                        root.refresh_store(StoreRefreshKind::All, cx);
+                        if !worktree_removals.is_empty() {
+                            root.remove_checked_worktrees(worktree_removals, cx);
+                        }
+                    }
+                    Err(error) => {
+                        root.error = Some(error.into());
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -569,11 +636,10 @@ impl NativeRoot {
         });
         for session_id in &removed {
             self.attached.remove(session_id);
-            self.session_exit_codes.remove(session_id);
-            self.chat_transitions.remove(session_id);
+            self.chat_lifecycle.clear_exit_code(session_id);
+            self.chat_lifecycle.clear_transition(session_id);
         }
-        let pane_closes =
-            take_pending_pane_closes(&mut self.pending_pane_closes, &attempted, &removed);
+        let pane_closes = self.panes.take_pending_closes(&attempted, &removed);
         if self.remote_client.is_active() {
             self.clear_pending_tab_close(&attempted);
             cx.notify();
@@ -669,7 +735,7 @@ mod focus_tests {
                 root.ensure_active_tab_attached(window, cx).unwrap();
                 root.focus_active_terminal(window, cx);
                 focus = PaneCloseFocus::capture(root, window, cx);
-                root.pending_pane_closes.insert("closing".into(), PendingPaneClose { tab_id: layout.id, pane_id: "p1".into() });
+                root.panes.pending_closes.insert("closing".into(), PendingPaneClose { tab_id: layout.id, pane_id: "p1".into() });
                 if navigate {
                     let find = root.attached["surviving"].terminal_find.clone();
                     find.update(cx, |find, cx| find.open(window, cx));

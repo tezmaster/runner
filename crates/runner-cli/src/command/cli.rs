@@ -46,6 +46,11 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: ProjectCommand,
     },
+    /// Manage git worktrees.
+    Worktree {
+        #[command(subcommand)]
+        command: WorktreeCommand,
+    },
     /// Manage reusable agent roles.
     Role {
         #[command(subcommand)]
@@ -83,7 +88,7 @@ pub(super) enum Command {
         /// JSON object carried by the signal.
         #[arg(long)]
         payload: Option<String>,
-        /// Mission ID or unique prefix; required outside a mission.
+        /// Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission.
         #[arg(long)]
         mission: Option<String>,
         /// Attribute the signal to this roster handle.
@@ -128,6 +133,44 @@ pub(super) enum ProjectCommand {
         /// Allow deletion when the project has running members.
         #[arg(long)]
         force: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(super) enum WorktreeCommand {
+    /// Create or reuse a linked git worktree under .worktrees/.
+    Create {
+        /// Branch name for the worktree.
+        branch: String,
+        /// Project ID or exact name whose directory holds the repository.
+        #[arg(long, conflicts_with = "cwd")]
+        project: Option<String>,
+        /// Directory inside the repository; defaults to the current directory.
+        #[arg(long, conflicts_with = "project")]
+        cwd: Option<PathBuf>,
+        /// Base ref for a new branch; defaults to origin/HEAD or the main checkout's HEAD.
+        #[arg(long)]
+        base: Option<String>,
+    },
+    /// List worktrees in the repository.
+    List {
+        /// Project ID or exact name whose repository to inspect.
+        #[arg(long, conflicts_with = "cwd")]
+        project: Option<String>,
+        /// Directory inside the repository; defaults to the current directory.
+        #[arg(long, conflicts_with = "project")]
+        cwd: Option<PathBuf>,
+    },
+    /// Remove a linked git worktree under .worktrees/.
+    Remove {
+        /// Branch name or path of the worktree to remove.
+        target: String,
+        /// Project ID or exact name whose repository holds the worktree.
+        #[arg(long, conflicts_with = "cwd")]
+        project: Option<String>,
+        /// Directory inside the repository; defaults to the current directory.
+        #[arg(long, conflicts_with = "project")]
+        cwd: Option<PathBuf>,
     },
 }
 
@@ -202,6 +245,27 @@ pub(super) enum RoleCommand {
     },
     /// Delete a role.
     Delete { handle: String },
+    /// Export a role to a `.role.toml` template.
+    Export {
+        role: String,
+        /// Write the template atomically to this file instead of stdout.
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+    },
+    /// Import a standalone `.role.toml` template offline.
+    Import {
+        /// Path to a local `.role.toml` file, or `-` for stdin.
+        file: PathBuf,
+        /// Override the imported role handle.
+        #[arg(long)]
+        handle: Option<String>,
+        /// Replace the template runtime; resets model, effort, and speed when changed.
+        #[arg(long)]
+        runtime: Option<String>,
+        /// Print the import plan without creating anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Args, Debug, Default)]
@@ -289,6 +353,27 @@ pub(super) enum CrewCommand {
         #[arg(required = true, num_args = 1..)]
         handles: Vec<String>,
     },
+    /// Export a crew and its referenced roles to a `.crew.toml` template.
+    Export {
+        crew: String,
+        /// Write the template atomically to this file instead of stdout.
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+    },
+    /// Import a `.crew.toml` template offline, creating all roles fresh.
+    Import {
+        /// Path to a local `.crew.toml` file, or `-` for stdin.
+        file: PathBuf,
+        /// Override the imported crew name.
+        #[arg(long)]
+        name: Option<String>,
+        /// Map a runtime (<from>=<to>); repeat as needed.
+        #[arg(long = "map-runtime", value_name = "FROM=TO")]
+        map_runtime: Vec<String>,
+        /// Print the import plan without creating anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -324,6 +409,12 @@ pub(super) enum MissionCommand {
         /// Mission directory; defaults to the current directory.
         #[arg(long, conflicts_with = "project")]
         cwd: Option<PathBuf>,
+        /// Create or reuse a linked git worktree for the mission.
+        #[arg(long)]
+        worktree: Option<String>,
+        /// Base ref for a new worktree branch; requires --worktree.
+        #[arg(long, requires = "worktree")]
+        base: Option<String>,
         /// Link the mission to this chat without typing reports into it.
         #[arg(long)]
         no_report: bool,
@@ -485,6 +576,12 @@ pub(super) enum ChatCommand {
         /// Chat directory; defaults to the current directory.
         #[arg(long, conflicts_with = "project")]
         cwd: Option<PathBuf>,
+        /// Create or reuse a linked git worktree for the chat.
+        #[arg(long)]
+        worktree: Option<String>,
+        /// Base ref for a new worktree branch; requires --worktree.
+        #[arg(long, requires = "worktree")]
+        base: Option<String>,
     },
 }
 
@@ -517,7 +614,7 @@ pub(super) enum MsgCommand {
         /// Address a roster handle; repeat for several recipients.
         #[arg(long)]
         to: Vec<String>,
-        /// Mission ID or unique prefix; required outside a mission.
+        /// Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission.
         #[arg(long)]
         mission: Option<String>,
         /// Attribute the message to this roster handle.
@@ -551,7 +648,7 @@ pub(super) struct AskArgs {
     /// Comma-separated choices for the person.
     #[arg(long)]
     pub(super) choices: Option<String>,
-    /// Mission ID or unique prefix; required outside a mission.
+    /// Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission.
     #[arg(long)]
     pub(super) mission: Option<String>,
     /// Attribute the question to this roster handle.

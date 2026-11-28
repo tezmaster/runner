@@ -20,13 +20,15 @@ Linux 本地安装包会注册应用菜单项和图标。从该菜单项启动 R
 
 ## 设置智能体
 
-1. 按提供商说明安装智能体 CLI。[支持的智能体](../reference/supported-agents.md)列出了运行时与安装链接。默认结对编程小队的两个角色都使用 Codex。
-2. 打开常用终端并运行智能体。完成登录或提供商配置，确认它能回答提示。
-3. 打开 Runner 的 **设置 → 智能体（Settings → Agents）** 。确认智能体已启用，且显示可执行文件和版本。安装 CLI 后使用 **刷新（Refresh）** ；若可执行文件不在 `PATH` 中，使用 **浏览（Browse）** 选择它。
+首次启动时，Runner 会在启动器位置显示 **设置引导（Setup）**，帮助你检查已检测到的智能体、在 `npm` 可用时一键安装基于 npm 打包的 CLI（Claude Code、Codex、GitHub Copilot CLI 与 pi）、打开终端完成登录，并准备 **Pair coding** 起步小队。后续也可随时在 **设置 → 智能体 → 打开引导（Settings → Agents → Open setup）** 重新打开。
+
+1. 当 Node.js 与 `npm` 可用时，可在 **设置引导** 或 **设置 → 智能体** 中点击 npm 智能体旁的 **安装（Install）**；其他 CLI 请按提供商说明及 **指南（Guide）** 链接安装。[支持的智能体](../reference/supported-agents.md)列出了运行时与安装链接。当至少有一个可用智能体就绪时，引导页面会提议创建 **Pair coding** 起步小队。
+2. 打开常用终端（或在引导页面点击 **打开终端（Open terminal）**）并运行智能体。完成登录或提供商配置，确认它能回答提示。
+3. 安装 Node.js 或智能体 CLI 后，在引导页面点击 **重新检查（Recheck）**，或在 **设置 → 智能体** 中点击 **刷新（Refresh）**。确认智能体已启用且显示可执行文件和版本；若可执行文件不在 `PATH` 中，使用 **浏览（Browse）** 选择它。
 
 在 Windows 上，智能体原生运行，无需 WSL。Claude Code 和 pi 的 bash 工具需要 Git for Windows；通过 npm 安装的 CLI 还需要 Node.js。PowerShell 7 为可选项。
 
-Runner 不会安装智能体 CLI，也不提供订阅。对支持更新的智能体，发现新版本时， **设置 → 智能体** 会提供 **更新（Update）** 。更新操作在终端中运行智能体自己的更新程序。
+Runner 不提供智能体订阅，自动安装也仅支持 `PATH` 中存在 `npm` 时的 npm 智能体（其他提供商安装脚本需通过 **指南** 和 **复制命令** 手动运行）。对支持更新的智能体，发现新版本时，**设置 → 智能体** 还会提供 **更新（Update）**。**安装** 与 **更新** 均在后台终端任务中运行。
 
 用量弹出面板中 **智能体设置（Agent settings）** 齿轮上的圆点表示某个智能体 CLI 有更新。打开用量面板或 **设置 → 智能体** 会刷新已安装版本；所有已启用智能体都更新后，圆点消失。更新 Runner 不会更新这些独立安装的 CLI。
 
@@ -49,6 +51,8 @@ runner help
 
 ## 更新
 
+打包构建会在启动时检查更新，并在 Runner 运行期间每 6 小时检查一次。在 macOS 上，检查由 **自动检查更新（Automatically check for updates）** 设置控制。
+
 Runner 原位更新，并保留设置、聊天和任务。有可用更新时，侧边栏 Runner 名称旁会出现一个图标。点击它即可下载更新，图标上的圆环显示下载进度。更新就绪后，点击图标会打开一个小弹窗，其中有 **重启以更新（Restart to update）** 、 **新功能（What's new）** 和 **稍后（Later）** ；如果下载是你发起的，弹窗会自动打开，并且不会移动键盘焦点。在下载、校验或安装期间，点击图标不会有任何反应，其工具提示会显示进度。如果下载失败或该更新只能手动下载，点击图标会打开 **设置 → 更新（Settings → Updates）** 。该页面在每个阶段都显示相同的状态，并提供 **取消（Cancel）** 、 **重试（Retry）** 、 **跳过此版本（Skip this version）** 和 **查看下载（View downloads）** 。在命令面板中， **显示 Runner 更新（Show Runner update）** 会在更新就绪时打开弹窗，其他情况下打开“设置 → 更新”，它不会开始下载。 **Runner → 检查更新（Check for Updates）** 会打开“设置 → 更新”并开始检查。
 
 在 macOS 上，Runner 在后台检查，点击图标或“设置 → 更新”中的 **下载（Download）** 之前不会下载任何内容。每个 Mac 版本只会更新到相同架构；要在 Apple Silicon 和 Intel 版本之间切换，请手动安装另一个 DMG。仍在 Runner 0.6.0 或 0.6.1 的 Intel Mac 不会收到后续更新，需要手动安装一次 x64 DMG。在 Windows 和 Linux 上， **自动下载更新（Automatically download updates）** 默认开启；关闭后只通知你。 “设置 → 更新”中的 **跳过此版本（Skip this version）** 会隐藏该版本的图标，直到你下次手动检查。
@@ -57,6 +61,6 @@ Runner 原位更新，并保留设置、聊天和任务。有可用更新时，�
 
 Linux 构建使用正式版或 nightly 包标识，稳定版和 nightly 有各自的更新源。Linux 的 **设置 → 更新** 会下载并验证适合当前架构和安装格式的包。 **重启以更新（Restart to update）** 会原子替换受管理的用户 tar 安装，或请求系统授权通过 APT 安装 deb。系统安装需要 polkit（`pkexec`）。若 Runner 运行时外部安装程序或 APT 已替换可执行文件，请先重启 Runner 再检查或安装下一次更新；旧进程会显示重启错误并保持打开。取消授权或安装失败会保持 Runner 打开并显示错误； **设置 → 关于（Settings → About）** 列出安装日志。用户数据会保留。历史未签名版本只提供下载页，不会自动安装。通过 SSH 使用 CLI 前，请运行 `systemctl --user start runnerd` 显式启动 `runnerd`。[Linux 服务生命周期与 WSL 设置](https://github.com/yicheng47/runner/blob/main/docs/arch/linux.md#optional-systemd-user-service)介绍了持久运行和关闭行为。
 
-Preview Nightly 构建是仍在独立分支上开发的功能的测试构建。它们面向 macOS、Windows 和 Linux 发布到单独的 [`preview-nightly` 预发布版本](https://github.com/yicheng47/runner/releases/tag/preview-nightly)，显示为 **Preview Nightly** 加上其短提交号，并且只从该版本更新。所有渠道使用同一应用和数据，因此切换时设置、聊天和任务都会保留。要离开 Preview Nightly，请手动安装 nightly 或稳定版构建；在 Linux 上，在 preview deb 之上安装同一版本的 nightly deb 会被 APT 视为降级。
+Preview Nightly 构建是尚未进入常规 nightly 的开发中功能的测试构建。它们面向 macOS、Windows 和 Linux 发布到单独的 [`preview-nightly` 预发布版本](https://github.com/yicheng47/runner/releases/tag/preview-nightly)，显示为 **Preview Nightly** 加上其短提交号，并且只从该版本更新。所有渠道使用同一应用和数据，因此切换时设置、聊天和任务都会保留。要离开 Preview Nightly，请手动安装 nightly 或稳定版构建；在 Linux 上，在 preview deb 之上安装同一版本的 nightly deb 会被 APT 视为降级。
 
 接下来：[第一次聊天](first-chat.md)。

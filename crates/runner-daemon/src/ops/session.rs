@@ -43,6 +43,8 @@ pub fn list_for_mission(
             live_title: row.live_title,
             handle: row.handle,
             runtime: row.runtime,
+            agent_model: row.agent_model,
+            agent_effort: row.agent_effort,
             role_handle: String::new(),
             lead: false,
             agent_session_key: row.agent_session_key,
@@ -94,10 +96,66 @@ pub fn session_status_snapshot(
     state: &AppCore,
 ) -> Result<BTreeMap<String, crate::session::status::AgentStatus>> {
     use crate::session::status::{AgentStatus, Lifecycle};
+    #[cfg(test)]
+    let scope_buf = format!("core:{}", state.app_data_dir.display());
+    #[cfg(test)]
+    let scope = scope_buf.as_str();
+    #[cfg(not(test))]
+    let scope = "";
+    let total_timer = crate::slow_stage::StageClock::start(scope);
+
+    let live_timer = crate::slow_stage::StageClock::start(scope);
     let mut statuses = state.sessions.status_snapshot();
+    let live_ms = live_timer.elapsed().as_millis();
+
+    let routers_timer = crate::slow_stage::StageClock::start(scope);
     let interrupted = state.routers.interrupted_sessions();
-    let conn = state.db.get()?;
-    for row in repo::session::status_rows(&conn)? {
+    let routers_ms = routers_timer.elapsed().as_millis();
+
+    let checkout_timer = crate::slow_stage::StageClock::start(scope);
+    let conn = match state.db.get() {
+        Ok(conn) => conn,
+        Err(error) => {
+            let db_checkout_ms = checkout_timer.elapsed().as_millis();
+            let total = total_timer.elapsed();
+            crate::slow_stage::warn_if_slow(
+                scope,
+                total,
+                crate::slow_stage::SLOW_STAGE_THRESHOLD,
+                || {
+                    format!(
+                        "slow session_status_snapshot: total_ms={} live_ms={live_ms} routers_ms={routers_ms} db_checkout_ms={db_checkout_ms} rows_ms=0 outcome=db_checkout_error",
+                        total.as_millis()
+                    )
+                },
+            );
+            return Err(error.into());
+        }
+    };
+    let db_checkout_ms = checkout_timer.elapsed().as_millis();
+
+    let rows_timer = crate::slow_stage::StageClock::start(scope);
+    let rows = match repo::session::status_rows(&conn) {
+        Ok(rows) => rows,
+        Err(error) => {
+            let rows_ms = rows_timer.elapsed().as_millis();
+            let total = total_timer.elapsed();
+            crate::slow_stage::warn_if_slow(
+                scope,
+                total,
+                crate::slow_stage::SLOW_STAGE_THRESHOLD,
+                || {
+                    format!(
+                        "slow session_status_snapshot: total_ms={} live_ms={live_ms} routers_ms={routers_ms} db_checkout_ms={db_checkout_ms} rows_ms={rows_ms} outcome=status_rows_error",
+                        total.as_millis()
+                    )
+                },
+            );
+            return Err(error.into());
+        }
+    };
+    drop(conn);
+    for row in rows {
         let interrupted_since = interrupted.get(&row.id).copied();
         let status = statuses.entry(row.id).or_insert(AgentStatus {
             lifecycle: Lifecycle::Running,
@@ -129,6 +187,19 @@ pub fn session_status_snapshot(
             _ => status.interrupted_since = interrupted_since,
         }
     }
+    let rows_ms = rows_timer.elapsed().as_millis();
+    let total = total_timer.elapsed();
+    crate::slow_stage::warn_if_slow(
+        scope,
+        total,
+        crate::slow_stage::SLOW_STAGE_THRESHOLD,
+        || {
+            format!(
+                "slow session_status_snapshot: total_ms={} live_ms={live_ms} routers_ms={routers_ms} db_checkout_ms={db_checkout_ms} rows_ms={rows_ms} outcome=ok",
+                total.as_millis()
+            )
+        },
+    );
     Ok(statuses)
 }
 
@@ -141,8 +212,9 @@ pub fn session_activity_snapshot(state: &AppCore) -> BTreeMap<String, SessionAct
 /// each session row's runtime. A process without a row, such as a CLI
 /// update in Settings → Agents, is not a session and is not counted.
 pub fn live_session_counts(state: &AppCore) -> Result<HashMap<Runtime, usize>> {
+    let live_ids = state.sessions.live_session_ids();
     let conn = state.db.get()?;
-    count_by_runtime(&conn, &state.sessions.live_session_ids())
+    count_by_runtime(&conn, &live_ids)
 }
 
 fn count_by_runtime(
@@ -445,6 +517,7 @@ pub fn session_archive(state: &AppCore, session_id: &str) -> Result<()> {
     }
     repo::node::remove_session(&tx, session_id)?;
     tx.commit()?;
+    drop(conn);
     state.sessions.forget_session_state(session_id);
     state.session_events().archived(&SessionUpdatedEvent {
         session_id: session_id.to_owned(),
@@ -464,23 +537,176 @@ pub fn session_archive(state: &AppCore, session_id: &str) -> Result<()> {
 /// Emits a `session/updated` app event after the flip — the same
 /// channel `session_rename` / `session_pin` use — so the sidebar's
 /// CHAT list picks the restored row back up without a refresh.
-pub fn session_unarchive(state: &AppCore, session_id: &str) -> Result<()> {
-    let conn = state.db.get()?;
-    let updated = repo::session::unarchive_direct(&conn, session_id)?;
-    if updated == 0 {
-        // Split the no-op (already-active direct chat) from the two
-        // refusals the scoped UPDATE can't distinguish.
-        match repo::session::get_row(&conn, session_id)? {
-            None => {
-                return Err(Error::msg(format!("session not found: {session_id}")));
-            }
-            Some(row) if row.mission_id.is_some() || row.slot_id.is_some() => {
-                return Err(Error::msg(format!(
-                    "session {session_id} is mission-scoped; only direct chats can be unarchived"
-                )));
-            }
-            Some(_) => {}
+pub(crate) fn restore_missing_worktree_for_cwd(
+    state: &AppCore,
+    cwd: Option<&str>,
+    project_id: Option<&str>,
+) -> Result<()> {
+    let Some(cwd) = cwd.map(str::trim).filter(|path| !path.is_empty()) else {
+        return Ok(());
+    };
+    let project_cwd = match project_id {
+        Some(id) => {
+            let conn = state.db.get()?;
+            repo::project::get(&conn, id)?.map(|project| std::path::PathBuf::from(project.cwd))
         }
+        None => None,
+    };
+    state
+        .files
+        .restore_if_missing(std::path::Path::new(cwd), project_cwd.as_deref())?;
+    Ok(())
+}
+
+pub(crate) fn restore_main_checkout_for_cwd(
+    state: &AppCore,
+    cwd: Option<&str>,
+    project_id: Option<&str>,
+    extra_repo_hint: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(cwd) = cwd.map(str::trim).filter(|path| !path.is_empty()) else {
+        return Ok(None);
+    };
+    let project_cwd = match project_id {
+        Some(id) => {
+            let conn = state.db.get()?;
+            repo::project::get(&conn, id)?.map(|project| std::path::PathBuf::from(project.cwd))
+        }
+        None => None,
+    };
+    let hint = project_cwd.or_else(|| {
+        extra_repo_hint
+            .map(str::trim)
+            .filter(|path| !path.is_empty())
+            .map(std::path::PathBuf::from)
+    });
+    let resolved = state
+        .files
+        .resolve_main_checkout_fallback(std::path::Path::new(cwd), hint.as_deref())?;
+    Ok(resolved.map(|path| path.to_string_lossy().into_owned()))
+}
+
+fn effective_session_cwd_and_project(
+    conn: &rusqlite::Connection,
+    row: &repo::session::SessionRowDb,
+) -> Result<(Option<String>, Option<String>, bool)> {
+    let mission = match row.mission_id.as_deref() {
+        Some(id) => repo::mission::get(conn, id)?,
+        None => None,
+    };
+    let mission_archived = mission.as_ref().is_some_and(|m| m.archived_at.is_some());
+    let cwd = row
+        .cwd
+        .clone()
+        .or_else(|| mission.as_ref().and_then(|m| m.cwd.clone()));
+    let project_id = row
+        .project_id
+        .clone()
+        .or_else(|| mission.as_ref().and_then(|m| m.project_id.clone()));
+    Ok((cwd, project_id, mission_archived))
+}
+
+pub(crate) fn acquire_mission_relocation_claims(
+    state: &AppCore,
+    conn: &rusqlite::Connection,
+    mission_id: &str,
+    exclude_session_id: Option<&str>,
+) -> Result<(
+    Vec<repo::session::MissionCwdRow>,
+    Vec<crate::session::manager::ResumeClaim>,
+)> {
+    let rows = repo::session::list_mission_cwd_rows(conn, mission_id)?;
+    let mut claims = Vec::new();
+    for row in &rows {
+        if exclude_session_id == Some(row.id.as_str()) {
+            continue;
+        }
+        if row.status == SessionStatus::Running {
+            return Err(Error::msg(
+                "cannot restore mission checkout to main while another mission member is running",
+            ));
+        }
+        let Some(claim) = state.sessions.try_claim_resume(&row.id) else {
+            return Err(Error::msg(
+                "cannot restore mission checkout to main while another mission member is resuming",
+            ));
+        };
+        claims.push(claim);
+    }
+    // Re-read after claiming so a sibling that finished spawning right as we
+    // acquired claims or was added before the write gate is caught before edits.
+    let rechecked = repo::session::list_mission_cwd_rows(conn, mission_id)?;
+    for row in &rechecked {
+        if exclude_session_id == Some(row.id.as_str()) {
+            continue;
+        }
+        if row.status == SessionStatus::Running {
+            return Err(Error::msg(
+                "cannot restore mission checkout to main while another mission member is running",
+            ));
+        }
+    }
+    if rechecked
+        .iter()
+        .filter(|row| exclude_session_id != Some(row.id.as_str()))
+        .count()
+        != claims.len()
+    {
+        return Err(Error::msg(
+            "cannot restore mission checkout to main while mission members are changing",
+        ));
+    }
+    Ok((rechecked, claims))
+}
+
+pub fn session_unarchive(state: &AppCore, session_id: &str, restore_in_main: bool) -> Result<()> {
+    {
+        let _reg_guard = state.files.worktree_gate().read();
+        let preflight = {
+            let conn = state.db.get()?;
+            match repo::session::get_row(&conn, session_id)? {
+                None => {
+                    return Err(Error::msg(format!("session not found: {session_id}")));
+                }
+                Some(row) if row.mission_id.is_some() || row.slot_id.is_some() => {
+                    return Err(Error::msg(format!(
+                        "session {session_id} is mission-scoped; only direct chats can be unarchived"
+                    )));
+                }
+                Some(row) => row,
+            }
+        };
+        let new_cwd = if preflight.archived_at.is_some() {
+            if restore_in_main {
+                restore_main_checkout_for_cwd(
+                    state,
+                    preflight.cwd.as_deref(),
+                    preflight.project_id.as_deref(),
+                    None,
+                )?
+            } else {
+                restore_missing_worktree_for_cwd(
+                    state,
+                    preflight.cwd.as_deref(),
+                    preflight.project_id.as_deref(),
+                )?;
+                None
+            }
+        } else {
+            None
+        };
+        #[cfg(test)]
+        state.files.worktree_gate().fire_before_registration();
+        let mut conn = state.db.get()?;
+        let tx = conn.transaction()?;
+        if let Some(ref cwd) = new_cwd {
+            repo::session::set_cwd(&tx, session_id, cwd)?;
+        }
+        let updated = repo::session::unarchive_direct(&tx, session_id)?;
+        if updated == 0 && repo::session::get_row(&tx, session_id)?.is_none() {
+            return Err(Error::msg(format!("session not found: {session_id}")));
+        }
+        tx.commit()?;
     }
     state.events.emit(
         "session/updated",
@@ -785,21 +1011,129 @@ pub fn session_resume(
     session_id: &str,
     cols: Option<u16>,
     rows: Option<u16>,
+    restore_in_main: bool,
 ) -> Result<SpawnedSession> {
     // Dims decide the PTY fork size; None uses the persisted last-applied
     // size before falling back to 80×24. Logged so a garbled-pane report
     // can be traced back to its resume geometry.
-    log::info!("session_resume: session={session_id} cols={cols:?} rows={rows:?}");
+    log::info!(
+        "session_resume: session={session_id} cols={cols:?} rows={rows:?} restore_in_main={restore_in_main}"
+    );
+    let target_claim = state
+        .sessions
+        .try_claim_resume(session_id)
+        .ok_or_else(|| Error::msg(format!("session {session_id} is already being resumed")))?;
+    let mission_changed = {
+        let _write_guard = restore_in_main.then(|| state.files.worktree_gate().write());
+        let _read_guard = (!restore_in_main).then(|| state.files.worktree_gate().read());
+        let preflight = {
+            let conn = state.db.get()?;
+            if let Some(row) = repo::session::get_row(&conn, session_id)? {
+                if row.archived_at.is_none() && row.status != SessionStatus::Running {
+                    let (cwd, project_id, mission_archived) =
+                        effective_session_cwd_and_project(&conn, &row)?;
+                    if !mission_archived {
+                        let mission = row
+                            .mission_id
+                            .as_deref()
+                            .map(|id| repo::mission::get(&conn, id))
+                            .transpose()?
+                            .flatten();
+                        Some((cwd, project_id, mission))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((cwd, project_id, mission)) = preflight {
+            if restore_in_main {
+                let (sibling_rows, _sibling_claims) = if let Some(ref m) = mission {
+                    let conn = state.db.get()?;
+                    acquire_mission_relocation_claims(state, &conn, &m.id, Some(session_id))?
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                let extra_hint = mission.as_ref().and_then(|m| m.cwd.as_deref());
+                let new_session_cwd = restore_main_checkout_for_cwd(
+                    state,
+                    cwd.as_deref(),
+                    project_id.as_deref(),
+                    extra_hint,
+                )?;
+                let mut new_mission_cwd: Option<(String, String)> = None;
+                let mut sibling_updates: Vec<(String, String)> = Vec::new();
+                if let Some(ref m) = mission {
+                    if let Some(target) = restore_main_checkout_for_cwd(
+                        state,
+                        m.cwd.as_deref(),
+                        m.project_id.as_deref().or(project_id.as_deref()),
+                        None,
+                    )? {
+                        let hint = m.cwd.as_deref().or(Some(target.as_str()));
+                        for sibling in sibling_rows {
+                            if sibling.id == session_id {
+                                continue;
+                            }
+                            if let Some(starget) = restore_main_checkout_for_cwd(
+                                state,
+                                sibling.cwd.as_deref(),
+                                sibling.project_id.as_deref().or(m.project_id.as_deref()),
+                                Some(hint.unwrap_or(target.as_str())),
+                            )? {
+                                sibling_updates.push((sibling.id, starget));
+                            }
+                        }
+                        new_mission_cwd = Some((m.id.clone(), target));
+                    }
+                }
+                #[cfg(test)]
+                state.files.worktree_gate().fire_before_registration();
+                let has_mission_update = new_mission_cwd.is_some();
+                if new_session_cwd.is_some()
+                    || new_mission_cwd.is_some()
+                    || !sibling_updates.is_empty()
+                {
+                    let mut conn = state.db.get()?;
+                    let tx = conn.transaction()?;
+                    if let Some(ref target) = new_session_cwd {
+                        repo::session::set_cwd(&tx, session_id, target)?;
+                    }
+                    if let Some((ref mid, ref target)) = new_mission_cwd {
+                        repo::mission::set_cwd(&tx, mid, target)?;
+                    }
+                    for (sid, target) in sibling_updates {
+                        repo::session::set_cwd(&tx, &sid, &target)?;
+                    }
+                    tx.commit()?;
+                }
+                has_mission_update
+            } else {
+                restore_missing_worktree_for_cwd(state, cwd.as_deref(), project_id.as_deref())
+                    .map_err(|e| e.context("session_resume"))?;
+                false
+            }
+        } else {
+            false
+        }
+    };
     let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
     let spawned = state
         .sessions
-        .resume(
+        .resume_claimed(
+            target_claim,
             session_id,
             cols,
             rows,
             &state.app_data_dir,
             state.db.clone(),
             emitter,
+            true,
+            false,
         )
         .map_err(|e| e.context("session_resume"))?;
     state.events.emit(
@@ -809,6 +1143,9 @@ pub fn session_resume(
             mission_id: spawned.mission_id.clone(),
         },
     );
+    if mission_changed {
+        state.events.emit("mission/changed", &());
+    }
     Ok(spawned)
 }
 
@@ -831,6 +1168,24 @@ pub fn session_restart(
         .routers
         .get(mission_id)
         .ok_or_else(|| Error::msg("mission router is not mounted"))?;
+    let restore_target = {
+        let conn = state.db.get()?;
+        if row.archived_at.is_none() {
+            let (cwd, project_id, mission_archived) =
+                effective_session_cwd_and_project(&conn, &row)?;
+            if !mission_archived {
+                Some((cwd, project_id))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    if let Some((cwd, project_id)) = restore_target {
+        restore_missing_worktree_for_cwd(state, cwd.as_deref(), project_id.as_deref())
+            .map_err(|e| e.context("session_restart"))?;
+    }
     let spawned = state
         .sessions
         .restart(
@@ -876,10 +1231,11 @@ pub fn session_fork(
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<SpawnedSession> {
+    let reg_guard = state.files.worktree_gate().read();
     let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
     let spawned = state
         .sessions
-        .spawn_fork(
+        .spawn_fork_with_hooks(
             source_session_id,
             title,
             cols,
@@ -887,6 +1243,11 @@ pub fn session_fork(
             &state.app_data_dir,
             state.db.clone(),
             emitter,
+            || {
+                #[cfg(test)]
+                state.files.worktree_gate().fire_before_registration();
+            },
+            move || drop(reg_guard),
         )
         .map_err(|error| error.context("session_fork"))?;
     log::info!(
@@ -922,6 +1283,32 @@ pub fn session_resume_on_launch(
     rows: Option<u16>,
 ) -> Result<SpawnedSession> {
     log::info!("session_resume: session={session_id} cols={cols:?} rows={rows:?} automatic=true");
+    let missing_worktree_cwd = {
+        let conn = state.db.get()?;
+        if let Some(row) = repo::session::get_row(&conn, session_id)? {
+            let (cwd, project_id, _) = effective_session_cwd_and_project(&conn, &row)?;
+            let project_cwd = match project_id.as_deref() {
+                Some(id) => repo::project::get(&conn, id)?.map(|p| std::path::PathBuf::from(p.cwd)),
+                None => None,
+            };
+            cwd.filter(|cwd| {
+                !cwd.trim().is_empty()
+                    && state
+                        .files
+                        .is_missing_worktree_path(std::path::Path::new(cwd), project_cwd.as_deref())
+            })
+        } else {
+            None
+        }
+    };
+    if let Some(missing_cwd) = missing_worktree_cwd {
+        if let Ok(conn) = state.db.get() {
+            let _ = repo::session::finish_resume_on_launch(&conn, session_id);
+        }
+        let error = Error::msg(format!("working directory does not exist: {missing_cwd}"));
+        log::warn!("session_resume: automatic resume of {session_id} failed: {error}");
+        return Err(error.context("session_resume"));
+    }
     let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
     let result = state.sessions.resume_on_launch(
         session_id,
@@ -964,6 +1351,7 @@ pub fn session_take_resume_on_launch(state: &AppCore, session_id: &str) -> Resul
 /// mission, no orchestrator, no event log (C8.5). Used by the Role
 /// Detail page's "Chat now" button: the user picks a working directory
 /// and gets a one-on-one terminal with the agent's CLI.
+#[cfg(test)]
 pub(crate) fn resolve_direct_start(
     conn: &rusqlite::Connection,
     role_id: &str,
@@ -980,6 +1368,7 @@ pub(crate) fn resolve_direct_start(
 
 /// Working-directory precedence is explicit `cwd`, project cwd, then the
 /// role's own `working_dir`.
+#[cfg(test)]
 pub(crate) fn resolve_direct_start_in(
     conn: &rusqlite::Connection,
     role_id: &str,
@@ -995,166 +1384,196 @@ pub(crate) fn resolve_direct_start_in(
     Ok((role, project_id, cwd))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn session_start_direct_impl_with_speed(
+fn resolve_direct_start_in_with_worktree(
     state: &AppCore,
-    role_id: String,
-    runtime: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-    speed: Option<CodexSpeed>,
-    project_id: Option<String>,
+    role_id: &str,
+    scope: &ProjectScope,
     cwd: Option<String>,
-    cols: Option<u16>,
-    rows: Option<u16>,
-) -> Result<StartDirectSessionOutput> {
-    let (role, project_id, cwd) = {
+    worktree: Option<runner_core::protocol::WorktreeSpec>,
+) -> Result<(Role, Option<String>, Option<String>)> {
+    let (role, explicit_project_cwd) = {
         let conn = state.db.get()?;
-        resolve_direct_start(&conn, &role_id, project_id.as_deref(), cwd)?
+        let role = role::get(&conn, role_id)?;
+        let project_cwd = match scope {
+            ProjectScope::Project(id) => Some(project::get(&conn, id)?.cwd),
+            ProjectScope::Infer | ProjectScope::Root => None,
+        };
+        (role, project_cwd)
     };
-    spawn_direct_chat(
-        state, &role, runtime, model, effort, speed, project_id, cwd, cols, rows,
-    )
+    let mut cwd = match scope {
+        ProjectScope::Project(_) => cwd,
+        ProjectScope::Infer | ProjectScope::Root => cwd.or_else(|| role.working_dir.clone()),
+    };
+    if let Some(spec) = worktree {
+        let explicit_dir = match scope {
+            ProjectScope::Project(_) => cwd.as_deref(),
+            ProjectScope::Infer | ProjectScope::Root => cwd
+                .as_deref()
+                .filter(|dir| role.working_dir.as_deref() != Some(*dir)),
+        };
+        let base_dir = crate::files::worktree::resolve_worktree_base_dir(
+            explicit_dir,
+            explicit_project_cwd.as_deref(),
+            role.working_dir.as_deref(),
+        )?;
+        let created = state
+            .files
+            .worktree_create(base_dir, &spec.branch, spec.base.as_deref())?;
+        cwd = Some(created.path.to_string_lossy().into_owned());
+    }
+    let conn = state.db.get()?;
+    let (project_id, cwd) =
+        project::resolve_scope_with_git(&conn, state.files.git().as_ref(), scope, cwd)?;
+    Ok((role, project_id, cwd))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn spawn_direct_chat(
-    state: &AppCore,
-    role: &Role,
-    runtime: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-    speed: Option<CodexSpeed>,
-    project_id: Option<String>,
-    effective_cwd: Option<String>,
-    cols: Option<u16>,
-    rows: Option<u16>,
-) -> Result<StartDirectSessionOutput> {
-    let first_turn =
-        crate::router::prompt::compose_direct_first_turn(role.system_prompt.as_deref());
-    let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
-    let session = state
-        .sessions
-        .spawn_direct_with_speed(
-            role,
-            runtime.as_deref(),
-            model.as_deref(),
-            effort.as_deref(),
-            speed,
-            project_id.as_deref(),
-            effective_cwd.as_deref(),
-            cols,
-            rows,
-            &state.app_data_dir,
-            state.db.clone(),
-            emitter,
-            first_turn,
-        )
-        .map_err(|e| e.context("session_start_direct"))?;
-    Ok(StartDirectSessionOutput {
-        session,
-        project_id,
-        cwd: effective_cwd,
-    })
+/// Options for starting a direct chat session (role-backed or runtime-direct)
+/// through [`session_start_direct`].
+#[derive(Debug, Clone)]
+pub struct DirectLaunch {
+    /// Role ID for a role-backed chat; `None` starts a role-free runtime chat.
+    pub role_id: Option<String>,
+    /// Raw runtime name: overrides the role's runtime when `role_id` is `Some`,
+    /// or selects the runtime directly when `role_id` is `None`.
+    pub runtime: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub speed: Option<CodexSpeed>,
+    pub scope: ProjectScope,
+    pub cwd: Option<String>,
+    pub worktree: Option<runner_core::protocol::WorktreeSpec>,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+    pub initial_prompt: Option<String>,
 }
 
-#[allow(clippy::too_many_arguments)]
+impl Default for DirectLaunch {
+    fn default() -> Self {
+        Self {
+            role_id: None,
+            runtime: None,
+            model: None,
+            effort: None,
+            speed: None,
+            scope: ProjectScope::Infer,
+            cwd: None,
+            worktree: None,
+            cols: None,
+            rows: None,
+            initial_prompt: None,
+        }
+    }
+}
+
 pub fn session_start_direct(
     state: &AppCore,
-    role_id: String,
-    runtime: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-    scope: ProjectScope,
-    cwd: Option<String>,
-    cols: Option<u16>,
-    rows: Option<u16>,
-) -> Result<SpawnedSession> {
-    session_start_direct_with_speed(
-        state, role_id, runtime, model, effort, None, scope, cwd, cols, rows,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn session_start_direct_with_speed(
-    state: &AppCore,
-    role_id: String,
-    runtime: Option<String>,
-    model: Option<String>,
-    effort: Option<String>,
-    speed: Option<CodexSpeed>,
-    scope: ProjectScope,
-    cwd: Option<String>,
-    cols: Option<u16>,
-    rows: Option<u16>,
-) -> Result<SpawnedSession> {
-    let (role, project_id, cwd) = {
-        let conn = state.db.get()?;
-        resolve_direct_start_in(&conn, &role_id, &scope, cwd)?
-    };
-    Ok(spawn_direct_chat(
-        state, &role, runtime, model, effort, speed, project_id, cwd, cols, rows,
-    )?
-    .session)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn session_start_runtime(
-    state: &AppCore,
-    runtime: &str,
-    scope: ProjectScope,
-    cwd: Option<String>,
-    cols: Option<u16>,
-    rows: Option<u16>,
-    model: Option<String>,
-    effort: Option<String>,
+    launch: DirectLaunch,
 ) -> Result<StartDirectSessionOutput> {
-    session_start_runtime_with_speed(state, runtime, scope, cwd, cols, rows, model, effort, None)
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn session_start_runtime_with_speed(
-    state: &AppCore,
-    runtime: &str,
-    scope: ProjectScope,
-    cwd: Option<String>,
-    cols: Option<u16>,
-    rows: Option<u16>,
-    model: Option<String>,
-    effort: Option<String>,
-    speed: Option<CodexSpeed>,
-) -> Result<StartDirectSessionOutput> {
-    let (project_id, cwd) = {
-        let conn = state.db.get()?;
-        project::resolve_scope(&conn, &scope, cwd)?
-    };
-    let mut role = runtime_direct_role(runtime, None, model.as_deref(), effort.as_deref())?;
-    if crate::runtimes::for_key(runtime).capabilities().codex_speed {
-        role.codex_speed = speed;
-    }
-    let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
-    let spawned = state
-        .sessions
-        .spawn_runtime_direct(
-            &role,
-            project_id.as_deref(),
-            cwd.as_deref(),
-            cols,
-            rows,
-            &state.app_data_dir,
-            state.db.clone(),
-            emitter,
-        )
-        .map_err(|e| e.context("session_start_runtime"))?;
-    state.events.emit(
-        "session/updated",
-        &serde_json::json!({ "session_id": spawned.id }),
-    );
-    Ok(StartDirectSessionOutput {
-        session: spawned,
-        project_id,
+    let DirectLaunch {
+        role_id,
+        runtime,
+        model,
+        effort,
+        speed,
+        scope,
         cwd,
-    })
+        worktree,
+        cols,
+        rows,
+        initial_prompt,
+    } = launch;
+    match (role_id, runtime) {
+        (Some(role_id), runtime) => {
+            let reg_guard = state.files.worktree_gate().read();
+            let (role, project_id, cwd) =
+                resolve_direct_start_in_with_worktree(state, &role_id, &scope, cwd, worktree)?;
+            #[cfg(test)]
+            state.files.worktree_gate().fire_before_registration();
+            let first_turn =
+                crate::router::prompt::compose_direct_first_turn(role.system_prompt.as_deref());
+            let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
+            let session = state
+                .sessions
+                .spawn_direct_after_insert(
+                    &role,
+                    crate::session::manager::DirectLaunch {
+                        runtime_override: runtime,
+                        model_override: model,
+                        effort_override: effort,
+                        speed_override: speed,
+                        project_id: project_id.clone(),
+                        cwd: cwd.clone(),
+                        cols,
+                        rows,
+                        first_turn,
+                        initial_prompt,
+                        runtime_direct: false,
+                    },
+                    &state.app_data_dir,
+                    state.db.clone(),
+                    emitter,
+                    move || drop(reg_guard),
+                )
+                .map_err(|e| e.context("session_start_direct"))?;
+            crate::ops::onboarding::mark_completed_on_activity(state)?;
+            Ok(StartDirectSessionOutput {
+                session,
+                project_id,
+                cwd,
+            })
+        }
+        (None, Some(runtime)) => {
+            let mut role =
+                runtime_direct_role(&runtime, None, model.as_deref(), effort.as_deref())?;
+            if crate::runtimes::for_key(&runtime)
+                .capabilities()
+                .codex_speed
+            {
+                role.codex_speed = speed;
+            }
+            let reg_guard = state.files.worktree_gate().read();
+            let cwd = resolve_worktree_before_start(state, &scope, cwd, worktree)?;
+            let (project_id, cwd) = {
+                let conn = state.db.get()?;
+                project::resolve_scope_with_git(&conn, state.files.git().as_ref(), &scope, cwd)?
+            };
+            #[cfg(test)]
+            state.files.worktree_gate().fire_before_registration();
+            let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
+            let session = state
+                .sessions
+                .spawn_direct_after_insert(
+                    &role,
+                    crate::session::manager::DirectLaunch {
+                        project_id: project_id.clone(),
+                        cwd: cwd.clone(),
+                        cols,
+                        rows,
+                        initial_prompt,
+                        runtime_direct: true,
+                        ..Default::default()
+                    },
+                    &state.app_data_dir,
+                    state.db.clone(),
+                    emitter,
+                    move || drop(reg_guard),
+                )
+                .map_err(|e| e.context("session_start_runtime"))?;
+            if role.runtime != Runtime::Shell.key() {
+                crate::ops::onboarding::mark_completed_on_activity(state)?;
+            }
+            state.events.emit(
+                "session/updated",
+                &serde_json::json!({ "session_id": session.id }),
+            );
+            Ok(StartDirectSessionOutput {
+                session,
+                project_id,
+                cwd,
+            })
+        }
+        (None, None) => Err(Error::msg("one of role_id or runtime is required")),
+    }
 }
 
 fn resolve_shell_command(shell: Option<String>) -> Result<String> {
@@ -1192,6 +1611,33 @@ fn windows_shell_command(path: &str, comspec: String) -> String {
 
 /// Spawn the user's configured login shell for a caller that may pass only a
 /// directory: without `project_id`, the project is inferred from `cwd`.
+fn resolve_worktree_before_start(
+    state: &AppCore,
+    scope: &ProjectScope,
+    cwd: Option<String>,
+    worktree: Option<runner_core::protocol::WorktreeSpec>,
+) -> Result<Option<String>> {
+    let explicit_project_cwd = match scope {
+        ProjectScope::Project(id) => {
+            let conn = state.db.get()?;
+            Some(project::get(&conn, id)?.cwd)
+        }
+        ProjectScope::Infer | ProjectScope::Root => None,
+    };
+    let Some(spec) = worktree else {
+        return Ok(cwd);
+    };
+    let base_dir = crate::files::worktree::resolve_worktree_base_dir(
+        cwd.as_deref(),
+        explicit_project_cwd.as_deref(),
+        None,
+    )?;
+    let created = state
+        .files
+        .worktree_create(base_dir, &spec.branch, spec.base.as_deref())?;
+    Ok(Some(created.path.to_string_lossy().into_owned()))
+}
+
 pub fn session_start_shell(
     state: &AppCore,
     project_id: Option<String>,
@@ -1199,7 +1645,14 @@ pub fn session_start_shell(
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<SpawnedSession> {
-    session_start_shell_in(state, ProjectScope::or_infer(project_id), cwd, cols, rows)
+    session_start_shell_in(
+        state,
+        ProjectScope::or_infer(project_id),
+        cwd,
+        cols,
+        rows,
+        None,
+    )
 }
 
 /// Spawn the user's configured login shell as a runtime-only direct session
@@ -1211,25 +1664,35 @@ pub fn session_start_shell_in(
     cwd: Option<String>,
     cols: Option<u16>,
     rows: Option<u16>,
+    worktree: Option<runner_core::protocol::WorktreeSpec>,
 ) -> Result<SpawnedSession> {
-    let (project_id, cwd) = {
-        let conn = state.db.get()?;
-        project::resolve_scope(&conn, &scope, cwd)?
-    };
     let command = resolve_shell_command(std::env::var("SHELL").ok())?;
     let role = runtime_direct_role(Runtime::Shell.key(), Some(&command), None, None)?;
+    let reg_guard = state.files.worktree_gate().read();
+    let cwd = resolve_worktree_before_start(state, &scope, cwd, worktree)?;
+    let (project_id, cwd) = {
+        let conn = state.db.get()?;
+        project::resolve_scope_with_git(&conn, state.files.git().as_ref(), &scope, cwd)?
+    };
+    #[cfg(test)]
+    state.files.worktree_gate().fire_before_registration();
     let emitter: Arc<dyn SessionEvents> = Arc::new(state.session_events());
     let spawned = state
         .sessions
-        .spawn_runtime_direct(
+        .spawn_direct_after_insert(
             &role,
-            project_id.as_deref(),
-            cwd.as_deref(),
-            cols,
-            rows,
+            crate::session::manager::DirectLaunch {
+                project_id,
+                cwd,
+                cols,
+                rows,
+                runtime_direct: true,
+                ..Default::default()
+            },
             &state.app_data_dir,
             state.db.clone(),
             emitter,
+            move || drop(reg_guard),
         )
         .map_err(|e| Error::msg(format!("session_start_shell: {e}")))?;
     state.events.emit(
@@ -1335,32 +1798,25 @@ pub fn session_start_chat(
     state: &AppCore,
     args: runner_core::protocol::StartDirectSessionArgs,
 ) -> Result<StartDirectSessionOutput> {
-    match (args.role_id, args.runtime) {
-        (Some(role_id), runtime) => session_start_direct_impl_with_speed(
-            state,
-            role_id,
-            runtime.map(|runtime| runtime.to_string()),
-            args.model,
-            args.effort,
-            args.speed,
-            args.project_id,
-            args.cwd,
-            None,
-            None,
-        ),
-        (None, Some(runtime)) => session_start_runtime_with_speed(
-            state,
-            runtime.key(),
-            crate::ops::project::ProjectScope::or_infer(args.project_id),
-            args.cwd,
-            None,
-            None,
-            args.model,
-            args.effort,
-            args.speed,
-        ),
-        (None, None) => Err(Error::msg("one of role_id or runtime is required")),
-    }
+    let scope = args
+        .scope
+        .unwrap_or_else(|| ProjectScope::or_infer(args.project_id));
+    session_start_direct(
+        state,
+        DirectLaunch {
+            role_id: args.role_id,
+            runtime: args.runtime.map(|runtime| runtime.to_string()),
+            model: args.model,
+            effort: args.effort,
+            speed: args.speed,
+            scope,
+            cwd: args.cwd,
+            worktree: args.worktree,
+            cols: args.cols,
+            rows: args.rows,
+            initial_prompt: args.initial_prompt,
+        },
+    )
 }
 
 pub fn session_list_with_activity(state: &AppCore) -> Result<Vec<serde_json::Value>> {

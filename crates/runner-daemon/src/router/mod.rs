@@ -74,7 +74,8 @@ pub trait StdinInjector: Send + Sync + 'static {
         listener: Weak<dyn SessionDeliveryListener>,
     );
 
-    /// Readiness for a report to a linked chat: idle only, and a draft holds it without a cap.
+    /// Readiness for a report to a linked chat: idle only, and a screen-observed draft shares the
+    /// ten-minute fallback cap while native editor drafts stay uncapped (#1409).
     fn report_readiness(&self, session_id: &str) -> DeliveryReadiness;
 
     /// The input gate for a report, or `None` unless the session is idle and free.
@@ -1018,6 +1019,22 @@ impl RouterRegistry {
 
     pub fn get(&self, mission_id: &str) -> Option<Arc<Router>> {
         self.routers.lock().unwrap().get(mission_id).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_for_test(
+        self: &Arc<Self>,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let registry = Arc::clone(self);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = registry.routers.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = unlock_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        (unlock_tx, holder)
     }
 
     /// A person stopped `session_id`; if it is an interrupted member, its mark clears.

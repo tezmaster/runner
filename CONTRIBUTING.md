@@ -8,6 +8,7 @@ Pull requests written by AI coding agents are welcome. This page is addressed to
 - For other changes, link the issue when one exists.
 - One change per pull request. No unrelated refactors, formatting sweeps or dependency bumps riding along.
 - Runner's design files are kept by the maintainer in a separate, private design repo; a pull request does not change them.
+- **Runtime support tiers.** Claude Code, Codex, Antigravity CLI and pi are Runner's four first-class runtimes, actively developed and tested by the maintainer. All other runtimes — Grok Build, GitHub Copilot CLI, Cursor, OpenCode v2, TRAE CLI, and any additional runtime — are community-supported: fixes, upstream compatibility updates, and new adapters rely mainly on community issues and pull requests following the [runtime integration checklist](docs/arch/runtime-integration.md).
 
 ## Which parts of AGENTS.md apply
 
@@ -19,7 +20,7 @@ A pull request is ready for review when it proves the change works:
 
 1. **The automated gates pass.** Run `make verify` (check, test, Clippy and format check), or the CI commands listed under Development Commands in AGENTS.md; on Windows use the commands in [Windows validation](docs/arch/windows.md#validation). CI must then be green on both macOS and Windows. Windows CI often fails on imports or helpers used only by `cfg(unix)` tests; gate them with `#[cfg(unix)]`.
 2. **Changed behavior has tests.** A fix comes with a test that fails without it wherever the behavior can be tested automatically.
-3. **Live checks follow [Test Scope](AGENTS.md#test-scope).** List the behaviors your diff changes, choose the checks that cover them from the [live regression suite](docs/tests/regression/README.md) plus your own, give the reason for each, and run them in the development app (`make run`).
+3. **Live checks follow [Test Scope](AGENTS.md#test-scope).** Any UI change, any change whose behavior can be tested by clicking or operating the running app's UI (even when in-process tests cover the logic), or any refactor that changes GPUI ownership/reactivity or `core-review` wiring requires live checks in the development app (`make run`); only mechanical refactors (moves, renames, dead-code removal, or extracting plain structs/helpers with no reactivity or control-flow changes), test-only fixes, documentation, and non-UI changes with no app-UI surface skip them. List the behaviors your diff changes, choose the checks that cover them from the [live regression suite](docs/tests/regression/README.md) plus your own, give the reason for each, and run them.
 4. **The pull request body carries the evidence:** each command with its exit code, each live check with its result, before and after screenshots of any UI change on every platform it touches, and anything you could not verify, with the reason. A check without evidence counts as not run.
 
 ## Pull request shape

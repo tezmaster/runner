@@ -62,8 +62,10 @@ pub struct SelectOption {
     label_source: crate::i18n::Text,
     description_source: Option<crate::i18n::Text>,
     trigger_description_source: Option<crate::i18n::Text>,
+    trailing_hint_source: Option<crate::i18n::Text>,
     pub description: Option<SharedString>,
     pub trigger_description: Option<SharedString>,
+    pub trailing_hint: Option<SharedString>,
     pub separator_before: bool,
     pub danger: bool,
     pub disabled: bool,
@@ -85,8 +87,10 @@ impl SelectOption {
             tags: Vec::new(),
             description_source: None,
             trigger_description_source: None,
+            trailing_hint_source: None,
             description: None,
             trigger_description: None,
+            trailing_hint: None,
             separator_before: false,
             danger: false,
             disabled: false,
@@ -143,6 +147,13 @@ impl SelectOption {
         self
     }
 
+    pub fn trailing_hint(mut self, hint: impl Into<crate::i18n::Text>) -> Self {
+        let source = hint.into();
+        self.trailing_hint = Some(source.resolve());
+        self.trailing_hint_source = Some(source);
+        self
+    }
+
     pub fn separator_before(mut self, separator: bool) -> Self {
         self.separator_before = separator;
         self
@@ -170,6 +181,9 @@ impl SelectOption {
         }
         if let Some(source) = &self.trigger_description_source {
             self.trigger_description = Some(source.resolve());
+        }
+        if let Some(source) = &self.trailing_hint_source {
+            self.trailing_hint = Some(source.resolve());
         }
     }
 
@@ -470,6 +484,10 @@ impl StyledSelect {
 
     pub fn is_disabled(&self) -> bool {
         self.disabled
+    }
+
+    pub fn is_open(&self) -> bool {
+        self.state.is_open()
     }
 
     /// The option the select currently shows, if it holds one.
@@ -1259,6 +1277,15 @@ pub(crate) fn option_menu(
                             .child(description)
                     })),
             )
+            .children(option.trailing_hint.map(|hint| {
+                div()
+                    .debug_selector(|| format!("STYLED_SELECT_HINT_{index}"))
+                    .flex_none()
+                    .pl_2()
+                    .text_size(theme::text_meta())
+                    .text_color(theme::faint())
+                    .child(hint)
+            }))
             .when(
                 active && !style.detailed && !style.compact && !style.wrapped,
                 |row| {
@@ -1404,7 +1431,10 @@ pub(crate) fn rerender_after_draw(window: &Window, cx: &mut App) {
 /// Options with descriptions read best on one line each, so their menu grows
 /// to fit them instead of wrapping inside the trigger's width.
 pub(crate) fn option_menu_width(options: &[SelectOption], min: Pixels, zoom: f32) -> PopupWidth {
-    if options.iter().any(|option| option.description.is_some()) {
+    if options
+        .iter()
+        .any(|option| option.description.is_some() || option.trailing_hint.is_some())
+    {
         PopupWidth::Fit {
             min,
             max: px(480.) * zoom,
@@ -1431,20 +1461,34 @@ pub fn runtime_description(
     crate::i18n::message(key)
 }
 
+fn effort_label_key(value: &str) -> Option<&'static str> {
+    match value {
+        "" | "default" => Some("word.default"),
+        "low" => Some("effort.low"),
+        "medium" => Some("effort.medium"),
+        "high" => Some("effort.high"),
+        "xhigh" => Some("effort.xhigh"),
+        "max" => Some("effort.max"),
+        "ultra" => Some("effort.ultra"),
+        "minimal" => Some("effort.minimal"),
+        "none" => Some("effort.none"),
+        _ => None,
+    }
+}
+
 pub fn effort_label(value: &str, fallback: &str) -> crate::i18n::Text {
-    let key = match value {
-        "" | "default" => "word.default",
-        "low" => "effort.low",
-        "medium" => "effort.medium",
-        "high" => "effort.high",
-        "xhigh" => "effort.xhigh",
-        "max" => "effort.max",
-        "ultra" => "effort.ultra",
-        "minimal" => "effort.minimal",
-        "none" => "effort.none",
-        _ => return fallback.into(),
-    };
-    crate::i18n::localized_label(key, fallback)
+    match effort_label_key(value) {
+        Some(key) => crate::i18n::localized_label(key, fallback),
+        None => fallback.into(),
+    }
+}
+
+/// Display label for a stored effort id, resolved from the active locale catalog.
+pub fn effort_display_label(value: &str) -> crate::i18n::Text {
+    match effort_label_key(value) {
+        Some(key) => crate::i18n::message(key),
+        None => value.into(),
+    }
 }
 
 pub fn effort_option(
@@ -1502,8 +1546,9 @@ mod tests {
 
     fn press_key(visual: &mut VisualTestContext, key: &str) {
         visual.simulate_keystrokes(key);
+        let os = visual.read(|cx| cx.platform_info().os);
         visual.simulate_event(KeyUpEvent {
-            keystroke: Keystroke::parse(key).unwrap(),
+            keystroke: Keystroke::parse_with_os(key, os).unwrap(),
         });
         visual.run_until_parked();
     }

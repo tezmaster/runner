@@ -2,6 +2,7 @@ use super::*;
 
 impl NativeRoot {
     pub(crate) fn handle_app_store_update(&mut self, cx: &mut Context<Self>) {
+        let _turn = crate::stall_watchdog::enter_turn("root.store_update");
         let core = self.core(cx).clone();
         let enabled = self.settings(cx).usage_runtimes();
         let checked: Vec<_> = enabled
@@ -15,16 +16,21 @@ impl NativeRoot {
             .collect();
         let store = self.app_store.read(cx);
         if store.daemon_disconnected || store.revisions.restart != self.store_revisions.restart {
-            self.usage_checked = None;
+            self.usage.clear_daemon_sync();
         }
         if !store.daemon_disconnected
-            && self.usage_checked.as_ref() != Some(&checked)
+            && self.usage.checked.as_ref() != Some(&checked)
             && core.usage_set_checked(checked.clone()).is_ok()
         {
-            self.usage_checked = Some(checked);
+            self.usage.checked = Some(checked);
         }
-        if core.usage_set_enabled(enabled).unwrap_or(false) {
-            cx.notify();
+        if !store.daemon_disconnected && self.usage.enabled.as_ref() != Some(&enabled) {
+            if let Ok(changed) = core.usage_set_enabled(enabled.clone()) {
+                self.usage.enabled = Some(enabled);
+                if changed {
+                    cx.notify();
+                }
+            }
         }
         let revisions = self.app_store.read(cx).revisions;
         let previous = self.store_revisions;
@@ -57,9 +63,8 @@ impl NativeRoot {
 
         if revisions.settings != previous.settings {
             let settings = self.settings(cx).clone();
-            self.chat_surfaces.open.close_off(&settings, false);
-            for panel in self.chat_panels_by_tab.values_mut() {
-                panel.surfaces.close_off(&settings, false);
+            if !settings.show_side_panel {
+                self.side_panel.clear_all_maximized();
             }
             self.sync_role_page_size(cx);
             self.sync_crew_page_size(cx);
@@ -81,6 +86,12 @@ impl NativeRoot {
                     .update(cx, |select, cx| select.set_value(value, cx));
             }
         }
+        if revisions.settings != previous.settings
+            || revisions.locale != previous.locale
+            || revisions.full_refresh != previous.full_refresh
+        {
+            self.sync_file_link_editor_select(cx);
+        }
         if revisions.locale != previous.locale {
             self.toasts.relocalize();
             self.command_palette
@@ -99,7 +110,8 @@ impl NativeRoot {
                 self.error = None;
             }
             if store.daemon_disconnected {
-                self.maximized_panes.clear();
+                self.panes.clear_maximized();
+                self.side_panel.clear_all_maximized();
                 self.toasts.dismiss();
             } else if store.daemon_notice.is_some() || store.error.is_none() {
                 self.chat_error = None;
@@ -135,13 +147,14 @@ impl NativeRoot {
         if reactions.prune_window_state {
             self.prune_store_dependent_window_state(cx);
         }
-        if revisions.roles != previous.roles
-            && self
-                .active_chat_detail
-                .as_ref()
-                .is_some_and(|detail| detail.role_id.is_some())
+        if revisions.sessions != previous.sessions
+            || (revisions.roles != previous.roles
+                && self
+                    .active_chat_detail
+                    .as_ref()
+                    .is_some_and(|detail| detail.role_id.is_some()))
         {
-            self.sync_active_chat_detail(cx);
+            self.sync_cached_active_chat_detail(cx);
         }
         if reactions.reload_role_surfaces {
             match self.route.clone() {
@@ -159,6 +172,14 @@ impl NativeRoot {
         }
         if reactions.apply_terminal_settings {
             self.apply_terminal_settings(cx);
+        }
+
+        if (revisions.settings != previous.settings
+            || revisions.onboarding != previous.onboarding
+            || revisions.crews != previous.crews)
+            && self.setup_visible(cx)
+        {
+            self.setup.refresh(&self.app_store, cx);
         }
 
         if reactions.notify_shell() || (reactions.terminal_wake && self.route.terminal_visible()) {

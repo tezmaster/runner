@@ -30,12 +30,18 @@ Every public `runner` command and option below comes from the CLI shipped with t
 - [runner project create](#runner-project-create)
 - [runner project rename](#runner-project-rename)
 - [runner project delete](#runner-project-delete)
+- [runner worktree](#runner-worktree)
+- [runner worktree create](#runner-worktree-create)
+- [runner worktree list](#runner-worktree-list)
+- [runner worktree remove](#runner-worktree-remove)
 - [runner role](#runner-role)
 - [runner role list](#runner-role-list)
 - [runner role show](#runner-role-show)
 - [runner role create](#runner-role-create)
 - [runner role update](#runner-role-update)
 - [runner role delete](#runner-role-delete)
+- [runner role export](#runner-role-export)
+- [runner role import](#runner-role-import)
 - [runner crew](#runner-crew)
 - [runner crew list](#runner-crew-list)
 - [runner crew show](#runner-crew-show)
@@ -46,6 +52,8 @@ Every public `runner` command and option below comes from the CLI shipped with t
 - [runner crew set](#runner-crew-set)
 - [runner crew remove](#runner-crew-remove)
 - [runner crew order](#runner-crew-order)
+- [runner crew export](#runner-crew-export)
+- [runner crew import](#runner-crew-import)
 - [runner mission](#runner-mission)
 - [runner mission list](#runner-mission-list)
 - [runner mission show](#runner-mission-show)
@@ -90,8 +98,8 @@ USAGE
   runner status
   runner daemon status|stop
   runner project list|show|create|rename|delete
-  runner role list|show|create|update|delete
-  runner crew list|show|create|update|delete|add|set|remove|order
+  runner role list|show|create|update|delete|export|import
+  runner crew list|show|create|update|delete|add|set|remove|order|export|import
   runner mission list|show|start|stop|resume|archive|unarchive|rename|pin|unpin|move|link|unlink|feed|answer
   runner chat start
   runner session list|show|stop|archive|resume|restart
@@ -105,7 +113,8 @@ OUTPUT
   -q       print only result ids
 
 CONTEXT
-  Inside a mission, msg post/read, signal, and ask use the event log directly.
+  Inside a mission, msg post/read, signal, and ask apply only to the caller's own mission
+  and use the event log directly; --mission naming another mission is refused.
   msg read optionally queries the existing daemon for a read cursor; offline reads still work.
   Outside, mission-scoped writes require --mission; --as names a roster handle.
 
@@ -121,6 +130,7 @@ runner — version-matched guide for agents
 DISCOVER
   runner status
   runner project --help
+  runner worktree --help
   runner role --help
   runner crew --help
   runner mission --help
@@ -215,6 +225,8 @@ OUTSIDE RUNNER
 
 IDENTITY
   Inside a mission, mission commands carry the caller's own handle.
+  Inside a mission, msg post, signal, and ask apply only to your own mission; passing --mission
+  for another mission is refused — ask the person instead.
   Outside a mission, --as <handle> names a roster slot and is refused if that handle is not in the roster.
   Outside a mission with no --as, the caller is the person at the app.
   Do not use --as to speak as another agent's slot; it exists for a slot you hold.
@@ -228,20 +240,21 @@ Operate Runner missions, crews, roles, projects, and chats.
 Usage: runner [OPTIONS] <COMMAND>
 
 Commands:
-  remote   Connect this computer to your remote access account
-  daemon   Inspect or stop the local daemon
-  status   Check whether Runner is running
-  project  Manage projects
-  role     Manage reusable agent roles
-  crew     Manage crews and their slots
-  mission  Manage crew missions
-  chat     Start direct chats
-  session  Inspect and manage sessions
-  msg      Post to or read a mission log
-  signal   Emit a typed signal
-  ask      Ask the person at the app
-  call     Call any registered socket tool
-  help     Print the command reference
+  remote    Connect this computer to your remote access account
+  daemon    Inspect or stop the local daemon
+  status    Check whether Runner is running
+  project   Manage projects
+  worktree  Manage git worktrees
+  role      Manage reusable agent roles
+  crew      Manage crews and their slots
+  mission   Manage crew missions
+  chat      Start direct chats
+  session   Inspect and manage sessions
+  msg       Post to or read a mission log
+  signal    Emit a typed signal
+  ask       Ask the person at the app
+  call      Call any registered socket tool
+  help      Print the command reference
 
 Options:
       --json     Print the tool result as exact JSON
@@ -584,6 +597,76 @@ Options:
   -h, --help   Print help
 ```
 
+## runner worktree
+
+```text
+Manage git worktrees
+
+Usage: runner worktree [OPTIONS] <COMMAND>
+
+Commands:
+  create  Create or reuse a linked git worktree under .worktrees/
+  list    List worktrees in the repository
+  remove  Remove a linked git worktree under .worktrees/
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+```
+
+## runner worktree create
+
+```text
+Create or reuse a linked git worktree under .worktrees/
+
+Usage: runner worktree create [OPTIONS] <BRANCH>
+
+Arguments:
+  <BRANCH>  Branch name for the worktree
+
+Options:
+      --json               Print the tool result as exact JSON
+      --project <PROJECT>  Project ID or exact name whose directory holds the repository
+      --cwd <CWD>          Directory inside the repository; defaults to the current directory
+  -q                       Print only result IDs
+      --base <BASE>        Base ref for a new branch; defaults to origin/HEAD or the main checkout's HEAD
+  -h, --help               Print help
+```
+
+## runner worktree list
+
+```text
+List worktrees in the repository
+
+Usage: runner worktree list [OPTIONS]
+
+Options:
+      --json               Print the tool result as exact JSON
+      --project <PROJECT>  Project ID or exact name whose repository to inspect
+      --cwd <CWD>          Directory inside the repository; defaults to the current directory
+  -q                       Print only result IDs
+  -h, --help               Print help
+```
+
+## runner worktree remove
+
+```text
+Remove a linked git worktree under .worktrees/
+
+Usage: runner worktree remove [OPTIONS] <TARGET>
+
+Arguments:
+  <TARGET>  Branch name or path of the worktree to remove
+
+Options:
+      --json               Print the tool result as exact JSON
+      --project <PROJECT>  Project ID or exact name whose repository holds the worktree
+      --cwd <CWD>          Directory inside the repository; defaults to the current directory
+  -q                       Print only result IDs
+  -h, --help               Print help
+```
+
 ## runner role
 
 ```text
@@ -597,6 +680,8 @@ Commands:
   create  Create a role
   update  Update a role
   delete  Delete a role
+  export  Export a role to a `.role.toml` template
+  import  Import a standalone `.role.toml` template offline
 
 Options:
       --json  Print the tool result as exact JSON
@@ -701,6 +786,42 @@ Options:
   -h, --help  Print help
 ```
 
+## runner role export
+
+```text
+Export a role to a `.role.toml` template
+
+Usage: runner role export [OPTIONS] <ROLE>
+
+Arguments:
+  <ROLE>
+
+Options:
+      --json             Print the tool result as exact JSON
+  -o, --output <OUTPUT>  Write the template atomically to this file instead of stdout
+  -q                     Print only result IDs
+  -h, --help             Print help
+```
+
+## runner role import
+
+```text
+Import a standalone `.role.toml` template offline
+
+Usage: runner role import [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  Path to a local `.role.toml` file, or `-` for stdin
+
+Options:
+      --handle <HANDLE>    Override the imported role handle
+      --json               Print the tool result as exact JSON
+  -q                       Print only result IDs
+      --runtime <RUNTIME>  Replace the template runtime; resets model, effort, and speed when changed
+      --dry-run            Print the import plan without creating anything
+  -h, --help               Print help
+```
+
 ## runner crew
 
 ```text
@@ -718,6 +839,8 @@ Commands:
   set     Update one crew slot by handle
   remove  Remove a slot from a crew
   order   Reorder every crew slot by handle
+  export  Export a crew and its referenced roles to a `.crew.toml` template
+  import  Import a `.crew.toml` template offline, creating all roles fresh
 
 Options:
       --json  Print the tool result as exact JSON
@@ -883,6 +1006,42 @@ Options:
   -h, --help  Print help
 ```
 
+## runner crew export
+
+```text
+Export a crew and its referenced roles to a `.crew.toml` template
+
+Usage: runner crew export [OPTIONS] <CREW>
+
+Arguments:
+  <CREW>
+
+Options:
+      --json             Print the tool result as exact JSON
+  -o, --output <OUTPUT>  Write the template atomically to this file instead of stdout
+  -q                     Print only result IDs
+  -h, --help             Print help
+```
+
+## runner crew import
+
+```text
+Import a `.crew.toml` template offline, creating all roles fresh
+
+Usage: runner crew import [OPTIONS] <FILE>
+
+Arguments:
+  <FILE>  Path to a local `.crew.toml` file, or `-` for stdin
+
+Options:
+      --json                   Print the tool result as exact JSON
+      --name <NAME>            Override the imported crew name
+      --map-runtime <FROM=TO>  Map a runtime (<from>=<to>); repeat as needed
+  -q                           Print only result IDs
+      --dry-run                Print the import plan without creating anything
+  -h, --help                   Print help
+```
+
 ## runner mission
 
 ```text
@@ -962,6 +1121,8 @@ Options:
       --title <TITLE>          Mission title
       --project <PROJECT>      Project ID or exact name whose directory the mission uses
       --cwd <CWD>              Mission directory; defaults to the current directory
+      --worktree <WORKTREE>    Create or reuse a linked git worktree for the mission
+      --base <BASE>            Base ref for a new worktree branch; requires --worktree
       --no-report              Link the mission to this chat without typing reports into it
   -h, --help                   Print help
 ```
@@ -1242,15 +1403,17 @@ Arguments:
   [ROLE]
 
 Options:
-      --json               Print the tool result as exact JSON
-      --runtime <RUNTIME>  Start a role-free chat with this runtime
-      --model <MODEL>      Model override
-  -q                       Print only result IDs
-      --effort <EFFORT>    Reasoning effort override
-      --speed <SPEED>      Codex Speed override: inherit, standard, or fast [possible values: inherit, standard, fast]
-      --project <PROJECT>  Project ID or exact name whose directory the chat uses
-      --cwd <CWD>          Chat directory; defaults to the current directory
-  -h, --help               Print help
+      --json                 Print the tool result as exact JSON
+      --runtime <RUNTIME>    Start a role-free chat with this runtime
+      --model <MODEL>        Model override
+  -q                         Print only result IDs
+      --effort <EFFORT>      Reasoning effort override
+      --speed <SPEED>        Codex Speed override: inherit, standard, or fast [possible values: inherit, standard, fast]
+      --project <PROJECT>    Project ID or exact name whose directory the chat uses
+      --cwd <CWD>            Chat directory; defaults to the current directory
+      --worktree <WORKTREE>  Create or reuse a linked git worktree for the chat
+      --base <BASE>          Base ref for a new worktree branch; requires --worktree
+  -h, --help                 Print help
 ```
 
 ## runner session
@@ -1398,7 +1561,7 @@ Arguments:
 Options:
       --json               Print the tool result as exact JSON
       --to <TO>            Address a roster handle; repeat for several recipients
-      --mission <MISSION>  Mission ID or unique prefix; required outside a mission
+      --mission <MISSION>  Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission
   -q                       Print only result IDs
       --as <FROM>          Attribute the message to this roster handle
   -h, --help               Print help
@@ -1434,7 +1597,7 @@ Arguments:
 Options:
       --json               Print the tool result as exact JSON
       --payload <PAYLOAD>  JSON object carried by the signal
-      --mission <MISSION>  Mission ID or unique prefix; required outside a mission
+      --mission <MISSION>  Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission
   -q                       Print only result IDs
       --as <FROM>          Attribute the signal to this roster handle
   -h, --help               Print help
@@ -1455,7 +1618,7 @@ Options:
       --json               Print the tool result as exact JSON
       --choices <CHOICES>  Comma-separated choices for the person
   -q                       Print only result IDs
-      --mission <MISSION>  Mission ID or unique prefix; required outside a mission
+      --mission <MISSION>  Mission ID or unique prefix; required outside a mission; inside one, only the caller's own mission
       --as <FROM>          Attribute the question to this roster handle
   -h, --help               Print help
 ```

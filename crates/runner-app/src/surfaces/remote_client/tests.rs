@@ -56,6 +56,7 @@ impl TerminalSubscription for Frames {
     }
 }
 type MarkViewedHook = Box<dyn FnMut(&Fake, &str) + Send>;
+type ClaimHook = Box<dyn FnMut(&Fake) + Send>;
 
 pub(crate) struct Fake {
     base: runner_daemon::daemon::InProcessTransport,
@@ -74,9 +75,12 @@ pub(crate) struct Fake {
     pair_ops: Mutex<Vec<&'static str>>,
     refusal: Mutex<Option<String>>,
     attaches: Mutex<Vec<RemoteTerminal>>,
-    input: Mutex<Vec<(String, Vec<u8>)>>,
+    pub(crate) input: Mutex<Vec<(String, Vec<u8>)>>,
     sizes: Mutex<Vec<(String, u16, u16)>>,
     takes: Mutex<Vec<(String, String, u16, u16)>>,
+    claims: Mutex<Vec<(String, String, u16, u16)>>,
+    frame_seq: AtomicUsize,
+    on_claim: Mutex<Option<ClaimHook>>,
     controller: Mutex<TerminalController>,
     frame_senders: Mutex<Vec<mpsc::Sender<Result<TerminalFrame, ClientError>>>>,
     frame_entries: Mutex<Vec<mpsc::Receiver<()>>>,
@@ -84,6 +88,7 @@ pub(crate) struct Fake {
     fail_attach: AtomicBool,
     fail_input: AtomicBool,
     fail_take: AtomicBool,
+    fail_claim: AtomicBool,
     fail_directory: AtomicBool,
     overview_gates: Mutex<HashMap<String, mpsc::Receiver<()>>>,
     overview_started: Mutex<Option<mpsc::Sender<String>>>,
@@ -93,6 +98,7 @@ pub(crate) struct Fake {
     features: Mutex<Vec<String>>,
     action_requests: Mutex<Vec<(String, serde_json::Value)>>,
     local_requests: Mutex<Vec<std::mem::Discriminant<Request>>>,
+    local_auth_calls: Mutex<Vec<&'static str>>,
     action_results:
         Mutex<HashMap<String, std::collections::VecDeque<Result<serde_json::Value, ClientError>>>>,
     on_mark_viewed: Mutex<Option<MarkViewedHook>>,
@@ -194,6 +200,10 @@ impl Fake {
         self.local_requests.lock().unwrap().len()
     }
 
+    pub(crate) fn next_seq(&self) -> u64 {
+        self.frame_seq.fetch_add(1, Ordering::SeqCst) as u64
+    }
+
     pub(crate) fn attach_count(&self) -> usize {
         self.attaches.lock().unwrap().len()
     }
@@ -227,6 +237,22 @@ impl Transport for Fake {
             }
             Request::remote_status {} => {
                 Response::remote_status(Ok(self.status.lock().unwrap().clone()))
+            }
+            Request::remote_logout {} => {
+                self.local_auth_calls.lock().unwrap().push("logout");
+                *self.status.lock().unwrap() = RemoteStatus {
+                    state: RemoteState::Off,
+                    ..Default::default()
+                };
+                Response::remote_logout(Ok(runner_core::remote::RemoteLogout::Removed))
+            }
+            Request::remote_reset_identity {} => {
+                self.local_auth_calls.lock().unwrap().push("reset");
+                *self.status.lock().unwrap() = RemoteStatus {
+                    state: RemoteState::Off,
+                    ..Default::default()
+                };
+                Response::remote_reset_identity(Ok(runner_core::remote::RemoteTrust::default()))
             }
             Request::remote_enroll_start { .. } => {
                 self.enrolls.fetch_add(1, Ordering::SeqCst);
@@ -287,6 +313,8 @@ impl Transport for Fake {
                     "feed" => serde_json::json!({"entries":[],"before":null}),
                     "startMission" => serde_json::json!({"mission":"created-mission"}),
                     "resumeMission" => serde_json::json!({"mission":value["mission"],"sessions":["member"]}),
+                    "addMissionRole" => serde_json::json!({"mission":value["mission"],"handle":value["handle"].as_str().unwrap_or("host-coder"),"session":"added-member"}),
+                    "removeMissionRole" => serde_json::json!({"mission":value["mission"],"handle":value["handle"],"session":"member"}),
                     "layout" => serde_json::json!({"target":value["target"]}),
                     "createProject" => serde_json::json!({"project":"new-project"}),
                     "deleteProject" => serde_json::json!({"archivedMissions":[],"archivedSessions":[]}),
@@ -359,6 +387,60 @@ impl Transport for Fake {
                     Ok(())
                 })
             }
+            Request::remote_claim_control {
+                computer,
+                session,
+                cols,
+                rows,
+            } => {
+                self.claims
+                    .lock()
+                    .unwrap()
+                    .push((computer, session, cols, rows));
+                let hook = self.on_claim.lock().unwrap().take();
+                if let Some(mut hook) = hook {
+                    hook(self);
+                }
+                if self.fail_claim.load(Ordering::SeqCst) {
+                    return Ok(Response::remote_claim_control(Err(ClientError::msg(
+                        "test claim control refused",
+                    ))));
+                }
+                let controller = {
+                    let mut current = self.controller.lock().unwrap();
+                    if *current == TerminalController::None {
+                        *current = TerminalController::Desktop;
+                    }
+                    current.clone()
+                };
+                let seq = self.next_seq();
+                if let Some(tx) = self.frame_senders.lock().unwrap().last() {
+                    let _ = tx.send(Ok(TerminalFrame::Resized {
+                        seq,
+                        cols,
+                        rows,
+                        controller,
+                    }));
+                }
+                Response::remote_claim_control(Ok(()))
+            }
+            request @ (Request::window_register { .. }
+            | Request::window_snapshot {}
+            | Request::report_subjects { .. }
+            | Request::mark_focused { .. }
+            | Request::mark_blurred { .. }
+            | Request::unregister { .. }
+            | Request::window_set_mission { .. }) => {
+                let broadcasts = !matches!(
+                    request,
+                    Request::window_register { .. } | Request::window_snapshot {}
+                );
+                let response = self.base.call(request);
+                if broadcasts && response.is_ok() {
+                    self.emit("window_focus_map", serde_json::Value::Null);
+                }
+                return response;
+            }
             request => {
                 self.local_requests
                     .lock()
@@ -427,6 +509,23 @@ pub(crate) fn choose_host(
     cx: &mut Context<NativeRoot>,
 ) {
     root.choose_computer(computers()[1].clone(), false, window, cx);
+}
+pub(crate) fn choose_unpaired_host(
+    fake: &Fake,
+    clients: &Entity<model::ClientState>,
+    root: &mut NativeRoot,
+    window: &mut Window,
+    cx: &mut Context<NativeRoot>,
+) {
+    let mut computer = computers()[1].clone();
+    computer.paired = false;
+    fake.computers.lock().unwrap()[1].paired = false;
+    clients.update(cx, |state, _| {
+        if let Some(row) = state.computers.iter_mut().find(|row| row.id == computer.id) {
+            row.paired = false;
+        }
+    });
+    root.choose_computer(computer, false, window, cx);
 }
 pub(crate) fn computers() -> Vec<Computer> {
     vec![
@@ -536,6 +635,9 @@ pub(crate) fn fixture(
         input: Mutex::default(),
         sizes: Mutex::default(),
         takes: Mutex::default(),
+        claims: Mutex::default(),
+        frame_seq: AtomicUsize::new(2),
+        on_claim: Mutex::default(),
         controller: Mutex::new(TerminalController::Desktop),
         frame_senders: Mutex::default(),
         frame_entries: Mutex::default(),
@@ -543,6 +645,7 @@ pub(crate) fn fixture(
         fail_attach: AtomicBool::new(false),
         fail_input: AtomicBool::new(false),
         fail_take: AtomicBool::new(false),
+        fail_claim: AtomicBool::new(false),
         fail_directory: AtomicBool::new(false),
         overview_gates: Mutex::default(),
         overview_started: Mutex::default(),
@@ -553,6 +656,7 @@ pub(crate) fn fixture(
         features: Mutex::new(Vec::new()),
         action_requests: Mutex::new(Vec::new()),
         local_requests: Mutex::new(Vec::new()),
+        local_auth_calls: Mutex::new(Vec::new()),
         action_results: Mutex::new(HashMap::new()),
         on_mark_viewed: Mutex::new(None),
         model_session_removal: AtomicBool::new(false),
@@ -1290,6 +1394,540 @@ fn shared_remote_sidebar_controls_do_not_open_local_creation_or_change_local_sta
             })
             .unwrap();
     }
+}
+
+#[test]
+fn remote_chat_info_shows_host_worktree_on_open_and_tracks_connection() {
+    use runner_core::companion::{Checkout, CheckoutKind};
+    use std::time::{Duration, Instant};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::Builder::new()
+        .prefix("1213-m2-remote-info-")
+        .tempdir()
+        .unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    let mut data = overview();
+    let session = data.sessions.get_mut("s").unwrap();
+    let host_path = r"C:\remote-host\repo\.worktrees\feat-chat";
+    session.cwd = Some(host_path.into());
+    session.status.status = Status::Stopped;
+    session.checkout = Some(Checkout::Git {
+        top: host_path.into(),
+        main_checkout: r"C:\remote-host\repo".into(),
+        kind: CheckoutKind::Linked,
+        managed: true,
+        branch: Some("feat/chat".into()),
+        commit: Some("abc1234".into()),
+        missing: false,
+        missing_branch: None,
+        candidate_branches: Vec::new(),
+        auto_base: Some("origin/main".into()),
+    });
+    fake.set_overview(data.clone());
+    let window = add_window(&mut cx, &store, temp.path(), "remote-chat-info");
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1400.), px(900.)));
+    fn wait(
+        visual: &mut VisualTestContext,
+        what: &str,
+        mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+            if ready(visual) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::yield_now();
+        }
+    }
+    wait(&mut visual, "remote chat pane header", |v| {
+        v.debug_bounds("PANE_HEADER:s").is_some()
+    });
+    // Remote chat starts with its right side panel collapsed by default.
+    assert!(!window
+        .read_with(&visual, |root, cx| root.chat_panel_is_open(cx))
+        .unwrap());
+    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
+    let toggle = visual
+        .debug_bounds("CHAT_PANEL_TOGGLE")
+        .expect("remote chat side panel toggle");
+    visual.simulate_click(toggle.center(), gpui::Modifiers::default());
+    // Opening the right side panel shows the Orca activity bar (Files / Changes) with compact unavailable notice.
+    wait(&mut visual, "opened remote chat side panel", |v| {
+        window
+            .read_with(v, |root, cx| {
+                root.chat_panel_is_open(cx) && root.side_panel.visibility.started_at.is_none()
+            })
+            .unwrap()
+            && v.debug_bounds("PANEL_ACTIVITY Files active").is_some()
+            && v.debug_bounds("PANEL_ACTIVITY Changes").is_some()
+    });
+    assert!(visual.debug_bounds("PANEL_TAB Info").is_none());
+    assert!(visual.debug_bounds("PANEL_ADD_SURFACE").is_none());
+
+    // Dispatch the real ToggleSessionInfo action (⌘I / Ctrl+Shift+I) on a remote chat while the
+    // local background route is Roles: must open the remote chat's S2 Title Info popover (#1403).
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.chat_focus.focus(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.dispatch_action(crate::ToggleSessionInfo);
+    let cwd_selector = format!("CHAT_PANEL_META {host_path}").leak();
+    wait(
+        &mut visual,
+        "host worktree metadata on remote chat S2 Info popover",
+        |v| {
+            v.debug_bounds("S2_CHAT_INFO_CARD").is_some()
+                && v.debug_bounds("CHAT_PANEL_WORKTREE_ROW").is_some()
+                && v.debug_bounds("CHAT_PANEL_META feat/chat").is_some()
+                && v.debug_bounds("INFO_WORKTREE_MARKER Worktree · from origin/main")
+                    .is_some()
+        },
+    );
+    assert!(
+        visual.debug_bounds(cwd_selector).is_none(),
+        "#1360 omits redundant cwd when equal to worktree root"
+    );
+
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "reconnecting"}),
+    );
+    wait(
+        &mut visual,
+        "offline chat Info drops the host worktree row and shows cwd",
+        |v| {
+            clients.read_with(v, |state, _| state.connection("host")) == Connection::Reconnecting
+                && v.debug_bounds(cwd_selector).is_some()
+                && v.debug_bounds("CHAT_PANEL_WORKTREE_ROW").is_none()
+        },
+    );
+    fake.emit(
+        "remote/connection",
+        serde_json::json!({"computer": "host", "state": "connected"}),
+    );
+    wait(&mut visual, "host reconnect applies", |v| {
+        clients.read_with(v, |state, _| state.connection("host")) == Connection::Connected
+    });
+    let Some(Checkout::Git { branch, .. }) = &mut data.sessions.get_mut("s").unwrap().checkout
+    else {
+        unreachable!();
+    };
+    *branch = Some("feat/reconnected".into());
+    fake.set_overview(data.clone());
+    wait(
+        &mut visual,
+        "reconnected chat Info restores the host branch",
+        |v| v.debug_bounds("CHAT_PANEL_META feat/reconnected").is_some(),
+    );
+
+    // Close first popover before switching panes.
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    let mut other_chat = data.sessions["s"].clone();
+    let Some(Checkout::Git { top, branch, .. }) = &mut other_chat.checkout else {
+        unreachable!();
+    };
+    *top = r"C:\remote-host\repo\.worktrees\feat-second".into();
+    other_chat.cwd = Some(top.clone());
+    *branch = Some("feat/second".into());
+    data.sessions.insert("second".into(), other_chat);
+    data.sessions.insert(
+        "terminal".into(),
+        serde_json::from_value(serde_json::json!({
+            "kind": "shell", "title": "Host terminal", "runtime": "shell", "status": "stopped",
+            "unread": false
+        }))
+        .unwrap(),
+    );
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "row", "sizes": [0.5, 0.5], "a": {"session": "s"},
+        "b": {
+            "split": "column", "sizes": [0.5, 0.5],
+            "a": {"session": "second"}, "b": {"session": "terminal"}
+        }
+    }))
+    .unwrap();
+    fake.set_overview(data.clone());
+    wait(&mut visual, "three remote panes", |v| {
+        v.debug_bounds("PANE_HEADER:second").is_some()
+            && v.debug_bounds("PANE_HEADER:terminal").is_some()
+    });
+    let focus = |visual: &mut VisualTestContext, session: &str| {
+        window
+            .update(visual, |root, _, cx| {
+                let pane = root
+                    .front_page_layout()
+                    .unwrap()
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .find(|pane| pane.session_id.as_deref() == Some(session))
+                    .unwrap()
+                    .id
+                    .clone();
+                root.focus_pane(&pane, cx);
+            })
+            .unwrap();
+    };
+    focus(&mut visual, "second");
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
+        })
+        .unwrap();
+    wait(
+        &mut visual,
+        "second remote chat branch in S2 popover",
+        |v| v.debug_bounds("CHAT_PANEL_META feat/second").is_some(),
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
+        })
+        .unwrap();
+
+    focus(&mut visual, "s");
+    data.sessions.get_mut("s").unwrap().checkout = None;
+    fake.set_overview(data);
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
+        })
+        .unwrap();
+    wait(
+        &mut visual,
+        "older host Info without checkout metadata",
+        |v| {
+            v.debug_bounds(cwd_selector).is_some()
+                && v.debug_bounds("CHAT_PANEL_WORKTREE_ROW").is_none()
+        },
+    );
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.toggle_focused_pane_info_popover(window, cx);
+        })
+        .unwrap();
+    wait(&mut visual, "S2 Info popover closed before collapse", |v| {
+        v.debug_bounds("S2_CHAT_INFO_CARD").is_none()
+    });
+
+    let collapse = visual.debug_bounds("PANEL_COLLAPSE").unwrap();
+    visual.simulate_click(collapse.center(), gpui::Modifiers::default());
+    wait(&mut visual, "collapsed remote chat panel", |v| {
+        window
+            .read_with(v, |root, cx| !root.chat_panel_is_open(cx))
+            .unwrap()
+            && v.debug_bounds("CHAT_PANEL_TOGGLE").is_some()
+    });
+}
+
+#[test]
+fn remote_panel_defaults_closed_isolates_from_open_archive_and_snaps_across_remote_tabs() {
+    use std::time::{Duration, Instant};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::Builder::new()
+        .prefix("1420-remote-panel-snap-")
+        .tempdir()
+        .unwrap();
+    let folder = temp.path().join("archived-project");
+    std::fs::create_dir_all(&folder).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&folder)
+        .status()
+        .unwrap()
+        .success());
+    std::fs::write(folder.join("notes.txt"), "archived\n").unwrap();
+
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        store
+            .test_core
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "INSERT INTO sessions (id, title, status, agent_runtime, agent_command, cwd, files_root, archived_at)
+                 VALUES ('arch-local', 'Archived Local', 'stopped', 'codex', 'codex', ?1, ?1, '2026-11-20T00:00:00Z')",
+                [folder.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+    });
+    enable_front_page(&fake);
+    let mut data: Overview = serde_json::from_value(serde_json::json!({
+        "projects": [{"id": "p", "name": "Remote project"}],
+        "tabs": [
+            {"id": "remote-tab-a", "project": "p", "name": "Remote A", "pinned": false, "panes": {"session": "sa"}, "shells": []},
+            {"id": "remote-tab-b", "project": "p", "name": "Remote B", "pinned": false, "panes": {"session": "sb"}, "shells": []}
+        ],
+        "missions": [],
+        "sessions": {
+            "sa": {"kind": "chat", "title": "Remote A", "runtime": "codex", "status": "stopped", "unread": false},
+            "sb": {"kind": "chat", "title": "Remote B", "runtime": "codex", "status": "stopped", "unread": false}
+        }
+    }))
+    .unwrap();
+    data.sidebar = None;
+    fake.set_overview(data);
+
+    let window = add_window(&mut cx, &store, temp.path(), "remote-panel-snap");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1400.), px(900.)));
+
+    fn wait(
+        visual: &mut VisualTestContext,
+        what: &str,
+        mut ready: impl FnMut(&mut VisualTestContext) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            visual.run_until_parked();
+            visual.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            visual.refresh().unwrap();
+            visual.run_until_parked();
+            if ready(visual) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            std::thread::yield_now();
+        }
+    }
+
+    // 1. Open a local archived chat, open its side panel, and switch it to Changes.
+    let archived = crate::DirectSessionEntry {
+        session_id: "arch-local".into(),
+        project_id: None,
+        role_id: None,
+        handle: None,
+        agent_runtime: "codex".into(),
+        agent_command: "codex".into(),
+        agent_model: None,
+        agent_effort: None,
+        display_name: "Codex".into(),
+        status: runner_core::protocol::model::SessionStatus::Stopped,
+        title: Some("Archived Local".into()),
+        live_title: None,
+        cwd: Some(folder.to_string_lossy().into_owned()),
+        started_at: None,
+        stopped_at: None,
+        resumable: false,
+        native_fork: false,
+        forkable: false,
+        agent_session_key: None,
+        claude_account: None,
+        pinned: false,
+        archived_at: Some(chrono::Utc::now()),
+    };
+    window
+        .update(&mut visual, |root, win, cx| {
+            root.open_archived_chat(archived, win, cx);
+        })
+        .unwrap();
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    assert!(!window
+        .read_with(&visual, |root, cx| root.chat_panel_is_open(cx))
+        .unwrap());
+    assert!(visual.debug_bounds("CHAT_PANEL_HEADER").is_none());
+
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.set_chat_panel_open(true, cx);
+        })
+        .unwrap();
+    wait(&mut visual, "local archived chat panel opens", |v| {
+        window
+            .read_with(v, |root, cx| {
+                root.chat_panel_is_open(cx) && root.side_panel.visibility.started_at.is_none()
+            })
+            .unwrap()
+            && v.debug_bounds("PANEL_ACTIVITY Files active").is_some()
+            && v.debug_bounds("PANEL_ACTIVITY Changes").is_some()
+    });
+    let changes_btn = visual.debug_bounds("PANEL_ACTIVITY Changes").unwrap();
+    visual.simulate_click(changes_btn.center(), gpui::Modifiers::default());
+    wait(&mut visual, "local archive switches to Changes", |v| {
+        v.debug_bounds("PANEL_ACTIVITY Changes active").is_some()
+    });
+
+    // 2. Visit another computer in the same window while local route stays ArchivedChat:
+    // remote tab A must default closed (snapped immediately to 0) without touching archive state.
+    window.update(&mut visual, choose_host).unwrap();
+    wait(&mut visual, "remote tab A renders closed", |v| {
+        v.debug_bounds("PANE_HEADER:sa").is_some()
+    });
+    assert_eq!(
+        window
+            .read_with(&visual, |root, cx| (
+                root.route.clone(),
+                root.chat_panel_is_open(cx),
+                root.side_panel.open,
+                root.side_panel.visibility.target,
+                root.side_panel.visibility.started_at.is_none(),
+            ))
+            .unwrap(),
+        (crate::AppRoute::ArchivedChat, false, Some(true), 0., true)
+    );
+    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
+    let full_pane_width = visual.debug_bounds("PANE_ISLAND:p1").unwrap().size.width;
+
+    // 3. Toggling remote tab A open within the same tab must NOT snap visibility (target stays
+    // at 0 until render drives the animation), and settles docked at 300 px on Files without
+    // affecting the local archive.
+    assert_eq!(
+        window
+            .update(&mut visual, |root, _, cx| {
+                root.set_chat_panel_open(true, cx);
+                root.sync_chat_panel(cx);
+                (
+                    root.chat_panel_is_open(cx),
+                    root.side_panel.visibility.target,
+                    root.side_panel.open,
+                )
+            })
+            .unwrap(),
+        (true, 0., Some(true)),
+        "toggling open within the same remote tab must leave prior visibility target unsnapped"
+    );
+    wait(&mut visual, "remote tab A panel finishes opening", |v| {
+        window
+            .read_with(v, |root, _| root.side_panel.visibility.started_at.is_none())
+            .unwrap()
+            && v.debug_bounds("PANEL_ACTIVITY Files active").is_some()
+            && v.debug_bounds("CHAT_SIDE_PANEL")
+                .is_some_and(|b| (f32::from(b.size.width) - 300.).abs() <= 1.)
+    });
+
+    // 4. Switch to unopened remote tab B: first frame must snap straight to closed at full
+    // pane width with zero animation and zero terminal resize.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(RemoteItem::Tab("remote-tab-b".into()), cx);
+        })
+        .unwrap();
+    visual.refresh().unwrap();
+    assert!(
+        visual.debug_bounds("PANE_HEADER:sb").is_some(),
+        "first frame must show remote tab B"
+    );
+    assert_eq!(
+        window
+            .read_with(&visual, |root, cx| (
+                root.chat_panel_is_open(cx),
+                root.side_panel.visibility.target,
+                root.side_panel.visibility.started_at.is_none(),
+            ))
+            .unwrap(),
+        (false, 0., true),
+        "switching to unopened remote tab B must snap closed on frame 0"
+    );
+    assert!(visual.debug_bounds("CHAT_SIDE_PANEL").is_none());
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_some());
+    assert_eq!(
+        visual.debug_bounds("PANE_ISLAND:p1").unwrap().size.width,
+        full_pane_width,
+        "remote tab B must keep full pane width on its first frame"
+    );
+
+    // 5. Switch back to remote tab A: first frame must snap straight back to open at 300 px.
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(RemoteItem::Tab("remote-tab-a".into()), cx);
+        })
+        .unwrap();
+    visual.refresh().unwrap();
+    assert!(visual.debug_bounds("PANE_HEADER:sa").is_some());
+    assert_eq!(
+        window
+            .read_with(&visual, |root, cx| (
+                root.chat_panel_is_open(cx),
+                root.side_panel.visibility.target,
+                root.side_panel.visibility.started_at.is_none(),
+            ))
+            .unwrap(),
+        (true, 1., true),
+        "switching back to open remote tab A must snap open on frame 0"
+    );
+    assert!(visual
+        .debug_bounds("CHAT_SIDE_PANEL")
+        .is_some_and(|b| (f32::from(b.size.width) - 300.).abs() <= 1.));
+    assert!(visual.debug_bounds("CHAT_PANEL_TOGGLE").is_none());
+
+    // Collapsing within the same remote tab must NOT snap visibility (target stays at 1 until
+    // render drives the collapse animation) and never overwrites the local archive.
+    assert_eq!(
+        window
+            .update(&mut visual, |root, _, cx| {
+                root.set_chat_panel_open(false, cx);
+                root.sync_chat_panel(cx);
+                (
+                    root.chat_panel_is_open(cx),
+                    root.side_panel.visibility.target,
+                    root.side_panel.open,
+                )
+            })
+            .unwrap(),
+        (false, 1., Some(true)),
+        "collapsing within the same remote tab must leave prior visibility target unsnapped"
+    );
+    wait(&mut visual, "remote tab A collapses", |v| {
+        window
+            .read_with(v, |root, _| root.side_panel.visibility.started_at.is_none())
+            .unwrap()
+            && v.debug_bounds("CHAT_SIDE_PANEL").is_none()
+            && v.debug_bounds("CHAT_PANEL_TOGGLE").is_some()
+    });
+
+    // 6. Return to This computer: the local archive still has its panel open on Changes
+    // and snaps straight back to open without animating from remote tab A's collapsed state.
+    window
+        .update(&mut visual, |root, win, cx| {
+            root.choose_computer(computers()[0].clone(), false, win, cx);
+        })
+        .unwrap();
+    visual.refresh().unwrap();
+    assert_eq!(
+        window
+            .read_with(&visual, |root, cx| (
+                root.remote_client.is_local(),
+                root.route.clone(),
+                root.chat_panel_is_open(cx),
+                root.side_panel.visibility.target,
+                root.side_panel.visibility.started_at.is_none(),
+            ))
+            .unwrap(),
+        (true, crate::AppRoute::ArchivedChat, true, 1., true)
+    );
+    assert!(visual
+        .debug_bounds("PANEL_ACTIVITY Changes active")
+        .is_some());
+    assert!(visual
+        .debug_bounds("CHAT_SIDE_PANEL")
+        .is_some_and(|b| (f32::from(b.size.width) - 300.).abs() <= 1.));
 }
 
 #[test]
@@ -2059,7 +2697,15 @@ fn remote_window_and_picker_render_all_connection_states_and_preserve_local_tabs
                     clients.read_with(&cx, |clients, _| clients.connection("host")) == expected
                 );
                 window
-                    .read_with(&cx, |root, _| assert!(root.current_subjects().is_empty()))
+                    .read_with(&cx, |root, _| {
+                        assert_eq!(
+                            root.current_subjects(),
+                            vec![runner_core::protocol::window::Subject::RemoteChat {
+                                computer: "host".into(),
+                                session: "s".into(),
+                            }]
+                        );
+                    })
                     .unwrap();
                 window
                     .update(&mut cx, |root, _, cx| {
@@ -2159,7 +2805,7 @@ fn host_button_sits_in_the_footer_and_the_popup_puts_this_computer_first() {
     let window = add_window(&mut cx, &store, temp.path(), "host-button");
     window
         .update(&mut cx, |root, _, cx| {
-            root.usage_installed = vec![runner_core::protocol::model::Runtime::Codex];
+            root.usage.installed = vec![runner_core::protocol::model::Runtime::Codex];
             cx.notify();
         })
         .unwrap();
@@ -2260,12 +2906,21 @@ fn remote_access_settings_row_opens_this_computers_remote_pane() {
         assert!(visual.debug_bounds("COMPUTER_PICKER_PANEL").is_none());
         window
             .read_with(&visual, |root, _| {
-                assert!(root.remote_client.is_local());
+                assert_eq!(root.remote_client.is_active(), remote);
                 assert_eq!(root.route, AppRoute::Settings);
                 assert_eq!(
                     root.settings_page.pane,
                     crate::surfaces::settings::page::SettingsPane::Remote
                 );
+            })
+            .unwrap();
+        let back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+        visual.simulate_click(back.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .read_with(&visual, |root, _| {
+                assert_eq!(root.remote_client.is_active(), remote);
+                assert_ne!(root.route, AppRoute::Settings);
             })
             .unwrap();
     }
@@ -2315,7 +2970,7 @@ fn switching_to_another_computer_closes_the_usage_popover_for_good() {
     let window = add_window(&mut cx, &store, temp.path(), "usage-closes-remote");
     window
         .update(&mut cx, |root, _, cx| {
-            root.usage_installed = vec![runner_core::protocol::model::Runtime::Codex];
+            root.usage.installed = vec![runner_core::protocol::model::Runtime::Codex];
             cx.notify();
         })
         .unwrap();
@@ -2334,7 +2989,7 @@ fn switching_to_another_computer_closes_the_usage_popover_for_good() {
     visual.run_until_parked();
     assert!(visual.debug_bounds("USAGE_POPOVER_PANEL").is_none());
     assert!(window
-        .read_with(&visual, |root, _| !root.usage_open)
+        .read_with(&visual, |root, _| !root.usage.open)
         .unwrap());
     window
         .update(&mut visual, |root, window, cx| {
@@ -3517,13 +4172,13 @@ fn obsolete_remote_attach_results_cannot_replace_a_resumed_terminal() {
                     .clone()
             })
             .unwrap();
-        let text = terminal
-            .term
-            .lock()
-            .grid()
-            .display_iter()
-            .map(|cell| cell.cell.c)
-            .collect::<String>();
+        let text = terminal.with_screen(|screen| {
+            screen
+                .view()
+                .visible_cells()
+                .map(|cell| cell.c())
+                .collect::<String>()
+        });
         assert!(text.contains("resumed terminal"));
         assert!(!text.contains("previous terminal"));
         let mut visual = VisualTestContext::from_window(window.into(), &cx);
@@ -3581,13 +4236,13 @@ fn daemon_recovery_replaces_closed_remote_stream_without_taking_control_and_retr
         }))
         .unwrap();
     fake.frame_entries.lock().unwrap()[1].recv().unwrap();
-    let text = recovered
-        .term
-        .lock()
-        .grid()
-        .display_iter()
-        .map(|cell| cell.cell.c)
-        .collect::<String>();
+    let text = recovered.with_screen(|screen| {
+        screen
+            .view()
+            .visible_cells()
+            .map(|cell| cell.c())
+            .collect::<String>()
+    });
     assert!(text.contains("fresh snapshot"));
     assert!(text.contains("recovered output"));
     cx.run_until_parked();
@@ -3687,7 +4342,7 @@ fn pair_again_uses_current_directory_identity_and_replaces_pin_entry_when_it_cha
 
 #[cfg(unix)]
 #[test]
-fn remote_windows_do_not_suppress_local_notifications_and_clicks_return_to_local_content() {
+fn remote_windows_do_not_suppress_local_notifications_and_clicks_open_local_windows() {
     use runner_core::protocol::{
         node::{NodeRow, NodeType},
         status::{AgentObservation, AgentStatus, HumanInteraction, Lifecycle, WaitReason},
@@ -3695,7 +4350,7 @@ fn remote_windows_do_not_suppress_local_notifications_and_clicks_return_to_local
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
-    let (store, _, _) = fixture(&mut cx, temp.path());
+    let (store, fake, _) = fixture(&mut cx, temp.path());
     store.update(&mut cx, |store, _| {
         crate::app_store::seed_mixed_working_sessions(store)
     });
@@ -3734,15 +4389,27 @@ fn remote_windows_do_not_suppress_local_notifications_and_clicks_return_to_local
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
     visual.update(|window, _| window.activate_window());
     window
-        .update(&mut cx, |root, window, cx| {
+        .update(&mut visual, |root, window, cx| {
             root.tabs = TabSet::from_rows(&[row]);
             root.route = AppRoute::Chat;
             root.choose_computer(computers()[1].clone(), false, window, cx);
         })
         .unwrap();
-    cx.run_until_parked();
+    wait_until(
+        &mut visual,
+        "remote attached on only window before local notification click",
+        |visual| {
+            window
+                .read_with(visual, |root, _| {
+                    root.remote_client
+                        .workspace()
+                        .is_some_and(|r| r.terminals.contains_key("s"))
+                })
+                .unwrap()
+        },
+    );
     window
-        .update(&mut cx, |root, _, cx| {
+        .update(&mut visual, |root, _, cx| {
             root.remote_client
                 .workspace()
                 .unwrap()
@@ -3750,7 +4417,9 @@ fn remote_windows_do_not_suppress_local_notifications_and_clicks_return_to_local
                 .update(cx, |sidebar, cx| sidebar.toggle_active_only(cx));
         })
         .unwrap();
-    store.update(&mut cx, |store, cx| {
+    visual.run_until_parked();
+    let cancels_before = fake.cancels.load(Ordering::SeqCst);
+    store.update(&mut visual, |store, cx| {
         store.session_statuses.insert(
             "direct-agent".into(),
             AgentStatus {
@@ -3770,8 +4439,11 @@ fn remote_windows_do_not_suppress_local_notifications_and_clicks_return_to_local
         store.revisions.activity += 1;
         cx.notify();
     });
-    cx.run_until_parked();
-    assert_eq!(cx.delivered_system_notifications().len(), 1);
+    wait_until(
+        &mut visual,
+        "local notification delivered while remote",
+        |_| cx.delivered_system_notifications().len() == 1,
+    );
     cx.update(crate::notifications::view_changed);
     cx.run_until_parked();
     assert_eq!(cx.delivered_system_notifications().len(), 1);
@@ -3779,26 +4451,61 @@ fn remote_windows_do_not_suppress_local_notifications_and_clicks_return_to_local
         tag: "direct-agent".into(),
         action_id: None,
     });
-    cx.run_until_parked();
-    window
-        .read_with(&cx, |root, _| {
-            assert!(root.remote_client.is_local());
-            assert_eq!(root.route, AppRoute::Chat);
-            assert_eq!(
-                root.tabs.active().unwrap().focused_session_id(),
-                Some("direct-agent")
-            );
-        })
-        .unwrap();
-    assert!(cx.delivered_system_notifications().is_empty());
-    window
-        .update(&mut cx, |root, window, cx| {
-            root.choose_computer(computers()[1].clone(), false, window, cx)
-        })
-        .unwrap();
-    cx.run_until_parked();
+    wait_app(
+        &mut cx,
+        "new local window opened on clicked chat and cleared notification",
+        |cx| {
+            let local = cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|handle| handle.downcast::<NativeRoot>())
+                    .find(|handle| handle.window_id() != window.window_id())
+            });
+            local.is_some_and(|local| {
+                local
+                    .read_with(cx, |root, _| {
+                        root.remote_client.is_local()
+                            && root.route == AppRoute::Chat
+                            && root.tabs.active().and_then(|tab| tab.focused_session_id())
+                                == Some("direct-agent")
+                    })
+                    .unwrap()
+            }) && cx.delivered_system_notifications().is_empty()
+        },
+    );
+    let local_window = cx.update(|cx| {
+        let native = cx
+            .windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<NativeRoot>())
+            .collect::<Vec<_>>();
+        assert_eq!(native.len(), 2);
+        native
+            .into_iter()
+            .find(|handle| handle.window_id() != window.window_id())
+            .unwrap()
+    });
+    assert_ne!(
+        local_window
+            .read_with(&cx, |root, _| root.window_label.clone())
+            .unwrap(),
+        window
+            .read_with(&cx, |root, _| root.window_label.clone())
+            .unwrap()
+    );
+    assert_eq!(
+        cx.read(|cx| cx.active_window().unwrap().window_id()),
+        local_window.window_id()
+    );
     window
         .read_with(&cx, |root, cx| {
+            assert!(root.remote_client.is_active());
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
             assert!(root
                 .remote_client
                 .workspace()
@@ -3808,14 +4515,64 @@ fn remote_windows_do_not_suppress_local_notifications_and_clicks_return_to_local
                 .active_only(cx));
         })
         .unwrap();
-    cx.update(|cx| crate::notifications::open("mission-agent", cx));
-    cx.run_until_parked();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+
+    // Clicking a mission notification while the remote window is active reuses the existing local
+    // window instead of disconnecting the remote window or spawning a third window.
     window
-        .read_with(&cx, |root, _| {
-            assert!(root.remote_client.is_local());
-            assert_eq!(root.route, AppRoute::Mission("test-mission".into()));
+        .update(&mut cx, |_, window, _| window.activate_window())
+        .unwrap();
+    wait_app(&mut cx, "remote main reactivated", |cx| {
+        cx.read(|cx| cx.active_window().map(|w| w.window_id()) == Some(window.window_id()))
+    });
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+        tag: "mission-agent".into(),
+        action_id: None,
+    });
+    wait_app(
+        &mut cx,
+        "mission notification opened in existing local window",
+        |cx| {
+            local_window
+                .read_with(cx, |root, _| {
+                    root.remote_client.is_local()
+                        && root.route == AppRoute::Mission("test-mission".into())
+                })
+                .unwrap()
+        },
+    );
+    assert_eq!(
+        cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|handle| handle.downcast::<NativeRoot>())
+                .count()
+        }),
+        2
+    );
+    assert_eq!(
+        cx.read(|cx| cx.active_window().unwrap().window_id()),
+        local_window.window_id()
+    );
+    window
+        .read_with(&cx, |root, cx| {
+            assert!(root.remote_client.is_active());
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .sidebar
+                .read(cx)
+                .active_only(cx));
         })
         .unwrap();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
 }
 
 #[test]
@@ -6569,6 +7326,8 @@ pub(crate) fn enable_missions(fake: &Fake) {
             "post",
             "restart",
             "startMission",
+            "addMissionRole",
+            "removeMissionRole",
         ]
         .map(str::to_owned),
     );
@@ -7137,7 +7896,7 @@ fn remote_libraries_fit_narrow_zoomed_windows_in_both_languages() {
 #[test]
 fn remote_terminals_follow_the_viewer_cursor_and_selection_settings() {
     use crate::app_settings::TerminalCursorStyle;
-    use alacritty_terminal::vte::ansi::CursorShape;
+    use runner_terminal::CursorShape;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
@@ -7162,14 +7921,12 @@ fn remote_terminals_follow_the_viewer_cursor_and_selection_settings() {
     let terminal = |cx: &TestAppContext| {
         window
             .read_with(cx, |root, _| {
-                let term = root.remote_client.workspace().unwrap().terminals["s"]
+                let terminal = &root.remote_client.workspace().unwrap().terminals["s"]
                     .attachment
-                    .terminal
-                    .term
-                    .lock();
+                    .terminal;
                 (
-                    term.cursor_style().shape,
-                    term.semantic_escape_chars().to_owned(),
+                    terminal.cursor_style().shape,
+                    terminal.test_semantic_escape_chars(),
                 )
             })
             .unwrap()
@@ -7225,10 +7982,7 @@ fn remote_terminals_draw_with_the_host_palette_and_fall_back_to_the_viewer() {
 
 #[test]
 fn remote_terminal_keyboard_copy_interrupt_and_paste_follow_platform_bindings() {
-    use alacritty_terminal::{
-        index::{Column, Line, Point, Side},
-        selection::SelectionType,
-    };
+    use runner_terminal::{Column, GridPoint as Point, Line, SelectionKind as SelectionType, Side};
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
@@ -7315,16 +8069,14 @@ fn remote_terminal_pane_shortcut_and_sidebar_close_dispatch_without_confirmation
                     "sidebar" => root.request_close_terminal_tab(&layout.id, "s", window, cx),
                     _ => unreachable!(),
                 }
-                assert!(root.terminal_close_confirm.is_none());
+                assert!(root.panes.close_confirm.is_none());
             })
             .unwrap();
         cx.run_until_parked();
         assert_eq!(fake.request_count("close"), 1, "{entry}");
         assert_eq!(fake.request_count("archive"), 0, "{entry}");
         window
-            .read_with(&cx, |root, _| {
-                assert!(root.terminal_close_confirm.is_none())
-            })
+            .read_with(&cx, |root, _| assert!(root.panes.close_confirm.is_none()))
             .unwrap();
     }
 }
@@ -7354,8 +8106,12 @@ fn remote_single_chat_tab_shortcut_archives_only_after_confirmation() {
         visual.run_until_parked();
         window
             .read_with(&visual, |root, _| {
-                let Some(TerminalCloseTarget::ArchiveChatPane { session_id, close }) = root
-                    .terminal_close_confirm
+                let Some(crate::surfaces::panes::TerminalCloseTarget::ArchiveChatPane {
+                    session_id,
+                    close,
+                }) = root
+                    .panes
+                    .close_confirm
                     .as_ref()
                     .map(|confirm| &confirm.target)
                 else {
@@ -7370,7 +8126,7 @@ fn remote_single_chat_tab_shortcut_archives_only_after_confirmation() {
         visual.run_until_parked();
         window
             .read_with(&visual, |root, _| {
-                assert!(root.terminal_close_confirm.is_none(), "{key}")
+                assert!(root.panes.close_confirm.is_none(), "{key}")
             })
             .unwrap();
         assert_eq!(
@@ -7440,17 +8196,32 @@ fn remote_title_menu_pin_runs_after_the_root_update() {
     let mut visual = VisualTestContext::from_window(window.into(), &cx);
     visual.run_until_parked();
     let menu = window
-        .read_with(&visual, |root, _| root.pane_action_menus.get("s").cloned())
+        .read_with(&visual, |root, _| root.panes.action_menus.get("s").cloned())
         .unwrap()
         .expect("the remote chat's title menu");
     visual.update(|window, cx| menu.read(cx).focus_handle(cx).focus(window, cx));
-    visual.simulate_keystrokes("down end enter");
+    visual.simulate_keystrokes("down end up enter");
     visual.run_until_parked();
     let pins = action_trace(&fake, "pin");
     assert_eq!(pins.len(), 1, "{pins:?}");
     assert_eq!(
         pins[0]["pinned"], false,
         "the pinned remote tab is unpinned"
+    );
+
+    // The trailing Archive item opens the remote archive confirmation dialog cleanly.
+    visual.update(|window, cx| menu.read(cx).focus_handle(cx).focus(window, cx));
+    visual.simulate_keystrokes("down end enter");
+    visual.run_until_parked();
+    assert!(
+        window
+            .read_with(&visual, |root, _| matches!(
+                root.panes.close_confirm.as_ref().map(|c| &c.target),
+                Some(crate::surfaces::panes::TerminalCloseTarget::ArchiveChatPane { session_id, .. })
+                    if session_id == "s"
+            ))
+            .unwrap(),
+        "activating Archive from the remote Title menu must open remote archive confirmation"
     );
 }
 
@@ -7480,7 +8251,8 @@ fn reconnecting_to_or_leaving_a_host_restores_a_maximized_split() {
                 let layout = root.front_page_layout().unwrap();
                 assert_eq!(layout.root.leaves().len(), 2);
                 assert_eq!(
-                    crate::surfaces::panes::maximized_leaf(&root.maximized_panes, layout)
+                    root.panes
+                        .maximized_leaf(layout)
                         .map(|leaf| leaf.id.clone()),
                     Some(pane.clone())
                 );
@@ -7506,7 +8278,7 @@ fn reconnecting_to_or_leaving_a_host_restores_a_maximized_split() {
                 layout.focused_pane_id, pane,
                 "the split and its focus are intact"
             );
-            assert!(root.maximized_panes.is_empty());
+            assert!(root.panes.maximized.is_empty());
         })
         .unwrap();
     cx.run_until_parked();
@@ -7515,7 +8287,7 @@ fn reconnecting_to_or_leaving_a_host_restores_a_maximized_split() {
     window
         .update(&mut cx, |root, window, cx| {
             root.return_to_this_computer(window, cx);
-            assert!(root.maximized_panes.is_empty());
+            assert!(root.panes.maximized.is_empty());
         })
         .unwrap();
 }
@@ -7561,7 +8333,7 @@ fn remote_footer_and_readonly_popover_use_the_hosts_usage_and_keep_it_while_disc
     let window = add_window(&mut cx, &store, temp.path(), "remote-usage");
     window
         .update(&mut cx, |root, _, cx| {
-            root.usage_installed = vec![Runtime::Codex];
+            root.usage.installed = vec![Runtime::Codex];
             cx.notify();
         })
         .unwrap();
@@ -7741,7 +8513,7 @@ fn a_host_without_usage_shows_the_update_hint_and_receives_no_usage_request() {
     let window = add_window(&mut cx, &store, temp.path(), "no-usage");
     window
         .update(&mut cx, |root, window, cx| {
-            root.usage_installed = vec![runner_core::protocol::model::Runtime::Codex];
+            root.usage.installed = vec![runner_core::protocol::model::Runtime::Codex];
             choose_host(root, window, cx);
         })
         .unwrap();
@@ -7802,7 +8574,7 @@ fn the_update_hint_fits_beside_the_footer_buttons_at_every_width_zoom_and_langua
                     );
                     assert!(text.right() <= hint.right(), "{case}: {text:?} {hint:?}");
                     assert!(
-                        (hint.size.height - px(32. * zoom)).abs() <= px(1.),
+                        (hint.size.height - px(28. * zoom)).abs() <= px(1.),
                         "{case}"
                     );
                 }
@@ -7890,6 +8662,7 @@ pub(crate) fn completed_update() -> serde_json::Value {
     serde_json::to_value(runner_core::protocol::RuntimeUpdateTask {
         id: "host-update".into(),
         runtime: runner_core::protocol::Runtime::Codex,
+        kind: runner_core::protocol::RuntimeTaskKind::Update,
         state: runner_core::protocol::RuntimeUpdateState::Succeeded,
         from_version: Some("0.147.0".into()),
         to_version: Some("0.167.0".into()),
@@ -8180,7 +8953,7 @@ fn remote_archive_intermediate_launcher_waits_for_collapse_without_stealing_find
                     root,
                     vec!["s".into()],
                     None,
-                    Some(crate::PendingPaneClose {
+                    Some(crate::surfaces::panes::PendingPaneClose {
                         tab_id: layout.id.clone(),
                         pane_id: pane,
                     }),
@@ -8340,12 +9113,12 @@ fn remote_chat_archive_prompts_for_linked_missions_and_supports_new_and_legacy_h
                 root.request_archive_all(
                     Some("remote-tab"),
                     vec!["s".into()],
-                    crate::ArchiveAllSource::Sidebar,
+                    crate::surfaces::panes::ArchiveAllSource::Sidebar,
                     window,
                     cx,
                 );
                 assert!(
-                    root.terminal_close_confirm.is_some(),
+                    root.panes.close_confirm.is_some(),
                     "legacy_host={legacy_host}: linked remote chat opens confirmation"
                 );
             })
@@ -8376,7 +9149,7 @@ fn remote_chat_archive_prompts_for_linked_missions_and_supports_new_and_legacy_h
                 root.request_archive_all(
                     Some("remote-tab"),
                     vec!["s".into()],
-                    crate::ArchiveAllSource::Sidebar,
+                    crate::surfaces::panes::ArchiveAllSource::Sidebar,
                     window,
                     cx,
                 );
@@ -8467,11 +9240,11 @@ fn remote_chat_archive_tracks_linked_mission_pending_state_across_hosts_and_erro
             root.request_archive_all(
                 Some("remote-tab"),
                 vec!["s".into()],
-                crate::ArchiveAllSource::Sidebar,
+                crate::surfaces::panes::ArchiveAllSource::Sidebar,
                 window,
                 cx,
             );
-            assert!(root.terminal_close_confirm.is_some());
+            assert!(root.panes.close_confirm.is_some());
             root.confirm_terminal_close(window, cx);
 
             assert!(root.sidebar_archiving_session("s", cx));
@@ -8485,11 +9258,11 @@ fn remote_chat_archive_tracks_linked_mission_pending_state_across_hosts_and_erro
             root.request_archive_all(
                 Some("remote-tab"),
                 vec!["s".into()],
-                crate::ArchiveAllSource::Sidebar,
+                crate::surfaces::panes::ArchiveAllSource::Sidebar,
                 window,
                 cx,
             );
-            assert!(root.terminal_close_confirm.is_none());
+            assert!(root.panes.close_confirm.is_none());
             root.remote_archive_sessions(vec!["s".into()], cx);
         })
         .unwrap();
@@ -8526,11 +9299,11 @@ fn remote_chat_archive_tracks_linked_mission_pending_state_across_hosts_and_erro
             root.request_archive_all(
                 Some("remote-tab"),
                 vec!["s".into()],
-                crate::ArchiveAllSource::Sidebar,
+                crate::surfaces::panes::ArchiveAllSource::Sidebar,
                 window,
                 cx,
             );
-            assert!(root.terminal_close_confirm.is_some());
+            assert!(root.panes.close_confirm.is_some());
             root.confirm_terminal_close(window, cx);
             assert!(root.sidebar_archiving_session("s", cx));
             assert!(root.sidebar_archiving_mission("remote-mission", cx));
@@ -8587,7 +9360,7 @@ fn remote_chat_archive_tracks_linked_mission_pending_state_across_hosts_and_erro
             root.request_archive_all(
                 Some("remote-tab"),
                 vec!["s".into()],
-                crate::ArchiveAllSource::Sidebar,
+                crate::surfaces::panes::ArchiveAllSource::Sidebar,
                 window,
                 cx,
             );
@@ -8629,7 +9402,7 @@ fn remote_chat_archive_tracks_linked_mission_pending_state_across_hosts_and_erro
             root.request_archive_all(
                 Some("remote-tab"),
                 vec!["s".into()],
-                crate::ArchiveAllSource::Sidebar,
+                crate::surfaces::panes::ArchiveAllSource::Sidebar,
                 window,
                 cx,
             );
@@ -9563,4 +10336,2880 @@ fn remote_unread_push_while_mark_viewed_pending_retries_after_completion() {
         state.apply(model::Update::Overview("host".into(), 42, data.clone()));
         assert!(state.overviews["host"].sessions["s"].status.unread);
     });
+}
+
+#[test]
+fn free_remote_terminal_auto_takes_once_per_uncontrolled_episode_and_never_steals_when_held() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    *fake.controller.lock().unwrap() = TerminalController::None;
+    fake.fail_claim.store(true, Ordering::SeqCst);
+
+    let window = add_window(&mut cx, &store, temp.path(), "free-auto-take");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+
+    // Auto-claim uses `remote_claim_control` (`IfFree`), never force `remote_take_control`.
+    // When the claim fails, `REMOTE_CONTROL_FAILED` appears and passive syncs do not loop.
+    assert_eq!(fake.claims.lock().unwrap().len(), 1);
+    assert!(fake.takes.lock().unwrap().is_empty());
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_none());
+    assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_some());
+    window
+        .update(&mut visual, |root, _, cx| root.sync_remote_state(cx))
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(fake.claims.lock().unwrap().len(), 1);
+    assert!(fake.takes.lock().unwrap().is_empty());
+
+    // Manual retry via **Take control** is the only path that sends force `remote_take_control`.
+    fake.fail_claim.store(false, Ordering::SeqCst);
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.remote_client.take_remote_control("s", cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    assert_eq!(fake.takes.lock().unwrap().len(), 1);
+
+    fake.frame_entries.lock().unwrap()[0].recv().unwrap();
+    let mirror = window
+        .read_with(&visual, |root, _| {
+            root.remote_client.workspace().unwrap().terminals["s"]
+                .attachment
+                .terminal
+                .clone()
+        })
+        .unwrap();
+    let (cols, rows) = mirror.size();
+    *fake.controller.lock().unwrap() = TerminalController::Desktop;
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols,
+            rows,
+            controller: TerminalController::Desktop,
+        }))
+        .unwrap();
+    for _ in 0..200 {
+        visual.run_until_parked();
+        let settled = mirror.control().desktop()
+            && window
+                .read_with(&visual, |root, _| {
+                    !root.remote_client.workspace().unwrap().terminals["s"].auto_taken
+                })
+                .unwrap();
+        if settled {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(mirror.control().desktop());
+    assert!(visual.debug_bounds("REMOTE_CONTROL_FAILED").is_none());
+    assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_none());
+
+    // Deterministic race: client observes `None` and queues automatic `IfFree` claim, but before
+    // the request applies on the host, `Host desktop` or another `Browser` takes ownership.
+    for winner_name in ["Host desktop", "Other laptop"] {
+        let claims_before = fake.claims.lock().unwrap().len();
+        let winner = TerminalController::Browser {
+            channel: 0,
+            name: winner_name.into(),
+        };
+        let hook_winner = winner.clone();
+        *fake.on_claim.lock().unwrap() = Some(Box::new(move |fake| {
+            *fake.controller.lock().unwrap() = hook_winner.clone();
+        }));
+        *fake.controller.lock().unwrap() = TerminalController::None;
+        fake.frame_senders.lock().unwrap()[0]
+            .send(Ok(TerminalFrame::Resized {
+                seq: fake.next_seq(),
+                cols,
+                rows,
+                controller: TerminalController::None,
+            }))
+            .unwrap();
+        for _ in 0..200 {
+            visual.run_until_parked();
+            if fake.claims.lock().unwrap().len() > claims_before
+                && mirror.control().controller == winner
+                && visual.debug_bounds("REMOTE_TAKEN_BACK").is_some()
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(fake.claims.lock().unwrap().len(), claims_before + 1);
+        assert_eq!(fake.controller.lock().unwrap().clone(), winner);
+        assert_eq!(fake.takes.lock().unwrap().len(), 1);
+        assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_some());
+        window
+            .read_with(&visual, |root, cx| {
+                assert!(!root.session_is_interactive("s", cx));
+            })
+            .unwrap();
+    }
+
+    // Another client disconnecting returns the terminal to `None` with no contender: auto-claim
+    // succeeds via `IfFree` without sending force `remote_take_control`.
+    let claims_before = fake.claims.lock().unwrap().len();
+    *fake.controller.lock().unwrap() = TerminalController::None;
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols,
+            rows,
+            controller: TerminalController::None,
+        }))
+        .unwrap();
+    for _ in 0..200 {
+        if fake.claims.lock().unwrap().len() > claims_before && mirror.control().desktop() {
+            break;
+        }
+        visual.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    visual.run_until_parked();
+    assert_eq!(fake.claims.lock().unwrap().len(), claims_before + 1);
+    assert_eq!(fake.takes.lock().unwrap().len(), 1);
+    assert!(mirror.control().desktop());
+    assert!(visual.debug_bounds("REMOTE_TAKEN_BACK").is_none());
+}
+
+#[test]
+fn duplicate_remote_chat_across_windows_arbitrates_ownership_and_transfers_on_focus() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    {
+        let mut features = fake.features.lock().unwrap();
+        if !features.iter().any(|feature| feature == "markViewed") {
+            features.push("markViewed".into());
+        }
+    }
+    *fake.on_mark_viewed.lock().unwrap() = Some(Box::new(|fake, session| {
+        if let Some(entry) = fake.overview.lock().unwrap().sessions.get_mut(session) {
+            entry.status.unread = false;
+        }
+    }));
+    fake.computers.lock().unwrap().push(Computer {
+        id: "host-b".into(),
+        name: "Office".into(),
+        online: true,
+        paired: true,
+        fingerprint: "host-b-key".into(),
+        ..Default::default()
+    });
+    store.update(&mut cx, |store, cx| {
+        store
+            .remote_clients
+            .update(cx, |state, cx| state.refresh(cx));
+    });
+    cx.run_until_parked();
+
+    let primary = add_window(&mut cx, &store, temp.path(), "remote-dup-primary");
+    let secondary = add_window(&mut cx, &store, temp.path(), "remote-dup-secondary");
+    let other_host = add_window(&mut cx, &store, temp.path(), "remote-other-host");
+
+    primary.update(&mut cx, choose_host).unwrap();
+    secondary.update(&mut cx, choose_host).unwrap();
+    other_host
+        .update(&mut cx, |root, window, cx| {
+            let office = computers()
+                .into_iter()
+                .chain([Computer {
+                    id: "host-b".into(),
+                    name: "Office".into(),
+                    online: true,
+                    paired: true,
+                    fingerprint: "host-b-key".into(),
+                    ..Default::default()
+                }])
+                .find(|c| c.id == "host-b")
+                .unwrap();
+            root.choose_computer(office, false, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let mut vis_other = VisualTestContext::from_window(other_host.into(), &cx);
+    vis_other.update(|window, _| window.activate_window());
+    vis_other.run_until_parked();
+
+    let mut vis_secondary = VisualTestContext::from_window(secondary.into(), &cx);
+    vis_secondary.update(|window, _| window.activate_window());
+    vis_secondary.run_until_parked();
+
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let mut vis_primary = VisualTestContext::from_window(primary.into(), &cx);
+    vis_primary.update(|window, _| window.activate_window());
+    vis_primary.run_until_parked();
+    vis_secondary.deactivate_window();
+    vis_secondary.run_until_parked();
+    vis_other.deactivate_window();
+    vis_other.run_until_parked();
+
+    // `primary` owns `("host", "s")`; `secondary` detaches and renders `DuplicateSubjectOverlay`;
+    // `other_host` on `("host-b", "s")` is unaffected and remains primary for its own computer.
+    assert!(vis_primary.debug_bounds("DUPLICATE_SUBJECT_CARD").is_none());
+    assert!(vis_secondary
+        .debug_bounds("DUPLICATE_SUBJECT_CARD")
+        .is_some());
+    assert!(vis_other.debug_bounds("DUPLICATE_SUBJECT_CARD").is_none());
+
+    primary
+        .update(&mut vis_primary, |root, window, cx| {
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+            assert!(root.session_is_interactive("s", cx));
+            root.remote_client.focus_remote_terminal("s", window, cx);
+        })
+        .unwrap();
+    secondary
+        .read_with(&vis_secondary, |root, cx| {
+            assert!(!root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+            assert!(!root.session_is_interactive("s", cx));
+        })
+        .unwrap();
+
+    fake.input.lock().unwrap().clear();
+    vis_primary.simulate_keystrokes("a");
+    vis_primary.run_until_parked();
+    assert_eq!(
+        fake.input.lock().unwrap().as_slice(),
+        &[("remote:host:s".into(), b"a".to_vec())]
+    );
+
+    // Secondary actions (`stop_chat`, `fork_chat`, `mark_remote_sessions_viewed`) are no-ops.
+    fake.action_requests.lock().unwrap().clear();
+    secondary
+        .update(&mut vis_secondary, |root, window, cx| {
+            root.stop_chat("s", window, cx);
+            root.fork_chat("s", window, cx);
+            root.remote_client.mark_remote_sessions_viewed(cx);
+            assert!(root.chat_lifecycle.fork_confirm.is_none());
+        })
+        .unwrap();
+    vis_secondary.run_until_parked();
+    assert!(fake.action_requests.lock().unwrap().is_empty());
+
+    // Dismissing with Stay here hides the card while keeping the secondary window detached.
+    secondary
+        .update(&mut vis_secondary, |root, _, cx| {
+            root.dismiss_duplicate_chat("s", cx);
+        })
+        .unwrap();
+    vis_secondary.run_until_parked();
+    assert!(vis_secondary
+        .debug_bounds("DUPLICATE_SUBJECT_CARD")
+        .is_none());
+    secondary
+        .read_with(&vis_secondary, |root, _| {
+            assert!(!root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+        })
+        .unwrap();
+
+    // Focusing `secondary` transfers ownership: `secondary` attaches with `IfFree`, claims free
+    // control via `remote_claim_control` (never `remote_take_control`), and focuses its terminal
+    // automatically so keystrokes route to `secondary` without an extra terminal click.
+    *fake.controller.lock().unwrap() = TerminalController::None;
+    let claims_before = fake.claims.lock().unwrap().len();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    vis_primary.deactivate_window();
+    vis_primary.run_until_parked();
+    vis_secondary.update(|window, _| window.activate_window());
+    for _ in 0..200 {
+        vis_secondary.run_until_parked();
+        let ready = secondary
+            .read_with(&vis_secondary, |root, cx| {
+                root.session_is_interactive("s", cx)
+            })
+            .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    vis_primary.run_until_parked();
+
+    assert!(vis_secondary
+        .debug_bounds("DUPLICATE_SUBJECT_CARD")
+        .is_none());
+    assert!(vis_primary.debug_bounds("DUPLICATE_SUBJECT_CARD").is_some());
+    assert!(!fake.attaches.lock().unwrap().last().unwrap().take_control);
+    assert_eq!(fake.claims.lock().unwrap().len(), claims_before + 1);
+    assert!(fake.takes.lock().unwrap().is_empty());
+    fake.input.lock().unwrap().clear();
+    vis_secondary.simulate_keystrokes("b");
+    vis_primary.simulate_keystrokes("x");
+    vis_secondary.run_until_parked();
+    vis_primary.run_until_parked();
+    assert_eq!(
+        fake.input.lock().unwrap().as_slice(),
+        &[("remote:host:s".into(), b"b".to_vec())]
+    );
+
+    // Switching ownership back to `primary` restores terminal keyboard focus on `primary`
+    // without calling `focus_remote_terminal`, and `secondary` receives no keystrokes.
+    *fake.controller.lock().unwrap() = TerminalController::None;
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    vis_secondary.deactivate_window();
+    vis_secondary.run_until_parked();
+    vis_primary.update(|window, _| window.activate_window());
+    for _ in 0..200 {
+        vis_primary.run_until_parked();
+        let ready = primary
+            .read_with(&vis_primary, |root, cx| {
+                root.session_is_interactive("s", cx)
+            })
+            .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    vis_secondary.run_until_parked();
+    assert!(vis_secondary
+        .debug_bounds("DUPLICATE_SUBJECT_CARD")
+        .is_some());
+    fake.input.lock().unwrap().clear();
+    vis_primary.simulate_keystrokes("c");
+    vis_secondary.simulate_keystrokes("y");
+    vis_primary.run_until_parked();
+    vis_secondary.run_until_parked();
+    assert_eq!(
+        fake.input.lock().unwrap().as_slice(),
+        &[("remote:host:s".into(), b"c".to_vec())]
+    );
+
+    // If another control holds focus in `secondary` when `primary` navigates away, asynchronous
+    // reattachment does not steal focus from that control.
+    let other_control = vis_secondary.update(|window, cx| {
+        let handle = cx.focus_handle();
+        handle.focus(window, cx);
+        handle
+    });
+    primary
+        .update(&mut vis_primary, |root, _, cx| {
+            root.select_remote_item(workspace::Item::Mission("remote-mission".into()), cx);
+            assert!(root.current_subjects().is_empty());
+        })
+        .unwrap();
+    vis_primary.run_until_parked();
+    vis_secondary.run_until_parked();
+    assert!(vis_secondary
+        .debug_bounds("DUPLICATE_SUBJECT_CARD")
+        .is_none());
+    secondary
+        .read_with(&vis_secondary, |root, _| {
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+        })
+        .unwrap();
+    vis_secondary.update(|window, cx| {
+        assert_eq!(window.focused(cx), Some(other_control));
+    });
+}
+
+#[test]
+fn host_split_after_take_back_attaches_new_panes_with_if_free_and_preserves_host_ownership() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+
+    let window = add_window(&mut cx, &store, temp.path(), "host-split-after-take-back");
+    window.update(&mut cx, choose_host).unwrap();
+    cx.run_until_parked();
+
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+    assert_eq!(fake.attaches.lock().unwrap().len(), 1);
+    assert!(fake.attaches.lock().unwrap()[0].take_control);
+
+    fake.frame_entries.lock().unwrap()[0].recv().unwrap();
+    let mirror = window
+        .read_with(&visual, |root, _| {
+            root.remote_client.workspace().unwrap().terminals["s"]
+                .attachment
+                .terminal
+                .clone()
+        })
+        .unwrap();
+    assert!(mirror.control().desktop());
+    let (cols, rows) = mirror.size();
+    fake.takes.lock().unwrap().clear();
+    fake.claims.lock().unwrap().clear();
+    fake.input.lock().unwrap().clear();
+
+    // 1. Stale-mirror race (`Host desktop`): `mirror` on `s` STILL says `Desktop`/`You` (its
+    // ownership frame has not arrived yet), while the host has already taken control back and
+    // pushed a Split Right `Overview` adding `s2`. `s2` must attach with `IfFree` (`take_control:
+    // false`) and never steal the tab back.
+    let host_owner = TerminalController::Browser {
+        channel: 0,
+        name: "Host desktop".into(),
+    };
+    *fake.controller.lock().unwrap() = host_owner.clone();
+    let mut data = fake.overview.lock().unwrap().clone();
+    let mut shell = data.sessions["s"].clone();
+    shell.title = "zsh".into();
+    shell.runtime = Some("shell".into());
+    data.sessions.insert("s2".into(), shell.clone());
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "column",
+        "sizes": [0.5, 0.5],
+        "a": { "session": "s" },
+        "b": { "session": "s2" }
+    }))
+    .unwrap();
+    fake.set_overview(data.clone());
+    visual.run_until_parked();
+
+    let s2_attach = fake
+        .attaches
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|item| item.session == "s2")
+        .cloned()
+        .expect("s2 should attach with IfFree");
+    assert!(!s2_attach.take_control);
+    assert!(fake.takes.lock().unwrap().is_empty());
+    assert!(fake.claims.lock().unwrap().is_empty());
+    assert_eq!(fake.controller.lock().unwrap().clone(), host_owner);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.session_is_interactive("s2", cx));
+        })
+        .unwrap();
+
+    // Delayed ownership frame for `s` now arrives: both panes show taken-back and reject input.
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols,
+            rows,
+            controller: host_owner.clone(),
+        }))
+        .unwrap();
+    for _ in 0..200 {
+        visual.run_until_parked();
+        if mirror.control().controller == host_owner
+            && visual.debug_bounds("REMOTE_TAKEN_BACK").is_some()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.session_is_interactive("s", cx));
+            assert!(!root.session_is_interactive("s2", cx));
+        })
+        .unwrap();
+    visual.simulate_keystrokes("x");
+    visual.run_until_parked();
+    assert!(fake.input.lock().unwrap().is_empty());
+
+    // 2. Stale-mirror race (`Other laptop` Browser): make `s` report `Desktop` locally while the
+    // host has already transferred control to another Browser client and split down (`s3`).
+    fake.frame_senders.lock().unwrap()[0]
+        .send(Ok(TerminalFrame::Resized {
+            seq: fake.next_seq(),
+            cols,
+            rows,
+            controller: TerminalController::Desktop,
+        }))
+        .unwrap();
+    for _ in 0..200 {
+        visual.run_until_parked();
+        if mirror.control().desktop() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let other_browser = TerminalController::Browser {
+        channel: 0,
+        name: "Other laptop".into(),
+    };
+    *fake.controller.lock().unwrap() = other_browser.clone();
+    data.sessions.insert("s3".into(), shell.clone());
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "column",
+        "sizes": [0.5, 0.5],
+        "a": {
+            "split": "row",
+            "sizes": [0.5, 0.5],
+            "a": { "session": "s" },
+            "b": { "session": "s3" }
+        },
+        "b": { "session": "s2" }
+    }))
+    .unwrap();
+    fake.set_overview(data.clone());
+    visual.run_until_parked();
+
+    let s3_attach = fake
+        .attaches
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|item| item.session == "s3")
+        .cloned()
+        .expect("s3 should attach with IfFree");
+    assert!(!s3_attach.take_control);
+    assert!(fake.takes.lock().unwrap().is_empty());
+    assert!(fake.claims.lock().unwrap().is_empty());
+    assert_eq!(fake.controller.lock().unwrap().clone(), other_browser);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(!root.session_is_interactive("s3", cx));
+        })
+        .unwrap();
+
+    // 3. Passive split growth when THIS client owns the tab (`Desktop`/`You`) stays usable with `IfFree`.
+    *fake.controller.lock().unwrap() = TerminalController::Desktop;
+    data.sessions.insert("s4".into(), shell.clone());
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "column",
+        "sizes": [0.5, 0.5],
+        "a": {
+            "split": "row",
+            "sizes": [0.5, 0.5],
+            "a": { "session": "s" },
+            "b": { "session": "s3" }
+        },
+        "b": {
+            "split": "row",
+            "sizes": [0.5, 0.5],
+            "a": { "session": "s2" },
+            "b": { "session": "s4" }
+        }
+    }))
+    .unwrap();
+    fake.set_overview(data.clone());
+    visual.run_until_parked();
+
+    let s4_attach = fake
+        .attaches
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|item| item.session == "s4")
+        .cloned()
+        .expect("s4 should attach with IfFree");
+    assert!(!s4_attach.take_control);
+    assert!(fake.takes.lock().unwrap().is_empty());
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.session_is_interactive("s4", cx));
+        })
+        .unwrap();
+
+    // 4. Passive split growth when free (`Controller::None`) attaches with `IfFree` and auto-claims.
+    *fake.controller.lock().unwrap() = TerminalController::None;
+    let claims_before = fake.claims.lock().unwrap().len();
+    data.sessions.insert("s5".into(), shell);
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "column",
+        "sizes": [0.5, 0.5],
+        "a": { "session": "s" },
+        "b": { "session": "s5" }
+    }))
+    .unwrap();
+    fake.set_overview(data);
+    for _ in 0..200 {
+        visual.run_until_parked();
+        let ready = window
+            .read_with(&visual, |root, cx| root.session_is_interactive("s5", cx))
+            .unwrap();
+        if ready {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let s5_attach = fake
+        .attaches
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|item| item.session == "s5")
+        .cloned()
+        .expect("s5 should attach with IfFree");
+    assert!(!s5_attach.take_control);
+    assert_eq!(fake.claims.lock().unwrap().len(), claims_before + 1);
+    assert!(fake.takes.lock().unwrap().is_empty());
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.session_is_interactive("s5", cx));
+        })
+        .unwrap();
+}
+
+fn wait_until(
+    visual: &mut VisualTestContext,
+    label: &str,
+    mut pred: impl FnMut(&mut VisualTestContext) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        visual.run_until_parked();
+        if pred(visual) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {label}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn settings_visit_keeps_remote_control_unread_and_restores_focus() {
+    use gpui::FocusHandle;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    fake.features.lock().unwrap().push("markViewed".into());
+    *fake.on_mark_viewed.lock().unwrap() = Some(Box::new(|fake, session| {
+        fake.overview
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(session)
+            .unwrap()
+            .status
+            .unread = false;
+    }));
+
+    let mut data = overview();
+    let mut shell = data.sessions["s"].clone();
+    shell.title = "zsh".into();
+    shell.runtime = Some("shell".into());
+    shell.status.status = Status::Working;
+    shell.status.unread = false;
+    data.sessions.get_mut("s").unwrap().status.status = Status::Working;
+    data.sessions.get_mut("s").unwrap().status.unread = false;
+    data.sessions.insert("s2".into(), shell);
+    data.tabs[0].panes = serde_json::from_value(serde_json::json!({
+        "split": "row",
+        "sizes": [0.5, 0.5],
+        "a": { "session": "s" },
+        "b": { "session": "s2" }
+    }))
+    .unwrap();
+    fake.set_overview(data.clone());
+
+    let window = add_window(&mut cx, &store, temp.path(), "settings-keep-control");
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+
+    wait_until(
+        &mut visual,
+        "split panes attached with desktop control",
+        |visual| {
+            window
+                .read_with(visual, |root, _| {
+                    root.remote_client.workspace().is_some_and(|remote| {
+                        remote.terminals.contains_key("s")
+                            && remote.terminals.contains_key("s2")
+                            && remote.terminals["s"]
+                                .attachment
+                                .terminal
+                                .control()
+                                .desktop()
+                            && remote.terminals["s2"]
+                                .attachment
+                                .terminal
+                                .control()
+                                .desktop()
+                    })
+                })
+                .unwrap()
+        },
+    );
+    wait_until(
+        &mut visual,
+        "focused pane s holds focus initially",
+        |visual| {
+            let focus = window
+                .read_with(visual, |root, _| {
+                    root.remote_client.workspace().unwrap().terminals["s"]
+                        .attachment
+                        .terminal_focus
+                        .clone()
+                })
+                .unwrap();
+            visual.update(|w, _| focus.is_focused(w))
+        },
+    );
+    // Switch split selection away from the default first pane (`s`) to `s2` before Settings.
+    let focus_s2: FocusHandle = window
+        .update(&mut visual, |root, window, cx| {
+            let pane_b = root.front_page_layout().unwrap().root.leaves()[1]
+                .id
+                .clone();
+            root.focus_pane(&pane_b, cx);
+            assert!(root.remote_client.focus_remote_terminal("s2", window, cx));
+            root.remote_client.workspace().unwrap().terminals["s2"]
+                .attachment
+                .terminal_focus
+                .clone()
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "non-default split pane s2 holds focus",
+        |visual| visual.update(|w, _| focus_s2.is_focused(w)),
+    );
+
+    let (mirror_s, mirror_s2, sidebar_collapsed_before, sidebar_view_before) = window
+        .read_with(&visual, |root, cx| {
+            let remote = root.remote_client.workspace().unwrap();
+            let sidebar = remote.sidebar.read(cx);
+            (
+                remote.terminals["s"].attachment.terminal.clone(),
+                remote.terminals["s2"].attachment.terminal.clone(),
+                remote.sidebar_collapsed,
+                sidebar.active_only(cx),
+            )
+        })
+        .unwrap();
+    let attaches_before = fake.attaches.lock().unwrap().len();
+    let takes_before = fake.takes.lock().unwrap().len();
+    let claims_before = fake.claims.lock().unwrap().len();
+    let cancels_before = fake.cancels.load(Ordering::SeqCst);
+    let mark_viewed_before = fake.request_count("markViewed");
+
+    let gear = visual.debug_bounds("SIDEBAR_SETTINGS").unwrap();
+    visual.simulate_click(gear.center(), Default::default());
+    visual.run_until_parked();
+
+    assert!(visual.debug_bounds("SETTINGS_CHROME").is_some());
+    assert!(visual.debug_bounds("SIDEBAR_HOST_BUTTON").is_none());
+
+    window
+        .update(&mut visual, |root, w, cx| {
+            assert!(root.remote_client.is_active());
+            assert_eq!(root.route, crate::AppRoute::Settings);
+            assert!(!root.remote_unobstructed());
+            assert!(!root.front_page_has_islands());
+            assert!(!root.front_page_is_chat());
+            assert!(!root.launcher_page_visible());
+            assert!(!root.can_auto_focus_remote_terminal(w, cx));
+            let remote = root.remote_client.workspace().unwrap();
+            assert!(Arc::ptr_eq(
+                &mirror_s,
+                &remote.terminals["s"].attachment.terminal
+            ));
+            assert!(Arc::ptr_eq(
+                &mirror_s2,
+                &remote.terminals["s2"].attachment.terminal
+            ));
+            assert!(!focus_s2.is_focused(w));
+        })
+        .unwrap();
+
+    // Unread arrival while Settings covers the remote window must not acknowledge viewed.
+    data.sessions.get_mut("s2").unwrap().status.unread = true;
+    fake.set_overview(data.clone());
+    visual.run_until_parked();
+    assert_eq!(fake.request_count("markViewed"), mark_viewed_before);
+
+    // Keys and workspace actions inside Settings must not leak into the hidden remote panes.
+    fake.input.lock().unwrap().clear();
+    let action_requests_before = fake.action_requests.lock().unwrap().len();
+    visual.simulate_keystrokes("hello");
+    visual.dispatch_action(crate::ToggleSidebar);
+    visual.dispatch_action(crate::SwitchSidebarView);
+    visual.dispatch_action(crate::CommandPalette);
+    visual.dispatch_action(crate::NewTab);
+    visual.dispatch_action(crate::NewTerminal);
+    visual.dispatch_action(crate::NewMission);
+    visual.dispatch_action(crate::SelectTab1);
+    visual.dispatch_action(crate::SplitPaneRight);
+    visual.dispatch_action(crate::ToggleTerminalDrawer);
+    visual.dispatch_action(crate::CloseTab);
+    visual.run_until_parked();
+
+    assert!(fake.input.lock().unwrap().is_empty());
+    assert_eq!(
+        fake.action_requests.lock().unwrap().len(),
+        action_requests_before
+    );
+    window
+        .read_with(&visual, |root, cx| {
+            assert_eq!(root.route, crate::AppRoute::Settings);
+            assert!(!root.command_palette.read(cx).is_open());
+            let remote = root.remote_client.workspace().unwrap();
+            assert!(matches!(remote.active, Some(Item::Tab(ref id)) if id == "remote-tab"));
+            let leaves = remote.layouts["remote-tab"].root.leaves();
+            assert_eq!(leaves.len(), 2);
+            assert_eq!(remote.sidebar_collapsed, sidebar_collapsed_before);
+            assert_eq!(remote.sidebar.read(cx).active_only(cx), sidebar_view_before);
+        })
+        .unwrap();
+
+    // Back returns directly to the live split tab, restores non-default `s2` focus, and marks viewed.
+    let back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+    visual.simulate_click(back.center(), Default::default());
+    wait_until(
+        &mut visual,
+        "return from settings restores non-default split pane focus",
+        |visual| visual.update(|window, _| focus_s2.is_focused(window)),
+    );
+
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+    assert_eq!(fake.attaches.lock().unwrap().len(), attaches_before);
+    assert_eq!(fake.takes.lock().unwrap().len(), takes_before);
+    assert_eq!(fake.claims.lock().unwrap().len(), claims_before);
+    let mark_viewed = action_trace(&fake, "markViewed");
+    assert_eq!(mark_viewed.len(), mark_viewed_before + 1);
+    assert_eq!(mark_viewed.last().unwrap()["session"], "s2");
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.remote_client.is_active());
+            assert_ne!(root.route, crate::AppRoute::Settings);
+            assert_eq!(root.active_focused_session_id().as_deref(), Some("s2"));
+            assert!(root.session_is_interactive("s", cx));
+            assert!(root.session_is_interactive("s2", cx));
+            let remote = root.remote_client.workspace().unwrap();
+            assert!(Arc::ptr_eq(
+                &mirror_s,
+                &remote.terminals["s"].attachment.terminal
+            ));
+            assert!(Arc::ptr_eq(
+                &mirror_s2,
+                &remote.terminals["s2"].attachment.terminal
+            ));
+        })
+        .unwrap();
+
+    visual.simulate_keystrokes("z");
+    visual.run_until_parked();
+    assert_eq!(
+        fake.input.lock().unwrap().as_slice(),
+        &[("remote:host:s2".into(), b"z".to_vec())]
+    );
+
+    // Command Palette on the remote workspace remains free of Settings (REMOTE-WS-04),
+    // while Cmd+, / OpenSettings opens this computer's Settings and Escape returns directly to s2.
+    visual.dispatch_action(crate::CommandPalette);
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.command_palette.update(cx, |palette, cx| {
+                assert!(palette.is_open());
+                assert!(!palette.contains_item("settings"));
+                palette.dismiss_without_focus(cx);
+            });
+            root.focus_active_terminal(window, cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    visual.dispatch_action(crate::OpenSettings);
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert_eq!(root.route, crate::AppRoute::Settings);
+        })
+        .unwrap();
+    fake.input.lock().unwrap().clear();
+    visual.simulate_keystrokes("escape");
+    wait_until(
+        &mut visual,
+        "escape from OpenSettings restores non-default split pane focus",
+        |visual| visual.update(|window, _| focus_s2.is_focused(window)),
+    );
+    visual.simulate_keystrokes("x");
+    visual.run_until_parked();
+    assert_eq!(
+        fake.input.lock().unwrap().as_slice(),
+        &[("remote:host:s2".into(), b"x".to_vec())]
+    );
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+    assert_eq!(fake.attaches.lock().unwrap().len(), attaches_before);
+    assert_eq!(fake.takes.lock().unwrap().len(), takes_before);
+    assert_eq!(fake.claims.lock().unwrap().len(), claims_before);
+
+    // Host popup's "Remote access settings" opens this computer's Remote pane without dropping control.
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    visual.run_until_parked();
+    let remote_settings = visual.debug_bounds("COMPUTER_PICKER_SETTINGS").unwrap();
+    visual.simulate_click(remote_settings.center(), Default::default());
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert_eq!(root.route, crate::AppRoute::Settings);
+            assert_eq!(
+                root.settings_page.pane,
+                crate::surfaces::settings::page::SettingsPane::Remote
+            );
+            let remote = root.remote_client.workspace().unwrap();
+            assert!(Arc::ptr_eq(
+                &mirror_s,
+                &remote.terminals["s"].attachment.terminal
+            ));
+            assert!(Arc::ptr_eq(
+                &mirror_s2,
+                &remote.terminals["s2"].attachment.terminal
+            ));
+        })
+        .unwrap();
+    let back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+    visual.simulate_click(back.center(), Default::default());
+    wait_until(
+        &mut visual,
+        "return after Remote access settings restores s2 focus",
+        |visual| visual.update(|window, _| focus_s2.is_focused(window)),
+    );
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+    assert_eq!(fake.attaches.lock().unwrap().len(), attaches_before);
+    assert_eq!(fake.takes.lock().unwrap().len(), takes_before);
+    assert_eq!(fake.claims.lock().unwrap().len(), claims_before);
+}
+
+#[test]
+fn settings_visit_from_remote_mission_keeps_attachments_and_restores_focus() {
+    use gpui::FocusHandle;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_missions(&fake);
+    fake.features.lock().unwrap().push("markViewed".into());
+    *fake.on_mark_viewed.lock().unwrap() = Some(Box::new(|fake, session| {
+        fake.overview
+            .lock()
+            .unwrap()
+            .sessions
+            .get_mut(session)
+            .unwrap()
+            .status
+            .unread = false;
+    }));
+
+    let mut data: Overview = serde_json::from_value(serde_json::json!({
+        "projects": [],
+        "tabs": [{"id": "remote-tab", "project": null, "name": "Remote tab", "pinned": false, "panes": {"session": null}, "shells": []}],
+        "missions": [{
+            "id": "remote-mission",
+            "project": null,
+            "title": "Host mission",
+            "crew": "Duo",
+            "state": "running",
+            "pinned": false,
+            "members": [{"handle": "slot-0", "session": "member", "lead": true}],
+            "asks": [],
+            "shells": ["drawer-shell"]
+        }],
+        "sessions": {
+            "member": {"kind": "missionSlot", "title": "Host member", "runtime": "codex", "cwd": "C:\\host\\work", "status": "working", "unread": false},
+            "drawer-shell": {"kind": "shell", "title": "Host shell", "runtime": null, "cwd": "C:\\host\\work", "status": "working", "unread": false}
+        }
+    }))
+    .unwrap();
+    fake.set_overview(data.clone());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !clients.read_with(&cx, |state, _| {
+        state
+            .overviews
+            .get("host")
+            .is_some_and(|overview| overview.sessions.contains_key("member"))
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for host mission overview"
+        );
+        std::thread::yield_now();
+        cx.run_until_parked();
+    }
+
+    let window = add_window(&mut cx, &store, temp.path(), "settings-remote-mission");
+    window
+        .update(&mut cx, |root, window, cx| {
+            // Preserve a non-Chat local route in the background across the remote Settings visit.
+            root.open_roles(window, cx);
+            assert_eq!(root.route, crate::AppRoute::Roles);
+            choose_host(root, window, cx);
+        })
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+    visual.run_until_parked();
+
+    window
+        .update(&mut visual, |root, _, cx| {
+            root.select_remote_item(Item::Mission("remote-mission".into()), cx);
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.update(cx, |ws, cx| ws.select_mission_session("member", window, cx));
+        })
+        .unwrap();
+
+    wait_until(
+        &mut visual,
+        "remote mission session attached and focused",
+        |visual| {
+            let ready = window
+                .read_with(visual, |root, _| {
+                    root.remote_client.workspace().and_then(|remote| {
+                        remote
+                            .terminals
+                            .get("member")
+                            .filter(|pane| pane.attachment.terminal.control().desktop())
+                            .map(|pane| pane.attachment.terminal_focus.clone())
+                    })
+                })
+                .unwrap();
+            ready.is_some_and(|focus| visual.update(|w, _| focus.is_focused(w)))
+        },
+    );
+
+    let (mirror, focus_s): (_, FocusHandle) = window
+        .read_with(&visual, |root, _| {
+            let pane = &root.remote_client.workspace().unwrap().terminals["member"];
+            (
+                pane.attachment.terminal.clone(),
+                pane.attachment.terminal_focus.clone(),
+            )
+        })
+        .unwrap();
+    let attaches_before = fake.attaches.lock().unwrap().len();
+    let takes_before = fake.takes.lock().unwrap().len();
+    let claims_before = fake.claims.lock().unwrap().len();
+    let cancels_before = fake.cancels.load(Ordering::SeqCst);
+    let mark_viewed_before = fake.request_count("markViewed");
+
+    let gear = visual.debug_bounds("SIDEBAR_SETTINGS").unwrap();
+    visual.simulate_click(gear.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("SETTINGS_CHROME").is_some());
+
+    // Unread mission update and deferred mission focus attempts must not leak while in Settings.
+    data.sessions.get_mut("member").unwrap().status.unread = true;
+    fake.set_overview(data.clone());
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.update(cx, |ws, cx| ws.focus_active_mission_terminal(window, cx));
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    fake.input.lock().unwrap().clear();
+    visual.dispatch_action(crate::ToggleTerminalDrawer);
+    visual.dispatch_action(crate::CloseTab);
+    visual.dispatch_action(crate::ToggleSidebar);
+    visual.simulate_keystrokes("q");
+    visual.run_until_parked();
+
+    assert!(fake.input.lock().unwrap().is_empty());
+    assert_eq!(fake.request_count("markViewed"), mark_viewed_before);
+    assert!(!visual.update(|window, _| focus_s.is_focused(window)));
+    assert!(visual.debug_bounds("MISSION_TERMINAL_DRAWER").is_none());
+    window
+        .read_with(&visual, |root, cx| {
+            assert_eq!(root.route, crate::AppRoute::Settings);
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert_eq!(ws.read(cx).remote_visible_sessions(), ["member"]);
+        })
+        .unwrap();
+
+    let back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+    visual.simulate_click(back.center(), Default::default());
+    wait_until(
+        &mut visual,
+        "back returns directly to remote mission session",
+        |visual| visual.update(|window, _| focus_s.is_focused(window)),
+    );
+
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+    assert_eq!(fake.attaches.lock().unwrap().len(), attaches_before);
+    assert_eq!(fake.takes.lock().unwrap().len(), takes_before);
+    assert_eq!(fake.claims.lock().unwrap().len(), claims_before);
+    assert_eq!(fake.request_count("markViewed"), mark_viewed_before + 1);
+    window
+        .read_with(&visual, |root, cx| {
+            assert!(root.remote_client.is_active());
+            assert_eq!(root.route, crate::AppRoute::Roles);
+            assert!(matches!(
+                root.remote_client.workspace().unwrap().active,
+                Some(Item::Mission(ref id)) if id == "remote-mission"
+            ));
+            assert!(Arc::ptr_eq(
+                &mirror,
+                &root.remote_client.workspace().unwrap().terminals["member"]
+                    .attachment
+                    .terminal
+            ));
+            assert!(root.session_is_interactive("member", cx));
+        })
+        .unwrap();
+
+    visual.simulate_keystrokes("m");
+    visual.run_until_parked();
+    assert_eq!(
+        fake.input.lock().unwrap().as_slice(),
+        &[("remote:host:member".into(), b"m".to_vec())]
+    );
+
+    // Open the mission drawer shell while the member tab remains selected, focus the drawer
+    // shell, then visit Settings with Cmd+, and verify Back and Escape both keep the drawer
+    // shell focused instead of misdirecting typing to the center member tab.
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.update(cx, |ws, cx| ws.toggle_terminal_drawer(window, cx));
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "remote mission drawer shell attached and focused",
+        |visual| {
+            let ready = window
+                .read_with(visual, |root, _| {
+                    root.remote_client.workspace().and_then(|remote| {
+                        remote
+                            .terminals
+                            .get("drawer-shell")
+                            .filter(|pane| pane.attachment.terminal.control().desktop())
+                            .map(|pane| pane.attachment.terminal_focus.clone())
+                    })
+                })
+                .unwrap();
+            ready.is_some_and(|focus| visual.update(|w, _| focus.is_focused(w)))
+        },
+    );
+    let (mirror_drawer, focus_drawer): (_, FocusHandle) = window
+        .update(&mut visual, |root, w, cx| {
+            assert!(root
+                .remote_client
+                .remote_mission_workspace()
+                .unwrap()
+                .read(cx)
+                .drawer_focused(w, cx));
+            let pane = &root.remote_client.workspace().unwrap().terminals["drawer-shell"];
+            (
+                pane.attachment.terminal.clone(),
+                pane.attachment.terminal_focus.clone(),
+            )
+        })
+        .unwrap();
+    let attaches_with_drawer = fake.attaches.lock().unwrap().len();
+    let takes_with_drawer = fake.takes.lock().unwrap().len();
+    let claims_with_drawer = fake.claims.lock().unwrap().len();
+    let cancels_with_drawer = fake.cancels.load(Ordering::SeqCst);
+
+    visual.dispatch_action(crate::OpenSettings);
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, cx| {
+            assert_eq!(root.route, crate::AppRoute::Settings);
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            assert_eq!(
+                ws.read(cx).remote_visible_sessions(),
+                ["member", "drawer-shell"]
+            );
+            let remote = root.remote_client.workspace().unwrap();
+            assert!(Arc::ptr_eq(
+                &mirror,
+                &remote.terminals["member"].attachment.terminal
+            ));
+            assert!(Arc::ptr_eq(
+                &mirror_drawer,
+                &remote.terminals["drawer-shell"].attachment.terminal
+            ));
+        })
+        .unwrap();
+
+    let back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+    visual.simulate_click(back.center(), Default::default());
+    wait_until(
+        &mut visual,
+        "back restores remote mission drawer shell focus",
+        |visual| visual.update(|window, _| focus_drawer.is_focused(window)),
+    );
+    assert!(!visual.update(|window, _| focus_s.is_focused(window)));
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_with_drawer);
+    assert_eq!(fake.attaches.lock().unwrap().len(), attaches_with_drawer);
+    assert_eq!(fake.takes.lock().unwrap().len(), takes_with_drawer);
+    assert_eq!(fake.claims.lock().unwrap().len(), claims_with_drawer);
+
+    fake.input.lock().unwrap().clear();
+    visual.simulate_keystrokes("d");
+    visual.run_until_parked();
+    assert_eq!(
+        fake.input.lock().unwrap().as_slice(),
+        &[("remote:host:drawer-shell".into(), b"d".to_vec())]
+    );
+
+    // Repeat via host popup -> Remote access settings (which focuses picker before Settings) -> Back.
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    visual.run_until_parked();
+    let remote_settings = visual.debug_bounds("COMPUTER_PICKER_SETTINGS").unwrap();
+    visual.simulate_click(remote_settings.center(), Default::default());
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.route, crate::AppRoute::Settings);
+            assert_eq!(
+                root.settings_page.pane,
+                crate::surfaces::settings::page::SettingsPane::Remote
+            );
+        })
+        .unwrap();
+    let back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+    visual.simulate_click(back.center(), Default::default());
+    wait_until(
+        &mut visual,
+        "host popup Settings Back restores remote mission drawer shell focus",
+        |visual| visual.update(|window, _| focus_drawer.is_focused(window)),
+    );
+    assert!(!visual.update(|window, _| focus_s.is_focused(window)));
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_with_drawer);
+    assert_eq!(fake.attaches.lock().unwrap().len(), attaches_with_drawer);
+    assert_eq!(fake.takes.lock().unwrap().len(), takes_with_drawer);
+    assert_eq!(fake.claims.lock().unwrap().len(), claims_with_drawer);
+    fake.input.lock().unwrap().clear();
+    visual.simulate_keystrokes("p");
+    visual.run_until_parked();
+    assert_eq!(
+        fake.input.lock().unwrap().as_slice(),
+        &[("remote:host:drawer-shell".into(), b"p".to_vec())]
+    );
+
+    // Repeat with Escape exit.
+    visual.dispatch_action(crate::OpenSettings);
+    visual.run_until_parked();
+    visual.simulate_keystrokes("escape");
+    wait_until(
+        &mut visual,
+        "escape restores remote mission drawer shell focus",
+        |visual| visual.update(|window, _| focus_drawer.is_focused(window)),
+    );
+    fake.input.lock().unwrap().clear();
+    visual.simulate_keystrokes("e");
+    visual.run_until_parked();
+    assert_eq!(
+        fake.input.lock().unwrap().as_slice(),
+        &[("remote:host:drawer-shell".into(), b"e".to_vec())]
+    );
+
+    // Moving focus back to the center member clears drawer focus memory before host-popup Settings.
+    window
+        .update(&mut visual, |root, window, cx| {
+            assert!(root
+                .remote_client
+                .focus_remote_terminal("member", window, cx));
+        })
+        .unwrap();
+    wait_until(&mut visual, "member regains focus", |visual| {
+        visual.update(|window, _| focus_s.is_focused(window))
+    });
+    let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
+    visual.simulate_click(host_btn.center(), Default::default());
+    visual.run_until_parked();
+    let remote_settings = visual.debug_bounds("COMPUTER_PICKER_SETTINGS").unwrap();
+    visual.simulate_click(remote_settings.center(), Default::default());
+    visual.run_until_parked();
+    let back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+    visual.simulate_click(back.center(), Default::default());
+    wait_until(
+        &mut visual,
+        "host popup Back keeps member focus after focusing member",
+        |visual| visual.update(|window, _| focus_s.is_focused(window)),
+    );
+    assert!(!visual.update(|window, _| focus_drawer.is_focused(window)));
+
+    // Re-focus drawer, then if the drawer shell ends while Settings is open, Back falls back to the member tab.
+    window
+        .update(&mut visual, |root, window, cx| {
+            let ws = root.remote_client.remote_mission_workspace().unwrap();
+            ws.update(cx, |ws, cx| {
+                ws.focus_mission_drawer_terminal("drawer-shell", window, cx)
+            });
+        })
+        .unwrap();
+    wait_until(
+        &mut visual,
+        "drawer regains focus before stop fallback",
+        |visual| visual.update(|window, _| focus_drawer.is_focused(window)),
+    );
+    visual.dispatch_action(crate::OpenSettings);
+    visual.run_until_parked();
+    data.sessions.get_mut("drawer-shell").unwrap().status.status = Status::Stopped;
+    fake.set_overview(data.clone());
+    visual.run_until_parked();
+    let back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+    visual.simulate_click(back.center(), Default::default());
+    wait_until(
+        &mut visual,
+        "ended drawer shell falls back to active mission member focus",
+        |visual| visual.update(|window, _| focus_s.is_focused(window)),
+    );
+    fake.input.lock().unwrap().clear();
+    visual.simulate_keystrokes("f");
+    visual.run_until_parked();
+    assert_eq!(
+        fake.input.lock().unwrap().as_slice(),
+        &[("remote:host:member".into(), b"f".to_vec())]
+    );
+
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.return_to_this_computer(window, cx)
+        })
+        .unwrap();
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.remote_client.is_local());
+            assert_eq!(root.route, crate::AppRoute::Roles);
+        })
+        .unwrap();
+}
+
+#[test]
+fn settings_teardown_on_sign_out_reset_and_forget_lands_local() {
+    use super::model::{Command, Connection};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+
+    // 1. Signing out (or resetting remote access) while inside Settings from a remote window
+    // tears down the remote workspace in place and Back lands locally (REMOTE-LOCAL-05).
+    for reset in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut cx = TestAppContext::single();
+        let (store, fake, _) = fixture(&mut cx, temp.path());
+        *fake.status.lock().unwrap() = RemoteStatus {
+            state: RemoteState::Paused,
+            account: Some(runner_core::remote::RemoteAccount {
+                username: "jason".into(),
+                display_name: "Jason".into(),
+            }),
+            host_name: Some("Laptop".into()),
+            ..Default::default()
+        };
+        store.update(&mut cx, |store, _| {
+            store.remote_status = Some(fake.status.lock().unwrap().clone());
+        });
+        enable_front_page(&fake);
+        let window = add_window(&mut cx, &store, temp.path(), "settings-signout-reset");
+        let local_route = window.read_with(&cx, |root, _| root.route.clone()).unwrap();
+        window.update(&mut cx, choose_host).unwrap();
+        let mut visual = VisualTestContext::from_window(window.into(), &cx);
+        wait_until(&mut visual, "remote attached before settings", |visual| {
+            window
+                .read_with(visual, |root, _| {
+                    root.remote_client
+                        .workspace()
+                        .is_some_and(|r| r.terminals.contains_key("s"))
+                })
+                .unwrap()
+        });
+
+        let cancels_before = fake.cancels.load(Ordering::SeqCst);
+        let gear = visual.debug_bounds("SIDEBAR_SETTINGS").unwrap();
+        visual.simulate_click(gear.center(), Default::default());
+        visual.run_until_parked();
+        assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+
+        let nav_selector = if reset {
+            "SETTINGS_NAV_remote"
+        } else {
+            "SETTINGS_NAV_account"
+        };
+        let nav = visual.debug_bounds(nav_selector).unwrap();
+        visual.simulate_click(nav.center(), Default::default());
+        wait_until(
+            &mut visual,
+            "remote settings initial refresh settled",
+            |visual| {
+                window
+                    .read_with(visual, |root, _| !root.remote_settings_busy())
+                    .unwrap()
+            },
+        );
+
+        let action_selector = if reset {
+            "REMOTE_RESET_IDENTITY"
+        } else {
+            "ACCOUNT_SIGN_OUT"
+        };
+        let trigger = visual.debug_bounds(action_selector).unwrap();
+        visual.simulate_click(trigger.center(), Default::default());
+        visual.run_until_parked();
+        assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_some());
+        window
+            .read_with(&visual, |root, _| {
+                assert!(root.remote_client.is_active());
+                assert_eq!(root.route, crate::AppRoute::Settings);
+            })
+            .unwrap();
+
+        let confirm = visual.debug_bounds("confirm-submit").unwrap();
+        visual.simulate_click(confirm.center(), Default::default());
+        let expected_call = if reset { "reset" } else { "logout" };
+        wait_until(
+            &mut visual,
+            "fake local transport handled sign out or reset",
+            |visual| {
+                fake.local_auth_calls
+                    .lock()
+                    .unwrap()
+                    .contains(&expected_call)
+                    && window
+                        .read_with(visual, |root, _| !root.remote_settings_busy())
+                        .unwrap()
+            },
+        );
+        assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_none());
+
+        // Propagate the resulting RemoteState::Off snapshot from the fake local transport to store.
+        let status_off = fake.status.lock().unwrap().clone();
+        store.update(&mut visual, |store, cx| {
+            store.remote_status = Some(status_off);
+            store.revisions.shell_settings += 1;
+            if reset {
+                store.remote_trust = Some(Default::default());
+            }
+            cx.notify();
+        });
+        wait_until(
+            &mut visual,
+            "remote client torn down in Settings",
+            |visual| {
+                window
+                    .read_with(visual, |root, _| root.remote_client.is_local())
+                    .unwrap()
+            },
+        );
+        assert!(fake.cancels.load(Ordering::SeqCst) > cancels_before);
+        assert!(visual.debug_bounds("SETTINGS_CHROME").is_some());
+        window
+            .read_with(&visual, |root, _| {
+                assert_eq!(root.route, crate::AppRoute::Settings);
+            })
+            .unwrap();
+
+        let back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+        visual.simulate_click(back.center(), Default::default());
+        visual.run_until_parked();
+        window
+            .read_with(&visual, |root, _| {
+                assert!(root.remote_client.is_local());
+                assert_eq!(root.route, local_route);
+            })
+            .unwrap();
+    }
+
+    // 2. Forgetting another computer keeps the active detour alive; forgetting the shown
+    // computer while in Settings tears down the remote workspace and Back lands locally.
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, clients) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+    {
+        let mut list = fake.computers.lock().unwrap();
+        let mut other = list[1].clone();
+        other.id = "other".into();
+        other.name = "Mini".into();
+        other.fingerprint = "other-key".into();
+        list.push(other);
+    }
+    clients.update(&mut cx, |clients, cx| clients.refresh(cx));
+    cx.run_until_parked();
+
+    let window = add_window(&mut cx, &store, temp.path(), "settings-forget");
+    let local_route = window.read_with(&cx, |root, _| root.route.clone()).unwrap();
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    wait_until(&mut visual, "host attached before forget", |visual| {
+        window
+            .read_with(visual, |root, _| {
+                root.remote_client
+                    .workspace()
+                    .is_some_and(|r| r.terminals.contains_key("s"))
+            })
+            .unwrap()
+    });
+    let cancels_before = fake.cancels.load(Ordering::SeqCst);
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.open_this_computer_settings(Some("remote"), window, cx)
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    clients.read_with(&visual, |clients, _| {
+        clients.send(Command::Forget("other".into()))
+    });
+    wait_until(&mut visual, "unrelated computer forgotten", |visual| {
+        clients.read_with(visual, |clients, _| {
+            clients.connection("other") == Connection::Forgotten
+        })
+    });
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert_eq!(root.route, crate::AppRoute::Settings);
+        })
+        .unwrap();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+
+    clients.read_with(&visual, |clients, _| {
+        clients.send(Command::Forget("host".into()))
+    });
+    wait_until(
+        &mut visual,
+        "shown computer forgotten tears down remote",
+        |visual| {
+            window
+                .read_with(visual, |root, _| root.remote_client.is_local())
+                .unwrap()
+        },
+    );
+    assert!(fake.cancels.load(Ordering::SeqCst) > cancels_before);
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.route, crate::AppRoute::Settings);
+        })
+        .unwrap();
+
+    let back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+    visual.simulate_click(back.center(), Default::default());
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert!(root.remote_client.is_local());
+            assert_eq!(root.route, local_route);
+        })
+        .unwrap();
+}
+
+#[test]
+fn settings_archived_returns_to_this_computer_and_local_notification_keeps_remote_window() {
+    use gpui::{px, Point, SystemNotificationResponse};
+    use runner_app::notifications;
+    use runner_app::pane_layout::{PaneLayout, TabSet};
+    use runner_core::protocol::node::{NodeRow, NodeType};
+    use runner_core::protocol::status::{
+        AgentObservation, AgentStatus, HumanInteraction, Lifecycle, WaitReason,
+    };
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+
+    store.update(&mut cx, |store, cx| {
+        let conn = store.test_core.db.get().unwrap();
+        let proj = runner_daemon::repo::project::create(
+            &conn,
+            "LocalProj",
+            temp.path().to_string_lossy().as_ref(),
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id,title,status,agent_runtime,agent_command,project_id,cwd,archived_at)
+             VALUES ('arch-chat','Local Archived Chat','stopped','codex','codex',?1,?2,'2026-11-17T00:01:00Z')",
+            [proj.id.as_str(), temp.path().to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id,title,status,agent_runtime,agent_command,project_id,cwd)
+             VALUES ('local-notif','Local Working Chat','running','codex','codex',?1,?2)",
+            [proj.id.as_str(), temp.path().to_string_lossy().as_ref()],
+        )
+        .unwrap();
+        store.refresh_sessions(cx);
+    });
+    let tab_row = NodeRow {
+        id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+        parent_id: None,
+        position: 0,
+        node_type: NodeType::Tab,
+        name: None,
+        ref_id: None,
+        layout: Some(
+            PaneLayout::single(Some("local-notif"), &[])
+                .serialize()
+                .unwrap(),
+        ),
+        pinned_position: None,
+        last_completed_at: None,
+        last_viewed_at: None,
+        created_at: String::new(),
+    };
+    let client = store.read_with(&cx, |store, _| store.client.clone());
+    client
+        .node_tab_upsert(runner_core::protocol::node::NodeTabUpsertInput {
+            id: tab_row.id.clone(),
+            parent_id: None,
+            name: String::new(),
+            layout: tab_row.layout.clone().unwrap(),
+        })
+        .unwrap();
+    store.update(&mut cx, |store, _| store.nodes = vec![tab_row.clone()]);
+    cx.update(|cx| {
+        cx.set_app_identity("com.wycstudios.runner-dev", "Runner");
+        notifications::install(cx);
+    });
+
+    let window = add_window(&mut cx, &store, temp.path(), "settings-exit-local");
+    window
+        .update(&mut cx, |root, window, cx| {
+            root.tabs = TabSet::from_rows(&[tab_row]);
+            root.tabs.activate("01ARZ3NDEKTSV4RRFFQ69G5FAV");
+            choose_host(root, window, cx);
+        })
+        .unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+
+    // Part A: opening an archived local item from Settings -> Archived returns to this computer.
+    wait_until(
+        &mut visual,
+        "remote attached before archived check",
+        |visual| {
+            window
+                .read_with(visual, |root, _| {
+                    root.remote_client
+                        .workspace()
+                        .is_some_and(|r| r.terminals.contains_key("s"))
+                })
+                .unwrap()
+        },
+    );
+    let cancels_a = fake.cancels.load(Ordering::SeqCst);
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.open_this_computer_settings(Some("archived"), window, cx)
+        })
+        .unwrap();
+    wait_until(&mut visual, "archived row visible in Settings", |visual| {
+        visual.debug_bounds("ARCHIVED_ROW:arch-chat").is_some()
+    });
+    let row = visual.debug_bounds("ARCHIVED_ROW:arch-chat").unwrap();
+    visual.simulate_click(
+        Point::new(row.left() + px(24.), row.center().y),
+        Default::default(),
+    );
+    wait_until(
+        &mut visual,
+        "archived item returned window locally",
+        |visual| {
+            window
+                .read_with(visual, |root, _| {
+                    root.remote_client.is_local() && root.route == crate::AppRoute::ArchivedChat
+                })
+                .unwrap()
+        },
+    );
+    assert!(fake.cancels.load(Ordering::SeqCst) > cancels_a);
+
+    // Part B: clicking a local notification while Settings covers a remote window opens a new
+    // local window instead of disconnecting the remote window.
+    window.update(&mut visual, choose_host).unwrap();
+    wait_until(
+        &mut visual,
+        "remote reattached before notif check",
+        |visual| {
+            window
+                .read_with(visual, |root, _| {
+                    root.remote_client
+                        .workspace()
+                        .is_some_and(|r| r.terminals.contains_key("s"))
+                })
+                .unwrap()
+        },
+    );
+    let cancels_b = fake.cancels.load(Ordering::SeqCst);
+    let gear = visual.debug_bounds("SIDEBAR_SETTINGS").unwrap();
+    visual.simulate_click(gear.center(), Default::default());
+    visual.run_until_parked();
+
+    visual.update(|_, cx| {
+        store.update(cx, |store, cx| {
+            store.session_statuses.insert(
+                "local-notif".into(),
+                AgentStatus {
+                    lifecycle: Lifecycle::Running,
+                    observation: AgentObservation {
+                        interactions: vec![HumanInteraction {
+                            id: "notif-1".into(),
+                            reason: WaitReason::Approval,
+                            owners: Vec::new(),
+                            since: 1,
+                        }],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            );
+            store.revisions.activity += 1;
+            cx.notify();
+        });
+    });
+    wait_until(&mut visual, "local notification delivered", |_| {
+        cx.delivered_system_notifications()
+            .iter()
+            .any(|notice| notice.tag == "local-notif")
+    });
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "local-notif".into(),
+        action_id: None,
+    });
+    wait_app(
+        &mut cx,
+        "notification click opened a new local window on local chat",
+        |cx| {
+            let local = cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|handle| handle.downcast::<NativeRoot>())
+                    .find(|handle| handle.window_id() != window.window_id())
+            });
+            local.is_some_and(|local| {
+                local
+                    .read_with(cx, |root, _| {
+                        root.remote_client.is_local()
+                            && root.route == crate::AppRoute::Chat
+                            && root.tabs.active_tab_id() == Some("01ARZ3NDEKTSV4RRFFQ69G5FAV")
+                            && root.tabs.active().and_then(|tab| tab.focused_session_id())
+                                == Some("local-notif")
+                    })
+                    .unwrap()
+            })
+        },
+    );
+    let local_window = cx.update(|cx| {
+        cx.windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<NativeRoot>())
+            .find(|handle| handle.window_id() != window.window_id())
+            .unwrap()
+    });
+    assert_ne!(
+        local_window
+            .read_with(&cx, |root, _| root.window_label.clone())
+            .unwrap(),
+        window
+            .read_with(&cx, |root, _| root.window_label.clone())
+            .unwrap()
+    );
+    window
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert_eq!(root.route, crate::AppRoute::Settings);
+            assert!(root
+                .remote_client
+                .workspace()
+                .is_some_and(|r| r.terminals.contains_key("s")));
+        })
+        .unwrap();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_b);
+
+    let back = visual.debug_bounds("SETTINGS_BACK").unwrap();
+    visual.simulate_click(back.center(), Default::default());
+    wait_until(
+        &mut visual,
+        "remote window returns from Settings back to live remote view",
+        |visual| {
+            window
+                .read_with(visual, |root, _| {
+                    root.remote_client.is_active()
+                        && root.route != crate::AppRoute::Settings
+                        && root
+                            .remote_client
+                            .workspace()
+                            .is_some_and(|r| r.terminals.contains_key("s"))
+                })
+                .unwrap()
+        },
+    );
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_b);
+}
+
+#[test]
+fn settings_escape_lets_dialogs_editors_and_recordings_consume_first() {
+    use gpui::FocusHandle;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    enable_front_page(&fake);
+
+    let window = add_window(&mut cx, &store, temp.path(), "settings-escape-order");
+    window.update(&mut cx, choose_host).unwrap();
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.update(|window, _| window.activate_window());
+
+    wait_until(
+        &mut visual,
+        "remote session s attached and focused",
+        |visual| {
+            let ready = window
+                .read_with(visual, |root, _| {
+                    root.remote_client.workspace().and_then(|remote| {
+                        remote
+                            .terminals
+                            .get("s")
+                            .filter(|pane| pane.attachment.terminal.control().desktop())
+                            .map(|pane| pane.attachment.terminal_focus.clone())
+                    })
+                })
+                .unwrap();
+            ready.is_some_and(|focus| visual.update(|w, _| focus.is_focused(w)))
+        },
+    );
+    let focus_s: FocusHandle = window
+        .read_with(&visual, |root, _| {
+            root.remote_client.workspace().unwrap().terminals["s"]
+                .attachment
+                .terminal_focus
+                .clone()
+        })
+        .unwrap();
+
+    visual.dispatch_action(crate::OpenSettings);
+    visual.run_until_parked();
+
+    // 1. Active shortcut recording consumes Escape first without exiting Settings.
+    let shortcuts_nav = visual.debug_bounds("SETTINGS_NAV_shortcuts").unwrap();
+    visual.simulate_click(shortcuts_nav.center(), Default::default());
+    visual.run_until_parked();
+    window
+        .update(&mut visual, |root, window, cx| {
+            root.start_shortcut_recording("new-chat", window, cx);
+            assert!(root.shortcut_recording_active());
+        })
+        .unwrap();
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.route, crate::AppRoute::Settings);
+            assert!(!root.shortcut_recording_active());
+        })
+        .unwrap();
+
+    // 2. Active Agents custom-flags editor consumes Escape first without exiting Settings.
+    let agents_nav = visual.debug_bounds("SETTINGS_NAV_agents").unwrap();
+    visual.simulate_click(agents_nav.center(), Default::default());
+    wait_until(&mut visual, "agents cards loaded", |visual| {
+        visual.debug_bounds("AGENT_CARD_codex").is_some()
+    });
+    let codex_card = visual.debug_bounds("AGENT_CARD_codex").unwrap();
+    visual.simulate_click(
+        gpui::point(codex_card.left() + gpui::px(24.), codex_card.center().y),
+        Default::default(),
+    );
+    visual.run_until_parked();
+    let agents_pane = window
+        .update(&mut visual, |root, window, cx| {
+            let pane = root.agents_pane_for_test().unwrap();
+            pane.update(cx, |pane, pane_cx| {
+                pane.edit_custom_flags_for_test(
+                    runner_core::Runtime::Codex,
+                    "--unsaved-draft",
+                    window,
+                    pane_cx,
+                );
+            });
+            pane
+        })
+        .unwrap();
+    visual.run_until_parked();
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    window
+        .read_with(&visual, |root, cx| {
+            assert_eq!(root.route, crate::AppRoute::Settings);
+            assert!(agents_pane
+                .read(cx)
+                .custom_flags_matches_saved(runner_core::Runtime::Codex, cx));
+        })
+        .unwrap();
+
+    // 3. Open remote confirmation dialog consumes Escape first without exiting Settings.
+    let remote_nav = visual.debug_bounds("SETTINGS_NAV_remote").unwrap();
+    visual.simulate_click(remote_nav.center(), Default::default());
+    wait_until(&mut visual, "remote settings loaded", |visual| {
+        window
+            .read_with(visual, |root, _| !root.remote_settings_busy())
+            .unwrap()
+    });
+    let reset_btn = visual.debug_bounds("REMOTE_RESET_IDENTITY").unwrap();
+    visual.simulate_click(reset_btn.center(), Default::default());
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_some());
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("CONFIRM_DIALOG_PANEL").is_none());
+    window
+        .read_with(&visual, |root, _| {
+            assert_eq!(root.route, crate::AppRoute::Settings);
+        })
+        .unwrap();
+
+    // 4. With no active dialog, editor, or recording, Escape leaves Settings to the remote terminal.
+    visual.simulate_keystrokes("escape");
+    wait_until(
+        &mut visual,
+        "clean escape exits Settings to live remote session",
+        |visual| visual.update(|window, _| focus_s.is_focused(window)),
+    );
+    fake.input.lock().unwrap().clear();
+    visual.simulate_keystrokes("k");
+    visual.run_until_parked();
+    assert_eq!(
+        fake.input.lock().unwrap().as_slice(),
+        &[("remote:host:s".into(), b"k".to_vec())]
+    );
+}
+
+fn wait_app(
+    cx: &mut TestAppContext,
+    label: &str,
+    mut pred: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        cx.run_until_parked();
+        if pred(cx) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {label}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[cfg(unix)]
+fn focus_window_and_wait(
+    cx: &mut TestAppContext,
+    store: &Entity<AppStore>,
+    window: gpui::WindowHandle<NativeRoot>,
+    label: &str,
+    after: Option<chrono::DateTime<chrono::Utc>>,
+) -> chrono::DateTime<chrono::Utc> {
+    if let Some(after) = after {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while chrono::Utc::now() <= after {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "clock did not advance past {after}"
+            );
+            std::thread::yield_now();
+        }
+    }
+    window
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    let mut focused_at = None;
+    wait_app(
+        cx,
+        &format!("window {label} focused in window_entries"),
+        |cx| {
+            let active =
+                cx.read(|cx| cx.active_window().map(|w| w.window_id())) == Some(window.window_id());
+            if !active {
+                return false;
+            }
+            let recorded = store.read_with(cx, |store, _| {
+                store
+                    .window_entries
+                    .iter()
+                    .find(|entry| entry.label == label && entry.focused)
+                    .map(|entry| entry.focused_at)
+            });
+            if let Some(ts) = recorded.filter(|ts| after.is_none_or(|after| *ts > after)) {
+                focused_at = Some(ts);
+                true
+            } else {
+                false
+            }
+        },
+    );
+    focused_at.unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn local_chat_notification_skips_remote_main_and_picks_most_recently_focused_local_window() {
+    use gpui::SystemNotificationResponse;
+    use runner_core::protocol::node::{NodeRow, NodeType};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+    });
+    let target_row = NodeRow {
+        id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+        parent_id: None,
+        position: 0,
+        node_type: NodeType::Tab,
+        name: Some("Target tab".into()),
+        ref_id: None,
+        layout: Some(
+            PaneLayout::single(Some("direct-agent"), &[])
+                .serialize()
+                .unwrap(),
+        ),
+        pinned_position: None,
+        last_completed_at: None,
+        last_viewed_at: None,
+        created_at: String::new(),
+    };
+    let other_row = NodeRow {
+        id: "01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
+        parent_id: None,
+        position: 1,
+        node_type: NodeType::Tab,
+        name: Some("Other tab".into()),
+        ref_id: None,
+        layout: Some(
+            PaneLayout::single(Some("busy-shell"), &[])
+                .serialize()
+                .unwrap(),
+        ),
+        pinned_position: None,
+        last_completed_at: None,
+        last_viewed_at: None,
+        created_at: String::new(),
+    };
+    let client = store.read_with(&cx, |store, _| store.client.clone());
+    for row in [&target_row, &other_row] {
+        client
+            .node_tab_upsert(runner_core::protocol::node::NodeTabUpsertInput {
+                id: row.id.clone(),
+                parent_id: None,
+                name: row.name.clone().unwrap_or_default(),
+                layout: row.layout.clone().unwrap(),
+            })
+            .unwrap();
+    }
+    store.update(&mut cx, |store, _| {
+        store.nodes = vec![target_row.clone(), other_row.clone()];
+    });
+    cx.update(|cx| {
+        cx.set_app_identity("com.wycstudios.runner-dev", "Runner");
+        crate::notifications::install(cx);
+    });
+
+    let remote_main = add_window(&mut cx, &store, temp.path(), "main");
+    let local_older = add_window(&mut cx, &store, temp.path(), "local-older");
+    let local_newer = add_window(&mut cx, &store, temp.path(), "local-newer");
+    for window in [local_older, local_newer] {
+        window
+            .update(&mut cx, |root, _, _| {
+                root.tabs = TabSet::from_rows(&[target_row.clone(), other_row.clone()]);
+                root.tabs.activate(&other_row.id);
+                root.route = AppRoute::Chat;
+            })
+            .unwrap();
+    }
+    remote_main
+        .update(&mut cx, |root, window, cx| {
+            root.tabs = TabSet::from_rows(&[target_row.clone(), other_row.clone()]);
+            root.tabs.activate(&target_row.id);
+            root.route = AppRoute::Chat;
+            choose_host(root, window, cx);
+        })
+        .unwrap();
+    wait_app(
+        &mut cx,
+        "remote main attached before chat notification",
+        |cx| {
+            remote_main
+                .read_with(cx, |root, _| {
+                    root.remote_client
+                        .workspace()
+                        .is_some_and(|r| r.terminals.contains_key("s"))
+                })
+                .unwrap()
+        },
+    );
+    let older_ts = focus_window_and_wait(&mut cx, &store, local_older, "local-older", None);
+    let newer_ts =
+        focus_window_and_wait(&mut cx, &store, local_newer, "local-newer", Some(older_ts));
+    let _remote_ts = focus_window_and_wait(&mut cx, &store, remote_main, "main", Some(newer_ts));
+    let cancels_before = fake.cancels.load(Ordering::SeqCst);
+
+    // 1. Both local windows hold the chat in tabs; remote "main" is active and even had the chat
+    // active locally before going remote. The most recently focused local window must be used.
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "direct-agent".into(),
+        action_id: None,
+    });
+    wait_app(&mut cx, "chat notification opened in local-newer", |cx| {
+        local_newer
+            .read_with(cx, |root, _| {
+                root.remote_client.is_local()
+                    && root.route == AppRoute::Chat
+                    && root.tabs.active_tab_id() == Some(target_row.id.as_str())
+                    && root.tabs.active().and_then(|tab| tab.focused_session_id())
+                        == Some("direct-agent")
+            })
+            .unwrap()
+    });
+    assert_eq!(
+        cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|handle| handle.downcast::<NativeRoot>())
+                .count()
+        }),
+        3
+    );
+    assert_eq!(
+        cx.read(|cx| cx.active_window().unwrap().window_id()),
+        local_newer.window_id()
+    );
+    local_older
+        .read_with(&cx, |root, _| {
+            assert_eq!(root.tabs.active_tab_id(), Some(other_row.id.as_str()));
+        })
+        .unwrap();
+    remote_main
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+        })
+        .unwrap();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+
+    // 2. Neither local window holds the chat yet (reaches the "main"/fallback branch); remote
+    // "main" must still be excluded and local-newer reloads tabs to open the chat.
+    for window in [local_older, local_newer] {
+        window
+            .update(&mut cx, |root, _, _| {
+                root.tabs = TabSet::from_rows(std::slice::from_ref(&other_row));
+                root.tabs.activate(&other_row.id);
+            })
+            .unwrap();
+    }
+    let older_ts = focus_window_and_wait(&mut cx, &store, local_older, "local-older", None);
+    let newer_ts =
+        focus_window_and_wait(&mut cx, &store, local_newer, "local-newer", Some(older_ts));
+    let _remote_ts = focus_window_and_wait(&mut cx, &store, remote_main, "main", Some(newer_ts));
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "direct-agent".into(),
+        action_id: None,
+    });
+    wait_app(
+        &mut cx,
+        "fallback chat notification reloaded tabs in local-newer",
+        |cx| {
+            local_newer
+                .read_with(cx, |root, _| {
+                    root.remote_client.is_local()
+                        && root.route == AppRoute::Chat
+                        && root.tabs.active_tab_id() == Some(target_row.id.as_str())
+                        && root.tabs.active().and_then(|tab| tab.focused_session_id())
+                            == Some("direct-agent")
+                })
+                .unwrap()
+        },
+    );
+    assert_eq!(
+        cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|handle| handle.downcast::<NativeRoot>())
+                .count()
+        }),
+        3
+    );
+    assert_eq!(
+        cx.read(|cx| cx.active_window().unwrap().window_id()),
+        local_newer.window_id()
+    );
+    remote_main
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+        })
+        .unwrap();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn mission_notifications_skip_active_remote_window_and_use_most_recently_focused_local_window() {
+    use crate::surfaces::mission_workspace::MissionTab;
+    use gpui::SystemNotificationResponse;
+    use runner_core::protocol::{
+        mission::MissionActivityState,
+        model::{Event, EventKind, SignalType},
+    };
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store);
+        store.settings.notifications.missions = crate::app_settings::MissionNotifications {
+            question: true,
+            input: true,
+            idle: true,
+            failed: true,
+        };
+        store.missions[0].activity = Some(MissionActivityState::Busy);
+    });
+    cx.update(|cx| {
+        cx.set_app_identity("com.wycstudios.runner-dev", "Runner");
+        crate::notifications::install(cx);
+    });
+
+    let remote_active = add_window(&mut cx, &store, temp.path(), "remote-active");
+    let local_older = add_window(&mut cx, &store, temp.path(), "local-older");
+    let local_newer = add_window(&mut cx, &store, temp.path(), "local-newer");
+    for window in [local_older, local_newer] {
+        window
+            .update(&mut cx, |root, _, _| root.route = AppRoute::Roles)
+            .unwrap();
+    }
+    remote_active
+        .update(&mut cx, |root, window, cx| {
+            root.route = AppRoute::Roles;
+            choose_host(root, window, cx);
+        })
+        .unwrap();
+    wait_app(
+        &mut cx,
+        "remote window attached before mission notifications",
+        |cx| {
+            remote_active
+                .read_with(cx, |root, _| {
+                    root.remote_client
+                        .workspace()
+                        .is_some_and(|r| r.terminals.contains_key("s"))
+                })
+                .unwrap()
+        },
+    );
+    let older_ts = focus_window_and_wait(&mut cx, &store, local_older, "local-older", None);
+    let newer_ts =
+        focus_window_and_wait(&mut cx, &store, local_newer, "local-newer", Some(older_ts));
+    let remote_ts = focus_window_and_wait(
+        &mut cx,
+        &store,
+        remote_active,
+        "remote-active",
+        Some(newer_ts),
+    );
+    let cancels_before = fake.cancels.load(Ordering::SeqCst);
+
+    // 1. Slot notification skips active remote window and opens in local-newer.
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "mission-agent".into(),
+        action_id: None,
+    });
+    wait_app(&mut cx, "slot notification opened in local-newer", |cx| {
+        local_newer
+            .read_with(cx, |root, cx| {
+                root.remote_client.is_local()
+                    && root.route == AppRoute::Mission("test-mission".into())
+                    && root
+                        .mission_workspace
+                        .read(cx)
+                        .notification_tab("test-mission")
+                        == Some(&MissionTab::Session("mission-agent".into()))
+            })
+            .unwrap()
+    });
+    assert_eq!(
+        cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|handle| handle.downcast::<NativeRoot>())
+                .count()
+        }),
+        3
+    );
+    assert_eq!(
+        cx.read(|cx| cx.active_window().unwrap().window_id()),
+        local_newer.window_id()
+    );
+    local_older
+        .read_with(&cx, |root, _| assert_eq!(root.route, AppRoute::Roles))
+        .unwrap();
+    remote_active
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+        })
+        .unwrap();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+
+    // 2. Question notification skips active remote window and focuses Feed in local-newer.
+    let remote_ts = focus_window_and_wait(
+        &mut cx,
+        &store,
+        remote_active,
+        "remote-active",
+        Some(remote_ts),
+    );
+    fake.emit(
+        "event/appended",
+        serde_json::json!({
+            "mission_id": "test-mission",
+            "event": Event {
+                id: "q-remote".into(),
+                ts: chrono::Utc::now(),
+                crew_id: Some("test-crew".into()),
+                mission_id: "test-mission".into(),
+                kind: EventKind::Signal,
+                from: "app".into(),
+                to: Default::default(),
+                signal_type: Some(SignalType::new("human_question")),
+                payload: serde_json::json!({"prompt": "Ship?"}),
+            },
+            "next_offset": 1
+        }),
+    );
+    wait_app(&mut cx, "question notification delivered", |cx| {
+        cx.delivered_system_notifications()
+            .iter()
+            .any(|notice| notice.tag == "question:q-remote")
+    });
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "question:q-remote".into(),
+        action_id: None,
+    });
+    wait_app(
+        &mut cx,
+        "question notification focused Feed in local-newer",
+        |cx| {
+            local_newer
+                .read_with(cx, |root, cx| {
+                    root.route == AppRoute::Mission("test-mission".into())
+                        && root
+                            .mission_workspace
+                            .read(cx)
+                            .notification_tab("test-mission")
+                            == Some(&MissionTab::Feed)
+                })
+                .unwrap()
+        },
+    );
+    assert_eq!(
+        cx.read(|cx| cx.active_window().unwrap().window_id()),
+        local_newer.window_id()
+    );
+    remote_active
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+        })
+        .unwrap();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+
+    // 3. Mission-idle notification skips active remote window and focuses Feed in local-newer.
+    local_newer
+        .update(&mut cx, |root, window, cx| {
+            root.mission_workspace.update(cx, |workspace, cx| {
+                workspace.focus_status_session("test-mission", "mission-agent", window, cx);
+            });
+        })
+        .unwrap();
+    let _remote_ts = focus_window_and_wait(
+        &mut cx,
+        &store,
+        remote_active,
+        "remote-active",
+        Some(remote_ts),
+    );
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "mission:test-mission:idle".into(),
+        action_id: None,
+    });
+    wait_app(
+        &mut cx,
+        "idle notification focused Feed in local-newer",
+        |cx| {
+            local_newer
+                .read_with(cx, |root, cx| {
+                    root.route == AppRoute::Mission("test-mission".into())
+                        && root
+                            .mission_workspace
+                            .read(cx)
+                            .notification_tab("test-mission")
+                            == Some(&MissionTab::Feed)
+                })
+                .unwrap()
+        },
+    );
+    assert_eq!(
+        cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|handle| handle.downcast::<NativeRoot>())
+                .count()
+        }),
+        3
+    );
+    remote_active
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+        })
+        .unwrap();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+}
+
+#[test]
+fn usage_pairing_and_missing_notifications_never_disconnect_a_remote_window() {
+    use crate::surfaces::settings::page::SettingsPane;
+    use gpui::SystemNotificationResponse;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    cx.update(|cx| {
+        cx.set_app_identity("com.wycstudios.runner-dev", "Runner");
+        crate::notifications::install(cx);
+    });
+
+    let remote = add_window(&mut cx, &store, temp.path(), "main");
+    remote
+        .update(&mut cx, |root, window, cx| {
+            window.activate_window();
+            root.route = AppRoute::Roles;
+            choose_host(root, window, cx);
+        })
+        .unwrap();
+    wait_app(&mut cx, "remote attached before usage check", |cx| {
+        remote
+            .read_with(cx, |root, _| {
+                root.remote_client
+                    .workspace()
+                    .is_some_and(|r| r.terminals.contains_key("s"))
+            })
+            .unwrap()
+    });
+    let cancels_before = fake.cancels.load(Ordering::SeqCst);
+
+    // 1. Stale/missing target notification does nothing harmful and opens no window.
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "deleted-session".into(),
+        action_id: None,
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|handle| handle.downcast::<NativeRoot>())
+                .count()
+        }),
+        1
+    );
+    remote
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert_eq!(root.route, AppRoute::Roles);
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+        })
+        .unwrap();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+
+    // 2. Usage alert while only a remote "main" window is open opens a new local window with a
+    // distinct label on Settings -> Usage.
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "usage:codex::Week:0".into(),
+        action_id: None,
+    });
+    wait_app(
+        &mut cx,
+        "usage notification opened Settings -> Usage in a new local window",
+        |cx| {
+            let local = cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|handle| handle.downcast::<NativeRoot>())
+                    .find(|handle| handle.window_id() != remote.window_id())
+            });
+            local.is_some_and(|local| {
+                local
+                    .read_with(cx, |root, _| {
+                        root.remote_client.is_local()
+                            && root.route == AppRoute::Settings
+                            && root.settings_page.pane == SettingsPane::Usage
+                    })
+                    .unwrap()
+            })
+        },
+    );
+    let local = cx.update(|cx| {
+        cx.windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<NativeRoot>())
+            .find(|handle| handle.window_id() != remote.window_id())
+            .unwrap()
+    });
+    assert_ne!(
+        local
+            .read_with(&cx, |root, _| root.window_label.clone())
+            .unwrap(),
+        remote
+            .read_with(&cx, |root, _| root.window_label.clone())
+            .unwrap()
+    );
+    assert_eq!(
+        cx.read(|cx| cx.active_window().unwrap().window_id()),
+        local.window_id()
+    );
+    remote
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert_eq!(root.route, AppRoute::Roles);
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+        })
+        .unwrap();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+
+    // 3. Remote-paired notification while the remote window is active reuses the local window
+    // on Settings -> Remote without touching the remote window.
+    remote
+        .update(&mut cx, |_, window, _| window.activate_window())
+        .unwrap();
+    wait_app(
+        &mut cx,
+        "remote reactivated before pairing notification",
+        |cx| cx.read(|cx| cx.active_window().map(|w| w.window_id()) == Some(remote.window_id())),
+    );
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "remote-paired:device-fp".into(),
+        action_id: None,
+    });
+    wait_app(
+        &mut cx,
+        "pairing notification opened Settings -> Remote in local window",
+        |cx| {
+            local
+                .read_with(cx, |root, _| {
+                    root.remote_client.is_local()
+                        && root.route == AppRoute::Settings
+                        && root.settings_page.pane == SettingsPane::Remote
+                })
+                .unwrap()
+        },
+    );
+    assert_eq!(
+        cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|handle| handle.downcast::<NativeRoot>())
+                .count()
+        }),
+        2
+    );
+    assert_eq!(
+        cx.read(|cx| cx.active_window().unwrap().window_id()),
+        local.window_id()
+    );
+    remote
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert_eq!(root.route, AppRoute::Roles);
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+        })
+        .unwrap();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+
+    // 4. Remote-paired notification when only a remote "main" window is open opens a new local
+    // window with a distinct label on Settings -> Remote without touching the remote window.
+    local
+        .update(&mut cx, |_, window, _| window.remove_window())
+        .unwrap();
+    wait_app(&mut cx, "local window removed", |cx| {
+        cx.update(|cx| {
+            cx.windows()
+                .into_iter()
+                .filter_map(|handle| handle.downcast::<NativeRoot>())
+                .count()
+                == 1
+        })
+    });
+    remote
+        .update(&mut cx, |_, window, _| window.activate_window())
+        .unwrap();
+    wait_app(
+        &mut cx,
+        "remote reactivated before solo pairing click",
+        |cx| cx.read(|cx| cx.active_window().map(|w| w.window_id()) == Some(remote.window_id())),
+    );
+    cx.simulate_system_notification_response(SystemNotificationResponse {
+        tag: "remote-paired:device-fp-2".into(),
+        action_id: None,
+    });
+    wait_app(
+        &mut cx,
+        "pairing notification opened Settings -> Remote in a new local window",
+        |cx| {
+            let local = cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|handle| handle.downcast::<NativeRoot>())
+                    .find(|handle| handle.window_id() != remote.window_id())
+            });
+            local.is_some_and(|local| {
+                local
+                    .read_with(cx, |root, _| {
+                        root.remote_client.is_local()
+                            && root.route == AppRoute::Settings
+                            && root.settings_page.pane == SettingsPane::Remote
+                    })
+                    .unwrap()
+            })
+        },
+    );
+    let second_local = cx.update(|cx| {
+        cx.windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<NativeRoot>())
+            .find(|handle| handle.window_id() != remote.window_id())
+            .unwrap()
+    });
+    assert_ne!(
+        second_local
+            .read_with(&cx, |root, _| root.window_label.clone())
+            .unwrap(),
+        remote
+            .read_with(&cx, |root, _| root.window_label.clone())
+            .unwrap()
+    );
+    remote
+        .read_with(&cx, |root, _| {
+            assert!(root.remote_client.is_active());
+            assert_eq!(root.route, AppRoute::Roles);
+            assert!(root
+                .remote_client
+                .workspace()
+                .unwrap()
+                .terminals
+                .contains_key("s"));
+        })
+        .unwrap();
+    assert_eq!(fake.cancels.load(Ordering::SeqCst), cancels_before);
+}
+
+#[test]
+fn remote_terminal_file_uris_preserve_chosen_editor_for_html_and_pdf() {
+    use crate::app_settings::{FileLinkEditor, FileLinkOpenIn};
+    use crate::file_links::{FileLinkDecision, FileLinkLaunch, FileLinkTarget, LAUNCHED};
+    use gpui::{Modifiers, MouseButton};
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let (store, fake, _) = fixture(&mut cx, temp.path());
+    *fake.snapshot.lock().unwrap() = b"file:///tmp/report.html\r\nfile:///tmp/spec.pdf".to_vec();
+    store.update(&mut cx, |store, cx| {
+        let mut found = HashMap::new();
+        found.insert("zed".into(), true);
+        store.file_link_environment = (String::new(), found);
+        store.update_settings(
+            |settings| {
+                settings.file_link_open_in = FileLinkOpenIn::Preview;
+                settings.file_link_editor = FileLinkEditor::Zed;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    let window = add_window(&mut cx, &store, temp.path(), "remote-file-links");
+    let mut visual = VisualTestContext::from_window(window.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1200.), px(800.)));
+    window.update(&mut visual, choose_host).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while visual.debug_bounds("REMOTE_TERMINAL_SURFACE").is_none()
+        || !window
+            .read_with(&visual, |root, _| {
+                root.remote_client
+                    .workspace()
+                    .and_then(|ws| ws.terminals.get("s"))
+                    .is_some()
+            })
+            .unwrap()
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for remote terminal surface"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        visual.run_until_parked();
+    }
+
+    let interaction = window
+        .read_with(&visual, |root, _| {
+            root.remote_client.workspace().unwrap().terminals["s"]
+                .attachment
+                .terminal_interaction
+                .clone()
+        })
+        .unwrap();
+    window
+        .update(&mut visual, |_, window, cx| {
+            window.activate_window();
+            cx.notify();
+        })
+        .unwrap();
+    visual.run_until_parked();
+
+    let bounds = visual.debug_bounds("REMOTE_TERMINAL_SURFACE").unwrap();
+    let control = Modifiers {
+        control: true,
+        ..Default::default()
+    };
+    let expected_prefix = format!(
+        "{}-click to open in Zed",
+        crate::platform_ui::PRIMARY_MODIFIER
+    );
+
+    // TerminalSurface uses py_3() (12 px top) and pl_3() (12 px left); line
+    // height is ~20 px at 14 px font size.
+    for (row, expected_path) in [
+        (0, PathBuf::from("/tmp/report.html")),
+        (1, PathBuf::from("/tmp/spec.pdf")),
+    ] {
+        let on_uri = bounds.origin + gpui::point(px(60.), px(20. + row as f32 * 20.));
+        // Hover over the remote file URI past the tooltip delay and verify the
+        // tooltip stays on Editor (Zed), never local browser or default app.
+        visual.simulate_mouse_move(on_uri, None, Modifiers::default());
+        visual.run_until_parked();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while interaction
+            .read_with(&visual, |interaction, _| interaction.cached_link_tooltip())
+            .is_none()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for remote link tooltip on row {row}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            window.update(&mut visual, |_, _, cx| cx.notify()).unwrap();
+            visual.run_until_parked();
+        }
+        let (decision, text) = interaction
+            .read_with(&visual, |interaction, _| interaction.cached_link_tooltip())
+            .unwrap();
+        assert_eq!(decision, FileLinkDecision::Editor);
+        assert_eq!(text.as_ref(), expected_prefix);
+
+        // ⌘-click / Ctrl-click launches Zed, never Browser or DefaultApp.
+        LAUNCHED.with(|l| l.borrow_mut().clear());
+        visual.simulate_mouse_move(on_uri, None, control);
+        visual.simulate_mouse_down(on_uri, MouseButton::Left, control);
+        visual.simulate_mouse_up(on_uri, MouseButton::Left, control);
+        visual.run_until_parked();
+        assert_eq!(
+            LAUNCHED.with(|l| l.borrow().clone()),
+            [(
+                FileLinkLaunch::Editor(FileLinkEditor::Zed),
+                FileLinkTarget {
+                    path: expected_path,
+                    line: None,
+                    column: None,
+                }
+            )],
+            "remote URI on row {row} must preserve Editor(Zed)"
+        );
+        visual.simulate_mouse_move(gpui::point(px(0.), px(0.)), None, Modifiers::default());
+        visual.run_until_parked();
+    }
 }

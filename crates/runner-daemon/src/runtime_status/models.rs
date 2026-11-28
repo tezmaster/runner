@@ -7,10 +7,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use super::{
-    direct_chat_path, effective_runtime_command, RuntimeCommandSource, SharedDiscoveryState,
-    SharedShellEnv,
-};
+use super::{direct_chat_path, RuntimeCommandSource, SharedDiscoveryState, SharedShellEnv};
 use crate::db::DbPool;
 use crate::events::EventChannel;
 use crate::model::Runtime;
@@ -201,7 +198,8 @@ pub(crate) fn request(
             .model_discovery()
             .is_some()
     }) {
-        let Some((source, env)) = current_source_and_env(runtime, pool, shell_env, discovery)
+        let Some((source, env)) =
+            current_source_and_env(runtime, pool, shell_env, discovery, Some(events))
         else {
             continue;
         };
@@ -221,7 +219,8 @@ pub(crate) fn request(
             let method = query.method;
             let result = (query.query)(&source.command, &env);
             let duration_ms = started.elapsed().as_millis();
-            let current = current_source(runtime, &pool, &shell_env, &discovery);
+            let current =
+                current_source_with_events(runtime, &pool, &shell_env, &discovery, Some(&events));
             let applied = current.as_ref() == Some(&source);
             let catalog = match result {
                 Ok(catalog) => {
@@ -263,13 +262,24 @@ pub(crate) fn request(
     }
 }
 
+#[cfg(all(test, unix))]
 fn current_source(
     runtime: Runtime,
     pool: &DbPool,
     shell_env: &SharedShellEnv,
     discovery: &SharedDiscoveryState,
 ) -> Option<ModelSource> {
-    current_source_and_env(runtime, pool, shell_env, discovery).map(|(source, _)| source)
+    current_source_and_env(runtime, pool, shell_env, discovery, None).map(|(source, _)| source)
+}
+
+fn current_source_with_events(
+    runtime: Runtime,
+    pool: &DbPool,
+    shell_env: &SharedShellEnv,
+    discovery: &SharedDiscoveryState,
+    events: Option<&EventChannel>,
+) -> Option<ModelSource> {
+    current_source_and_env(runtime, pool, shell_env, discovery, events).map(|(source, _)| source)
 }
 
 fn current_source_and_env(
@@ -277,18 +287,36 @@ fn current_source_and_env(
     pool: &DbPool,
     shell_env: &SharedShellEnv,
     discovery: &SharedDiscoveryState,
+    events: Option<&EventChannel>,
 ) -> Option<(ModelSource, LoginShellEnv)> {
-    let command = effective_runtime_command(runtime, pool, shell_env, discovery).ok()?;
+    let command = crate::runtime_status::effective_runtime_command_with_events(
+        runtime, pool, shell_env, discovery, events,
+    )
+    .ok()?;
     if command.source == RuntimeCommandSource::Catalog {
         return None;
+    }
+    if let Some(minimum) = crate::runtimes::adapter(runtime)
+        .catalog()
+        .and_then(|catalog| catalog.min_version)
+    {
+        let below = discovery.read().ok().is_some_and(|state| {
+            super::versions::below_minimum(
+                state.versions.installed(runtime, &command.command),
+                Some(minimum),
+            )
+        });
+        if below {
+            return None;
+        }
     }
     let mut env = shell_env.read().ok()?.clone();
     let mut source = source_with_env(runtime, &command.command, &env);
     if runtime == Runtime::ClaudeCode {
-        if let Some(main) = crate::claude_accounts::sharing::main_account(pool) {
+        if let Some(main) = crate::runtimes::claude_code::accounts::sharing::main_account(pool) {
             source.config_home = Some(main.folder.clone().into());
             env.vars.insert(
-                crate::claude_accounts::sharing::MAIN_NATIVE.into(),
+                crate::runtimes::claude_code::accounts::sharing::MAIN_NATIVE.into(),
                 main.native.to_string(),
             );
             if main.native {
@@ -309,7 +337,9 @@ pub(crate) fn source_with_main(
 ) -> ModelSource {
     let mut source = source_with_env(runtime, command, env);
     if runtime == Runtime::ClaudeCode {
-        if let Some(main) = pool.and_then(crate::claude_accounts::sharing::main_account) {
+        if let Some(main) =
+            pool.and_then(crate::runtimes::claude_code::accounts::sharing::main_account)
+        {
             source.config_home = Some(main.folder.into());
         }
     }
@@ -426,12 +456,29 @@ pub(crate) fn run(query: Query<'_>) -> Result<Vec<u8>, Reason> {
 }
 
 fn run_process(query: Query<'_>, merge_stderr: bool) -> std::io::Result<Vec<u8>> {
+    let path = direct_chat_path(query.env);
+    #[cfg(test)]
+    if query
+        .env
+        .vars
+        .get(super::TEST_ISOLATE_PATH_ENV)
+        .is_some_and(|value| value == "1")
+        && std::path::Path::new(query.executable)
+            .parent()
+            .is_none_or(|parent| parent.as_os_str().is_empty())
+        && super::find_executable(query.executable, &path).is_none()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "isolated test PATH does not contain executable",
+        ));
+    }
     let mut output = tempfile::tempfile()?;
     let mut command = Command::new(query.executable);
     if query
         .env
         .vars
-        .get(crate::claude_accounts::sharing::MAIN_NATIVE)
+        .get(crate::runtimes::claude_code::accounts::sharing::MAIN_NATIVE)
         .is_some_and(|value| value == "true")
     {
         command.env_remove("CLAUDE_CONFIG_DIR");
@@ -439,7 +486,7 @@ fn run_process(query: Query<'_>, merge_stderr: bool) -> std::io::Result<Vec<u8>>
     command
         .args(query.args)
         .envs(&query.env.vars)
-        .env("PATH", direct_chat_path(query.env))
+        .env("PATH", path)
         .stdin(if query.stdin.is_some() {
             Stdio::piped()
         } else {

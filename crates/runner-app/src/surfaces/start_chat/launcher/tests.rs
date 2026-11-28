@@ -134,18 +134,192 @@ fn required_updates_mark_only_agents_and_defer_agent_and_role_launch_intents() {
         let launcher = page.unwrap();
         harness.act(|root, window, cx| {
                 launcher.update(cx, |view, _| view.pending = Some(Choice::Chat(key.clone())));
-                root.launch_from_launcher(launcher.clone(), Some(key.clone()), None, ProjectScope::Root, None, false, window, cx);
-                assert!(!root.launcher_start_pending(cx));
+                root.launch_from_launcher(
+                    launcher.clone(),
+                    LaunchRequest {
+                        key: Some(key.clone()),
+                        pane: None,
+                        scope: ProjectScope::Root,
+                        cwd: None,
+                        worktree: None,
+                        initial_prompt: None,
+                    },
+                    false,
+                    window,
+                    cx,
+                );
+                let target = root.front_page_client(cx).target;
+                assert!(!root.launchers.start_pending(&target, root.front_page_layout(), cx));
                 assert!(launcher.read(cx).pane.is_some());
                 assert!(root.agent_update.is_none());
                 let retry = launcher.read(cx).update_retry.as_ref().unwrap();
                 assert_eq!(retry.runtime, Runtime::Codex);
                 assert!(retry.requested);
-                assert!(matches!(&retry.action, UpdateAction::Chat { key: Some(saved), .. } if saved == &key));
+                assert!(matches!(&retry.action, UpdateAction::Chat(LaunchRequest { key: Some(saved), .. }) if saved == &key));
                 assert_eq!(retry.gate.as_ref().unwrap().min_version, "0.149.0");
                 assert!(root.core(cx).session_list_recent_direct().unwrap().is_empty());
             });
         assert_eq!(starts.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn non_updatable_gated_launch_offers_open_settings_and_never_starts_target_update() {
+    let mut catalog = RuntimeCatalogEntry::for_runtime(Runtime::OpenCode).unwrap();
+    catalog.available = false;
+    catalog.below_minimum = true;
+    catalog.installed_version = Some("1.19.5".into());
+    let mut harness = modal_harness(1200., 900., Vec::new(), vec![catalog], ChatMode::Runtime);
+    let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut page = None;
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.app_store.update(cx, |store, _| {
+            store.client =
+                runner_core::protocol::DaemonClient::new(std::sync::Arc::new(UpdateFixture {
+                    inner: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
+                    starts: starts.clone(),
+                }));
+        });
+        root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |view, cx| {
+            let mut runtime = agent();
+            runtime.name = Runtime::OpenCode;
+            runtime.display_name = "OpenCode v2".into();
+            runtime.available = false;
+            runtime.installed_version = Some("1.19.5".into());
+            runtime.min_version = Some("2.0.0".into());
+            runtime.below_minimum = true;
+            let mut opencode_role = role();
+            opencode_role.runtime = "opencode".into();
+            view.runtimes = vec![runtime];
+            view.roles = vec![opencode_role];
+            cx.notify();
+        });
+        page = Some(launcher);
+    });
+    assert!(harness.bounds("LAUNCHER_VERSION_NOTICE").is_none());
+    let launcher = page.unwrap();
+    harness.act(|root, window, cx| {
+        let key = EntryKey::Role("role".into());
+        launcher.update(cx, |view, _| view.pending = Some(Choice::Chat(key.clone())));
+        root.launch_from_launcher(
+            launcher.clone(),
+            LaunchRequest {
+                key: Some(key),
+                pane: None,
+                scope: ProjectScope::Root,
+                cwd: None,
+                worktree: None,
+                initial_prompt: None,
+            },
+            false,
+            window,
+            cx,
+        );
+        let retry = launcher.read(cx).update_retry.as_ref().unwrap();
+        assert_eq!(retry.runtime, Runtime::OpenCode);
+        assert!(!retry.requested);
+    });
+    assert_eq!(starts.load(std::sync::atomic::Ordering::Relaxed), 0);
+    assert!(harness.bounds("LAUNCHER_UPDATE_ACTION").is_none());
+    let open_settings = harness
+        .bounds("LAUNCHER_OPEN_SETTINGS")
+        .expect("expected Open Settings on launcher gate");
+    harness
+        .visual
+        .simulate_click(open_settings.center(), gpui::Modifiers::default());
+    harness.visual.run_until_parked();
+    assert_eq!(starts.load(std::sync::atomic::Ordering::Relaxed), 0);
+    harness.read_root(|root, _| {
+        assert_eq!(root.route, crate::AppRoute::Settings);
+        assert_eq!(
+            root.settings_page.pane,
+            crate::surfaces::settings::page::SettingsPane::Agents
+        );
+    });
+}
+
+#[test]
+fn antigravity_grok_and_opencode_v2_below_minimum_show_update_needed_and_start_update_on_launch() {
+    for (runtime, display_name, installed, min_version) in [
+        (Runtime::Antigravity, "Antigravity CLI", "1.4.7", "1.5.8"),
+        (Runtime::Grok, "Grok", "1.0.88", "1.0.89"),
+        (Runtime::OpenCode, "OpenCode v2", "2.0.29", "2.1.0"),
+    ] {
+        let mut catalog = RuntimeCatalogEntry::for_runtime(runtime).unwrap();
+        catalog.available = true;
+        catalog.below_minimum = true;
+        catalog.installed_version = Some(installed.into());
+        let mut harness = modal_harness(1200., 900., Vec::new(), vec![catalog], ChatMode::Runtime);
+        let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut page = None;
+        harness.act(|root, window, cx| {
+            root.start_chat_modal = None;
+            root.app_store.update(cx, |store, _| {
+                store.client =
+                    runner_core::protocol::DaemonClient::new(std::sync::Arc::new(UpdateFixture {
+                        inner: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
+                        starts: starts.clone(),
+                    }));
+            });
+            root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+            let launcher = root.render_launcher(None, true, window, cx);
+            launcher.update(cx, |view, cx| {
+                let mut choice = agent();
+                choice.name = runtime;
+                choice.display_name = display_name.into();
+                choice.command = Some(runtime.key().into());
+                choice.available = true;
+                choice.installed_version = Some(installed.into());
+                choice.min_version = Some(min_version.into());
+                choice.below_minimum = true;
+                view.runtimes = vec![choice];
+                view.roles = Vec::new();
+                cx.notify();
+            });
+            page = Some(launcher);
+        });
+        assert!(
+            harness
+                .bounds(&format!("LAUNCHER_UPDATE_NEEDED:{display_name}"))
+                .is_some(),
+            "{runtime:?} {installed} must show Update needed in launcher"
+        );
+        assert!(
+            harness.bounds("LAUNCHER_VERSION_NOTICE").is_some(),
+            "{runtime:?} {installed} must show version notice"
+        );
+        let launcher = page.unwrap();
+        let key = EntryKey::Agent(runtime.key().into());
+        harness.act(|root, window, cx| {
+            launcher.update(cx, |view, _| view.pending = Some(Choice::Chat(key.clone())));
+            root.launch_from_launcher(
+                launcher.clone(),
+                LaunchRequest {
+                    key: Some(key.clone()),
+                    pane: None,
+                    scope: ProjectScope::Root,
+                    cwd: None,
+                    worktree: None,
+                    initial_prompt: None,
+                },
+                false,
+                window,
+                cx,
+            );
+            let retry = launcher.read(cx).update_retry.as_ref().unwrap();
+            assert_eq!(retry.runtime, runtime);
+            assert!(retry.requested);
+            assert_eq!(retry.gate.as_ref().unwrap().installed_version, installed);
+            assert_eq!(retry.gate.as_ref().unwrap().min_version, min_version);
+        });
+        assert_eq!(
+            starts.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "{runtime:?} {installed} launch must start its runtime update task"
+        );
     }
 }
 
@@ -163,7 +337,8 @@ fn a_gated_pane_launches_after_success_without_replacing_new_work_or_focus() {
                     starts: Default::default(),
                 }));
         });
-        root.reset_launcher_page(cx);
+        let target = root.front_page_client(cx).target;
+        root.launchers.reset_page(&target, cx);
         let launcher = root.render_launcher(None, true, window, cx);
         launcher.update(cx, |view, _| {
             let mut runtime = agent();
@@ -173,16 +348,23 @@ fn a_gated_pane_launches_after_success_without_replacing_new_work_or_focus() {
         });
         root.launch_from_launcher(
             launcher.clone(),
-            Some(EntryKey::Agent("codex".into())),
-            None,
-            ProjectScope::Root,
-            None,
+            LaunchRequest {
+                key: Some(EntryKey::Agent("codex".into())),
+                pane: None,
+                scope: ProjectScope::Root,
+                cwd: None,
+                worktree: None,
+                initial_prompt: None,
+            },
             false,
             window,
             cx,
         );
         waiting = launcher.read(cx).pane.as_ref().unwrap().tab_id.clone();
-        assert!(!root.launcher_start_pending(cx));
+        let target = root.front_page_client(cx).target;
+        assert!(!root
+            .launchers
+            .start_pending(&target, root.front_page_layout(), cx));
         root.open_new_tab_modal(&NewTab, window, cx);
         assert!(launcher.read(cx).update_retry.is_some());
     });
@@ -194,6 +376,7 @@ fn a_gated_pane_launches_after_success_without_replacing_new_work_or_focus() {
             vec![RuntimeUpdateTask {
                 id: "successful-update".into(),
                 runtime: Runtime::Codex,
+                kind: runner_core::protocol::RuntimeTaskKind::Update,
                 state: RuntimeUpdateState::Succeeded,
                 from_version: Some("0.147.0".into()),
                 to_version: Some("0.167.0".into()),
@@ -236,7 +419,8 @@ fn shared_update_queues_both_panes_behind_the_tabs_active_start() {
                     starts: Default::default(),
                 }))
         });
-        root.reset_launcher_page(cx);
+        let target = root.front_page_client(cx).target;
+        root.launchers.reset_page(&target, cx);
         root.test_open_empty_tab(window, cx);
         let mut layout = root.tabs.active().unwrap().clone();
         layout.split("p1", SplitOrientation::Row).unwrap();
@@ -256,10 +440,14 @@ fn shared_update_queues_both_panes_behind_the_tabs_active_start() {
             });
             root.launch_from_launcher(
                 launcher,
-                Some(EntryKey::Agent("codex".into())),
-                Some(pane),
-                ProjectScope::Root,
-                None,
+                LaunchRequest {
+                    key: Some(EntryKey::Agent("codex".into())),
+                    pane: Some(pane),
+                    scope: ProjectScope::Root,
+                    cwd: None,
+                    worktree: None,
+                    initial_prompt: None,
+                },
                 false,
                 window,
                 cx,
@@ -274,6 +462,7 @@ fn shared_update_queues_both_panes_behind_the_tabs_active_start() {
             vec![RuntimeUpdateTask {
                 id: "one-update".into(),
                 runtime: Runtime::Codex,
+                kind: runner_core::protocol::RuntimeTaskKind::Update,
                 state: RuntimeUpdateState::Succeeded,
                 from_version: None,
                 to_version: None,
@@ -396,6 +585,10 @@ fn deferred_mission_and_fork_keep_the_saved_host_and_later_work_focused() {
             let (store, fake, _) = remote_test::fixture(&mut cx, temp.path());
             remote_test::enable_front_page(&fake);
             let core = store.read_with(&cx, |store, _| store.test_core.clone());
+            let _ = runner_daemon::ops::onboarding::complete(&core);
+            store.update(&mut cx, |store, cx| {
+                store.refresh(crate::app_store::StoreRefreshKind::Onboarding, cx);
+            });
             let trace = std::sync::Arc::new(DeferredOrigin {
                 base: fake.clone(),
                 core: core.clone(),
@@ -449,7 +642,8 @@ fn deferred_mission_and_fork_keep_the_saved_host_and_later_work_focused() {
             if !switch_host {
                 let (visible, waiting, old_query, old_goal) = window
                     .read_with(&visual, |root, cx| {
-                        let visible = root.page_launcher(cx).unwrap().clone();
+                        let target = root.front_page_client(cx).target;
+                        let visible = root.launchers.page(&target).unwrap().clone();
                         let waiting = root
                             .launchers
                             .iter()
@@ -476,7 +670,8 @@ fn deferred_mission_and_fork_keep_the_saved_host_and_later_work_focused() {
                 visual.run_until_parked();
                 window
                     .update(&mut visual, |root, window, cx| {
-                        assert_eq!(root.page_launcher(cx), Some(&visible));
+                        let target = root.front_page_client(cx).target;
+                        assert_eq!(root.launchers.page(&target), Some(&visible));
                         assert!(visible
                             .read(cx)
                             .query
@@ -555,34 +750,52 @@ fn deferred_mission_and_fork_keep_the_saved_host_and_later_work_focused() {
 
 #[test]
 fn optional_updates_only_tag_the_agent_row_and_keep_the_launcher_available() {
-    let mut catalog = RuntimeCatalogEntry::for_runtime(Runtime::Codex).unwrap();
-    catalog.available = true;
-    let mut harness = modal_harness(1200., 900., Vec::new(), vec![catalog], ChatMode::Runtime);
-    harness.act(|root, window, cx| {
-        root.start_chat_modal = None;
-        root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
-        let launcher = root.render_launcher(None, true, window, cx);
-        launcher.update(cx, |view, cx| {
-            let mut runtime = agent();
-            runtime.installed_version = Some("0.166.0".into());
-            runtime.available_version = Some("0.167.0".into());
-            view.runtimes = vec![runtime];
-            view.roles = vec![role()];
-            assert!(view.update_retry.is_none());
-            let (rows, _) = view.rows(cx);
-            assert!(rows
-                .iter()
-                .filter(|row| matches!(row.choice, Choice::Chat(_)))
-                .all(|row| !row.unavailable));
-            cx.notify();
+    for (runtime, display_name, command, installed, available) in [
+        (Runtime::Codex, "Codex", "codex", "0.166.0", "0.167.0"),
+        (
+            Runtime::Antigravity,
+            "Antigravity CLI",
+            "agy",
+            "1.5.8",
+            "1.5.17",
+        ),
+    ] {
+        let mut catalog = RuntimeCatalogEntry::for_runtime(runtime).unwrap();
+        catalog.available = true;
+        let mut harness = modal_harness(1200., 900., Vec::new(), vec![catalog], ChatMode::Runtime);
+        harness.act(|root, window, cx| {
+            root.start_chat_modal = None;
+            root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+            let launcher = root.render_launcher(None, true, window, cx);
+            launcher.update(cx, |view, cx| {
+                let mut choice = agent();
+                choice.name = runtime;
+                choice.display_name = display_name.into();
+                choice.command = Some(command.into());
+                choice.installed_version = Some(installed.into());
+                choice.available_version = Some(available.into());
+                let mut agent_role = role();
+                agent_role.runtime = runtime.key().into();
+                view.runtimes = vec![choice];
+                view.roles = vec![agent_role];
+                assert!(view.update_retry.is_none());
+                let (rows, _) = view.rows(cx);
+                assert!(rows
+                    .iter()
+                    .filter(|row| matches!(row.choice, Choice::Chat(_)))
+                    .all(|row| !row.unavailable));
+                cx.notify();
+            });
         });
-    });
-    assert!(harness.bounds("LAUNCHER_OPTIONAL_UPDATE:codex").is_some());
-    assert!(harness
-        .bounds("LAUNCHER_UPDATE_NEEDED:Bounded role")
-        .is_none());
-    assert!(harness.bounds("LAUNCHER_VERSION_NOTICE").is_none());
-    harness.read_root(|root, _| assert!(root.agent_update.is_none()));
+        assert!(harness
+            .bounds(&format!("LAUNCHER_OPTIONAL_UPDATE:{runtime}"))
+            .is_some());
+        assert!(harness
+            .bounds("LAUNCHER_UPDATE_NEEDED:Bounded role")
+            .is_none());
+        assert!(harness.bounds("LAUNCHER_VERSION_NOTICE").is_none());
+        harness.read_root(|root, _| assert!(root.agent_update.is_none()));
+    }
 }
 
 #[test]
@@ -595,7 +808,9 @@ fn requests_have_no_form_overrides_and_directory_change_wins_over_role_directory
             &key,
             Some("project".into()),
             Some("/shown".into()),
+            None,
             (90, 30),
+            None,
         );
         assert_eq!(request.project.as_deref(), Some("project"));
         assert_eq!(request.cwd.as_deref(), Some("/shown"));
@@ -1471,7 +1686,7 @@ fn a_second_close_right_after_a_landing_leaves_the_terminal_it_landed_on() {
             harness.act(|root, _, cx| {
                 root.reload_tabs(cx).unwrap();
                 gone = root.session_entry(session, cx).is_none()
-                    && !root.stopping_sessions.contains(session);
+                    && !root.chat_lifecycle.stopping_sessions.contains(session);
             });
             if gone {
                 return;
@@ -1511,7 +1726,7 @@ fn a_second_close_right_after_a_landing_leaves_the_terminal_it_landed_on() {
     harness.visual.run_until_parked();
     harness.act(|root, _, cx| {
         root.reload_tabs(cx).unwrap();
-        assert!(root.stopping_sessions.is_empty());
+        assert!(root.chat_lifecycle.stopping_sessions.is_empty());
         assert!(root.session_entry("landing-shell", cx).is_some());
         assert_eq!(root.tabs.active_tab_id(), Some(tabs[1].as_str()));
     });
@@ -1557,7 +1772,8 @@ fn sidebar_plus_keeps_reused_page_project_picker_and_start_scope_in_sync() {
                 launcher.project.select().read(cx).is_disabled(),
                 project.is_some()
             );
-            assert_eq!(root.launcher_page_project(cx), project);
+            let target = root.front_page_client(cx).target;
+            assert_eq!(root.launchers.page_project(&target, cx), project);
             if let Some(project) = &project {
                 assert_eq!(
                     launcher.cwd.read(cx).text(),
@@ -1970,6 +2186,156 @@ fn no_tab_terminal_click_and_shortcut_persist_a_nonempty_tab_id() {
 }
 
 #[test]
+fn cmd_t_starts_new_tab_at_home_and_split_launcher_at_tab_cwd() {
+    let tmp = tempfile::Builder::new()
+        .prefix("cmd-t-terminal-home-")
+        .tempdir()
+        .unwrap();
+    let project_dir = tmp.path().join("project");
+    let sibling_dir = project_dir.join("nested");
+    let default_dir = tmp.path().join("default-dir");
+    std::fs::create_dir_all(&sibling_dir).unwrap();
+    std::fs::create_dir_all(&default_dir).unwrap();
+    let project_str = project_dir.to_string_lossy().into_owned();
+    let sibling_str = sibling_dir.to_string_lossy().into_owned();
+    let default_str = default_dir.to_string_lossy().into_owned();
+    let expected_home = runner_core::app_paths::home_dir()
+        .expect("tests require a home directory")
+        .to_string_lossy()
+        .into_owned();
+
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut project_id = String::new();
+    let mut initial_session_id = String::new();
+    let mut project_tab_id = String::new();
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        project_id = root
+            .core(cx)
+            .project_create_checked("Repo".into(), project_str.clone())
+            .unwrap()
+            .id;
+        root.app_store.update(cx, |store, _| {
+            store.settings.default_working_dir = default_str.clone();
+        });
+        root.new_terminal_tab_in(
+            ProjectScope::Project(project_id.clone()),
+            Some(sibling_str.clone()),
+            window,
+            cx,
+        );
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                if root.active_project_id(cx).as_deref() != Some(project_id.as_str()) {
+                    return false;
+                }
+                let Some(layout) = root.tabs.active() else {
+                    return false;
+                };
+                let Some(session_id) = layout.focused_session_id() else {
+                    return false;
+                };
+                project_tab_id = layout.id.clone();
+                initial_session_id = session_id.to_owned();
+                root.session_entry(session_id, cx)
+                    .and_then(|entry| entry.cwd.as_deref())
+                    == Some(sibling_str.as_str())
+            })
+        },
+        "initial project terminal tab ready",
+    );
+
+    // Pressing Cmd+T from a live project tab opens a new terminal tab in Recents at $HOME,
+    // ignoring both the active project folder and Settings -> Default working directory.
+    harness.act(|root, window, cx| {
+        root.new_terminal_action(&NewTerminal, window, cx);
+    });
+    let mut home_session_id = String::new();
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                let Some(layout) = root.tabs.active() else {
+                    return false;
+                };
+                if layout.id == project_tab_id {
+                    return false;
+                }
+                let Some(session_id) = layout.focused_session_id() else {
+                    return false;
+                };
+                let Some(entry) = root.session_entry(session_id, cx) else {
+                    return false;
+                };
+                home_session_id = session_id.to_owned();
+                root.active_project_id(cx).is_none()
+                    && entry.project_id.is_none()
+                    && entry.cwd.as_deref() == Some(expected_home.as_str())
+            })
+        },
+        "Cmd+T new terminal tab lands in Recents at HOME",
+    );
+
+    // Switching back to the project tab, adding an empty split pane with its launcher open,
+    // and pressing Cmd+T starts the shell in that split pane at the tab's sibling cwd.
+    let mut split_pane_id = String::new();
+    harness.act(|root, window, cx| {
+        root.activate_tab(&project_tab_id, window, cx);
+        let mut draft = root.tabs.active().unwrap().clone();
+        let first = draft.focused_pane_id.clone();
+        split_pane_id = draft.split(&first, SplitOrientation::Row).unwrap();
+        *root.tabs.active_mut().unwrap() = draft.clone();
+        root.save_workspace_layout(draft, false, cx).unwrap();
+        root.reload_tabs(cx).unwrap();
+        let layout = root.front_page_layout().unwrap();
+        assert_eq!(layout.focused_pane_id, split_pane_id);
+        assert!(layout.focused_session_id().is_none());
+        let pane = PaneKey::new(&layout.id, &split_pane_id);
+        let launcher = root.render_launcher(Some(pane), false, window, cx);
+        assert_eq!(launcher.read(cx).cwd.read(cx).text(), sibling_str);
+        root.new_terminal_action(&NewTerminal, window, cx);
+    });
+    let mut split_session_id = String::new();
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                let Some(layout) = root.tabs.active() else {
+                    return false;
+                };
+                if layout.id != project_tab_id {
+                    return false;
+                }
+                let Some(session_id) = layout
+                    .root
+                    .leaves()
+                    .into_iter()
+                    .find(|leaf| leaf.id == split_pane_id)
+                    .and_then(|leaf| leaf.session_id.as_deref())
+                else {
+                    return false;
+                };
+                let Some(entry) = root.session_entry(session_id, cx) else {
+                    return false;
+                };
+                split_session_id = session_id.to_owned();
+                entry.project_id.as_deref() == Some(project_id.as_str())
+                    && entry.cwd.as_deref() == Some(sibling_str.as_str())
+            })
+        },
+        "Cmd+T in split-pane launcher uses the tab cwd and project",
+    );
+
+    harness.act(|root, _, cx| {
+        for id in [&home_session_id, &split_session_id, &initial_session_id] {
+            if !id.is_empty() {
+                let _ = root.core(cx).session_close(id);
+            }
+        }
+    });
+}
+
+#[test]
 fn search_digits_escape_and_arrows_use_the_real_text_field_without_starting_unavailable_roles() {
     let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
     let mut launcher = None;
@@ -2194,7 +2560,7 @@ fn project_trigger_is_inline_with_one_location_icon_and_keeps_its_menu() {
     harness.act(|root, window, cx| {
         root.start_chat_modal = None;
         root.set_route(AppRoute::Chat, cx);
-        root.chat_panel_visibility = SidebarVisibilityTransition::new(false);
+        root.side_panel.visibility = SidebarVisibilityTransition::new(false);
         root.core(cx)
             .project_create_checked(
                 "Zeta destination with a long project name and directory preview".into(),
@@ -2417,4 +2783,1356 @@ fn capability_hiding_keeps_pinned_rows_out_of_ranking() {
             assert_eq!(rows[0].choice, Choice::Terminal);
         });
     });
+}
+
+struct PromptLaunchFixture {
+    inner: runner_daemon::daemon::InProcessTransport,
+    prompts: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+    mode: std::sync::Arc<std::sync::Mutex<PromptFixtureMode>>,
+}
+
+#[derive(Clone, Copy)]
+enum PromptFixtureMode {
+    ErrorThenSucceed { failed_once: bool },
+    GateThenSucceed { gated_once: bool },
+    Succeed,
+}
+
+impl runner_core::protocol::Transport for PromptLaunchFixture {
+    fn call(
+        &self,
+        request: runner_core::protocol::Request,
+    ) -> runner_core::protocol::ClientResult<runner_core::protocol::Response> {
+        if matches!(
+            request,
+            runner_core::protocol::Request::runtime_task_start { .. }
+        ) {
+            return Ok(runner_core::protocol::Response::runtime_task_start(Err(
+                runner_core::protocol::ClientError::msg("scratch updater is offline"),
+            )));
+        }
+        if let runner_core::protocol::Request::session_start_chat { args } = &request {
+            let mut mode = self.mode.lock().unwrap();
+            match &mut *mode {
+                PromptFixtureMode::ErrorThenSucceed { failed_once } if !*failed_once => {
+                    *failed_once = true;
+                    return Ok(runner_core::protocol::Response::session_start_chat(Err(
+                        runner_core::protocol::ClientError::msg("missing folder"),
+                    )));
+                }
+                PromptFixtureMode::GateThenSucceed { gated_once } if !*gated_once => {
+                    *gated_once = true;
+                    return Ok(runner_core::protocol::Response::session_start_chat(Err(
+                        runner_core::protocol::ClientError {
+                            message: "update required".into(),
+                            version_gate: Some(runner_core::protocol::RuntimeVersionGate {
+                                runtime: Runtime::Codex,
+                                installed_version: "0.147.0".into(),
+                                min_version: "0.149.0".into(),
+                            }),
+                        },
+                    )));
+                }
+                _ => {}
+            }
+            self.prompts
+                .lock()
+                .unwrap()
+                .push(args.initial_prompt.clone());
+            let conn = self.inner.0.db.get().unwrap();
+            let count: i64 = conn
+                .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
+                .unwrap();
+            let id = format!("prompt-chat-{count}");
+            conn.execute(
+                "INSERT INTO sessions(id, status, agent_runtime, agent_command) VALUES (?1, 'stopped', 'codex', 'codex')",
+                [&id],
+            )
+            .unwrap();
+            return Ok(runner_core::protocol::Response::session_start_chat(Ok(
+                runner_core::protocol::session::StartDirectSessionOutput {
+                    session: runner_core::protocol::session::SpawnedSession {
+                        id,
+                        mission_id: None,
+                        role_id: None,
+                        handle: "codex".into(),
+                        pid: None,
+                    },
+                    project_id: args.project_id.clone(),
+                    cwd: args.cwd.clone(),
+                },
+            )));
+        }
+        self.inner.call(request)
+    }
+
+    fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+        self.inner.subscribe()
+    }
+}
+
+#[test]
+fn failed_and_version_gated_starts_preserve_sample_prompt_until_spawn_succeeds() {
+    use runner_core::protocol::{RuntimeTaskKind, RuntimeUpdateState, RuntimeUpdateTask};
+
+    // 1. A non-gate start failure preserves the user-edited sample prompt so retry sends it once.
+    {
+        let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut page = None;
+        harness.act(|root, window, cx| {
+            root.start_chat_modal = None;
+            root.app_store.update(cx, |store, _| {
+                store.client = runner_core::protocol::DaemonClient::new(std::sync::Arc::new(
+                    PromptLaunchFixture {
+                        inner: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
+                        prompts: prompts.clone(),
+                        mode: std::sync::Arc::new(std::sync::Mutex::new(
+                            PromptFixtureMode::ErrorThenSucceed { failed_once: false },
+                        )),
+                    },
+                ));
+            });
+            root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+            let launcher = root.render_launcher(None, true, window, cx);
+            launcher.update(cx, |view, cx| {
+                view.runtimes = vec![agent()];
+                view.set_cwd_for_test("/tmp/demo-app", cx);
+                view.enable_sample_prompt(window, cx);
+                view.set_sample_prompt_for_test("Keep this edited prompt", cx);
+            });
+            page = Some(launcher.clone());
+            root.launch_from_launcher(
+                launcher,
+                LaunchRequest {
+                    key: Some(EntryKey::Agent("codex".into())),
+                    pane: None,
+                    scope: ProjectScope::Root,
+                    cwd: Some("/tmp/demo-app".into()),
+                    worktree: None,
+                    initial_prompt: None,
+                },
+                false,
+                window,
+                cx,
+            );
+        });
+        let launcher = page.unwrap();
+        harness.act(|_root, _window, cx| {
+            assert!(launcher.read(cx).error.is_some());
+            assert!(prompts.lock().unwrap().is_empty());
+            assert_eq!(
+                launcher.read(cx).sample_prompt_text_for_test(cx).as_deref(),
+                Some("Keep this edited prompt")
+            );
+        });
+        harness.act(|root, window, cx| {
+            root.launch_from_launcher(
+                launcher.clone(),
+                LaunchRequest {
+                    key: Some(EntryKey::Agent("codex".into())),
+                    pane: None,
+                    scope: ProjectScope::Root,
+                    cwd: Some("/tmp/demo-app".into()),
+                    worktree: None,
+                    initial_prompt: None,
+                },
+                false,
+                window,
+                cx,
+            );
+        });
+        harness.act(|_root, _window, cx| {
+            assert_eq!(
+                *prompts.lock().unwrap(),
+                vec![Some("Keep this edited prompt".to_owned())]
+            );
+            assert_eq!(launcher.read(cx).sample_prompt_text_for_test(cx), None);
+        });
+    }
+
+    // 2. Both early UI version-gating and backend version_gate retain the edited sample prompt
+    // across UpdateRetry and deliver it once after the update succeeds.
+    for (below_minimum, initial_mode, edited_prompt) in [
+        (
+            true,
+            PromptFixtureMode::Succeed,
+            "Delivered after UI update gate",
+        ),
+        (
+            false,
+            PromptFixtureMode::GateThenSucceed { gated_once: false },
+            "Delivered after daemon version gate",
+        ),
+    ] {
+        let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+        let prompts = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut page = None;
+        harness.act(|root, window, cx| {
+            root.start_chat_modal = None;
+            root.app_store.update(cx, |store, _| {
+                store.client = runner_core::protocol::DaemonClient::new(std::sync::Arc::new(
+                    PromptLaunchFixture {
+                        inner: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
+                        prompts: prompts.clone(),
+                        mode: std::sync::Arc::new(std::sync::Mutex::new(initial_mode)),
+                    },
+                ));
+            });
+            root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+            let launcher = root.render_launcher(None, true, window, cx);
+            launcher.update(cx, |view, cx| {
+                let mut runtime = agent();
+                runtime.below_minimum = below_minimum;
+                if below_minimum {
+                    runtime.installed_version = Some("0.147.0".into());
+                    runtime.min_version = Some("0.149.0".into());
+                }
+                view.runtimes = vec![runtime];
+                view.set_cwd_for_test("/tmp/demo-app", cx);
+                view.enable_sample_prompt(window, cx);
+                view.set_sample_prompt_for_test(edited_prompt, cx);
+            });
+            page = Some(launcher.clone());
+            root.launch_from_launcher(
+                launcher,
+                LaunchRequest {
+                    key: Some(EntryKey::Agent("codex".into())),
+                    pane: None,
+                    scope: ProjectScope::Root,
+                    cwd: Some("/tmp/demo-app".into()),
+                    worktree: None,
+                    initial_prompt: None,
+                },
+                false,
+                window,
+                cx,
+            );
+        });
+        let launcher = page.unwrap();
+        if !below_minimum {
+            let bounds = harness
+                .bounds("LAUNCHER_UPDATE_ACTION")
+                .expect("backend version gate renders Update action");
+            harness
+                .visual
+                .simulate_click(bounds.center(), gpui::Modifiers::default());
+            harness.visual.run_until_parked();
+        }
+        harness.act(|root, window, cx| {
+            let retry = launcher.read(cx).update_retry.as_ref().unwrap();
+            assert!(retry.requested);
+            assert!(matches!(
+                &retry.action,
+                UpdateAction::Chat(LaunchRequest {
+                    initial_prompt: Some(saved),
+                    ..
+                }) if saved == edited_prompt
+            ));
+            assert_eq!(
+                launcher.read(cx).sample_prompt_text_for_test(cx).as_deref(),
+                Some(edited_prompt)
+            );
+            assert!(prompts.lock().unwrap().is_empty());
+            root.apply_agent_tasks(
+                vec![RuntimeUpdateTask {
+                    id: "prompt-gate-update".into(),
+                    runtime: Runtime::Codex,
+                    kind: RuntimeTaskKind::Update,
+                    state: RuntimeUpdateState::Succeeded,
+                    from_version: Some("0.147.0".into()),
+                    to_version: Some("0.167.0".into()),
+                    installed_version: Some("0.167.0".into()),
+                    step: "Done".into(),
+                    message: None,
+                    exit_code: Some(0),
+                    running_sessions: 0,
+                }],
+                window,
+                cx,
+            );
+        });
+        harness.act(|_root, _window, cx| {
+            assert_eq!(
+                *prompts.lock().unwrap(),
+                vec![Some(edited_prompt.to_owned())]
+            );
+            assert_eq!(launcher.read(cx).sample_prompt_text_for_test(cx), None);
+        });
+    }
+}
+
+fn init_launcher_git_repo(dir: &std::path::Path) {
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&["config", "core.autocrlf", "false"]);
+    std::fs::create_dir_all(dir.join("apps/web")).unwrap();
+    std::fs::write(dir.join("apps/web/index.ts"), "export const x = 1;\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "init"]);
+}
+
+#[test]
+fn launcher_checkout_control_visibility_folder_coupling_and_subfolder_switch() {
+    let tmp = tempfile::Builder::new()
+        .prefix("1213-m2-launcher-checkout-")
+        .tempdir()
+        .unwrap();
+    let repo = tmp.path().join("repo");
+    let plain = tmp.path().join("plain");
+    let wt_existing = tmp.path().join("wt-existing");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&plain).unwrap();
+    init_launcher_git_repo(&repo);
+    let add = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "worktree",
+            "add",
+            "-b",
+            "feat/existing",
+            wt_existing.to_str().unwrap(),
+            "main",
+        ])
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap();
+    assert!(add.status.success());
+
+    let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut page = None;
+    let plain_str = plain.to_string_lossy().into_owned();
+    let repo_sub_str = repo.join("apps/web").to_string_lossy().into_owned();
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |view, cx| view.set_cwd_for_test(&plain_str, cx));
+        page = Some(launcher);
+    });
+    let launcher = page.unwrap();
+    // Plain folder: no Checkout control.
+    assert!(harness.bounds("LAUNCHER_CHECKOUT").is_none());
+
+    // Git repo subfolder: Checkout control appears once `runnerd` answers.
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| view.set_cwd_for_test(&repo_sub_str, cx));
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| launcher.read(cx).has_checkout())
+                && h.bounds("LAUNCHER_CHECKOUT").is_some()
+        },
+        "launcher checkout control for git repo",
+    );
+
+    // Clicking Checkout opens menu listing checkouts + New worktree….
+    let btn = harness.bounds("LAUNCHER_CHECKOUT").unwrap();
+    harness
+        .visual
+        .simulate_click(btn.center(), gpui::Modifiers::default());
+    harness.wait(
+        |h| {
+            h.bounds("LAUNCHER_CHECKOUT_PICKER").is_some()
+                && h.bounds("LAUNCHER_CHECKOUT_NEW_WORKTREE").is_some()
+                && h.bounds("LAUNCHER_CHECKOUT_PICKER_ITEM 1 feat/existing")
+                    .is_some()
+        },
+        "checkout picker items",
+    );
+
+    // Selecting `feat/existing` rewrites `cwd` preserving `apps/web`.
+    let existing_item = harness
+        .bounds("LAUNCHER_CHECKOUT_PICKER_ITEM 1 feat/existing")
+        .unwrap();
+    harness
+        .visual
+        .simulate_click(existing_item.center(), gpui::Modifiers::default());
+    harness.wait(
+        |h| {
+            let expected =
+                runner_core::app_paths::normalize_checkout_path(&wt_existing.join("apps/web"));
+            h.read_root(|_, cx| {
+                let cwd = launcher.read(cx).cwd.read(cx).text().to_owned();
+                runner_core::app_paths::normalize_checkout_path(std::path::Path::new(&cwd))
+                    == expected
+            })
+        },
+        "cwd rewritten to selected checkout subfolder",
+    );
+
+    // Switching back to plain folder hides Checkout control.
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| view.set_cwd_for_test(&plain_str, cx));
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| !launcher.read(cx).has_checkout())
+                && h.bounds("LAUNCHER_CHECKOUT").is_none()
+        },
+        "checkout control hidden for plain folder",
+    );
+}
+
+#[test]
+fn launcher_new_worktree_form_validation_hint_states_and_launch_requests() {
+    use runner_core::protocol::worktree::{WorktreeNameCheck, WorktreeSpec};
+    use runner_core::protocol::{ClientError, ClientResult, Request, Response, SpawnedSession};
+    use std::sync::{Arc, Mutex};
+
+    const WORKTREE_ERROR: &str = "git worktree add failed in test";
+
+    struct CaptureStartTransport {
+        inner: runner_daemon::daemon::InProcessTransport,
+        chat_worktrees: Arc<Mutex<Vec<Option<WorktreeSpec>>>>,
+        shell_worktrees: Arc<Mutex<Vec<Option<WorktreeSpec>>>>,
+        mission_worktrees: Arc<Mutex<Vec<Option<WorktreeSpec>>>>,
+    }
+    impl runner_core::protocol::Transport for CaptureStartTransport {
+        fn call(&self, request: Request) -> ClientResult<Response> {
+            match &request {
+                Request::runtime_catalog {} => {
+                    let mut runtime = RuntimeCatalogEntry::for_runtime(Runtime::Codex).unwrap();
+                    runtime.available = true;
+                    return Ok(Response::runtime_catalog(Ok(vec![runtime])));
+                }
+                Request::session_start_chat { args } => {
+                    self.chat_worktrees
+                        .lock()
+                        .unwrap()
+                        .push(args.worktree.clone());
+                    return Ok(Response::session_start_chat(Err(ClientError::msg(
+                        WORKTREE_ERROR,
+                    ))));
+                }
+                Request::session_start_shell_in { worktree, .. } => {
+                    self.shell_worktrees.lock().unwrap().push(worktree.clone());
+                    return Ok(Response::session_start_shell_in(Ok(SpawnedSession {
+                        id: "sh1".into(),
+                        mission_id: None,
+                        role_id: None,
+                        handle: "sh1".into(),
+                        pid: None,
+                    })));
+                }
+                Request::mission_start_impl_with_size { input, .. } => {
+                    self.mission_worktrees
+                        .lock()
+                        .unwrap()
+                        .push(input.worktree.clone());
+                    return Ok(Response::mission_start_impl_with_size(Err(
+                        ClientError::msg("mission worktree add failed in test"),
+                    )));
+                }
+                _ => {}
+            }
+            self.inner.call(request)
+        }
+
+        fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+            self.inner.subscribe()
+        }
+    }
+
+    let tmp = tempfile::Builder::new()
+        .prefix("1213-m2-launcher-newwt-")
+        .tempdir()
+        .unwrap();
+    let repo = tmp.path().join("repo");
+    let wt_checked = tmp.path().join("wt-checked");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_launcher_git_repo(&repo);
+    for args in [
+        vec!["branch", "feat/existing", "main"],
+        vec![
+            "worktree",
+            "add",
+            "-b",
+            "feat/checked-out",
+            wt_checked.to_str().unwrap(),
+            "main",
+        ],
+    ] {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(&args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+
+    let chat_worktrees = Arc::new(Mutex::new(Vec::new()));
+    let shell_worktrees = Arc::new(Mutex::new(Vec::new()));
+    let mission_worktrees = Arc::new(Mutex::new(Vec::new()));
+    let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut page = None;
+    let repo_str = repo.to_string_lossy().into_owned();
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.app_store.update(cx, |store, _| {
+            store.client =
+                runner_core::protocol::DaemonClient::new(Arc::new(CaptureStartTransport {
+                    inner: runner_daemon::daemon::InProcessTransport(store.test_core.clone()),
+                    chat_worktrees: chat_worktrees.clone(),
+                    shell_worktrees: shell_worktrees.clone(),
+                    mission_worktrees: mission_worktrees.clone(),
+                }));
+        });
+        root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |view, cx| view.set_cwd_for_test(&repo_str, cx));
+        page = Some(launcher);
+    });
+    let launcher = page.unwrap();
+    harness.wait(
+        |h| h.bounds("LAUNCHER_CHECKOUT").is_some(),
+        "checkout button visible",
+    );
+
+    let btn = harness.bounds("LAUNCHER_CHECKOUT").unwrap();
+    harness
+        .visual
+        .simulate_click(btn.center(), gpui::Modifiers::default());
+    harness.wait(
+        |h| h.bounds("LAUNCHER_CHECKOUT_NEW_WORKTREE").is_some(),
+        "New worktree menu item visible",
+    );
+    let new_wt_btn = harness.bounds("LAUNCHER_CHECKOUT_NEW_WORKTREE").unwrap();
+    harness
+        .visual
+        .simulate_click(new_wt_btn.center(), gpui::Modifiers::default());
+    harness.wait(
+        |h| {
+            h.bounds("LAUNCHER_NEW_WORKTREE").is_some()
+                && h.read_root(|_, cx| {
+                    launcher
+                        .read(cx)
+                        .new_worktree_base_label_for_test()
+                        .is_some()
+                })
+        },
+        "New worktree form and base default resolved",
+    );
+
+    // Empty branch field: start list blocked, Enter does nothing.
+    harness.visual.simulate_keystrokes("enter");
+    harness.visual.run_until_parked();
+    assert!(chat_worktrees.lock().unwrap().is_empty());
+
+    // Live check -> NewBranch
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| {
+            view.set_new_worktree_branch_for_test("feat/new-one", cx);
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                matches!(
+                    launcher.read(cx).new_worktree_check_state(),
+                    Some(WorktreeNameCheck::NewBranch { .. })
+                )
+            })
+        },
+        "NewBranch check state",
+    );
+
+    // Live check -> ExistingBranch
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| {
+            view.set_new_worktree_branch_for_test("feat/existing", cx);
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                matches!(
+                    launcher.read(cx).new_worktree_check_state(),
+                    Some(WorktreeNameCheck::ExistingBranch { .. })
+                )
+            })
+        },
+        "ExistingBranch check state",
+    );
+
+    // Live check -> AlreadyCheckedOut
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| {
+            view.set_new_worktree_branch_for_test("feat/checked-out", cx);
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                matches!(
+                    launcher.read(cx).new_worktree_check_state(),
+                    Some(WorktreeNameCheck::AlreadyCheckedOut { .. })
+                )
+            })
+        },
+        "AlreadyCheckedOut check state",
+    );
+
+    // Live check -> Invalid blocks start
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| {
+            view.set_new_worktree_branch_for_test("bad branch name..", cx);
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                matches!(
+                    launcher.read(cx).new_worktree_check_state(),
+                    Some(WorktreeNameCheck::Invalid { .. })
+                )
+            })
+        },
+        "Invalid check state",
+    );
+    let row0 = harness.bounds("LAUNCHER_ROW:0").unwrap();
+    harness
+        .visual
+        .simulate_click(row0.center(), gpui::Modifiers::default());
+    harness.visual.run_until_parked();
+    assert!(chat_worktrees.lock().unwrap().is_empty());
+
+    // Valid new branch -> click start row passes WorktreeSpec and failed create stays open with error.
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| {
+            view.set_new_worktree_branch_for_test("feat/deliver-1", cx);
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                matches!(
+                    launcher.read(cx).new_worktree_check_state(),
+                    Some(WorktreeNameCheck::NewBranch { .. })
+                )
+            })
+        },
+        "valid NewBranch check before launch",
+    );
+    let row0 = harness.bounds("LAUNCHER_ROW:0").unwrap();
+    harness
+        .visual
+        .simulate_click(row0.center(), gpui::Modifiers::default());
+    harness.wait(
+        |h| {
+            !chat_worktrees.lock().unwrap().is_empty()
+                && h.read_root(|_, cx| launcher.read(cx).error.as_deref() == Some(WORKTREE_ERROR))
+                && h.bounds("LAUNCHER_NEW_WORKTREE").is_some()
+        },
+        "chat launch attempted with worktree and failure shown on launcher",
+    );
+    assert_eq!(
+        chat_worktrees.lock().unwrap().as_slice(),
+        &[Some(WorktreeSpec {
+            branch: "feat/deliver-1".into(),
+            base: Some("main".into()),
+        })]
+    );
+
+    // Changing directory discards New worktree form.
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| view.set_cwd_for_test(&repo_str, cx));
+    });
+    harness.wait(
+        |h| h.read_root(|_, cx| !launcher.read(cx).new_worktree_is_open()),
+        "changing directory leaves New worktree mode",
+    );
+}
+
+#[test]
+fn new_worktree_cross_form_generation_drops_stale_check_and_tracks_default_base() {
+    use runner_core::protocol::worktree::{WorktreeNameCheck, WorktreeSpec};
+    use runner_core::protocol::{ClientResult, Request, Response};
+
+    struct StaleInvalidOnCommand {
+        inner: runner_daemon::daemon::InProcessTransport,
+        force_invalid: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl runner_core::protocol::Transport for StaleInvalidOnCommand {
+        fn call(&self, request: Request) -> ClientResult<Response> {
+            if let Request::worktree_check { ref branch, .. } = request
+                && branch == "feat/delayed"
+                && self
+                    .force_invalid
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Ok(Response::worktree_check(Ok(WorktreeNameCheck::Invalid {
+                    reason: "stale check result".into(),
+                })));
+            }
+            self.inner.call(request)
+        }
+        fn subscribe(&self) -> Box<dyn runner_core::protocol::EventSubscription> {
+            self.inner.subscribe()
+        }
+    }
+
+    let temp = tempfile::Builder::new()
+        .prefix("1213-m2-r4-r5-")
+        .tempdir()
+        .unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "init\n").unwrap();
+    run_git(&repo, &["add", "-A"]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+    run_git(&repo, &["branch", "release"]);
+    let repo_str = repo.to_string_lossy().into_owned();
+    let force_invalid = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut page = None;
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        let core = root.app_store.read(cx).test_core.clone();
+        root.app_store.update(cx, |store, _| {
+            store.client =
+                runner_core::protocol::DaemonClient::new(Arc::new(StaleInvalidOnCommand {
+                    inner: runner_daemon::daemon::InProcessTransport(core),
+                    force_invalid: force_invalid.clone(),
+                }));
+        });
+        root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |view, cx| view.set_cwd_for_test(&repo_str, cx));
+        page = Some(launcher);
+    });
+    let launcher = page.unwrap();
+    harness.wait(
+        |h| h.read_root(|_, cx| launcher.read(cx).has_checkout()),
+        "repo checkout loaded",
+    );
+
+    // 1. R4: open form 1, wait for real worktree_default_base ("main"), then suspend form 1's
+    // Invalid worktree_check reply right before applying.
+    let mut check_gate_1 = None;
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| view.enter_new_worktree(window, cx));
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                launcher.read(cx).new_worktree_default_base_for_test() == Some("main")
+            })
+        },
+        "form 1 worktree_default_base completed on main",
+    );
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| {
+            check_gate_1 = Some(view.stage_worktree_check_gate_for_test());
+            force_invalid.store(true, std::sync::atomic::Ordering::SeqCst);
+            view.set_new_worktree_branch_for_test("feat/delayed", cx);
+        });
+    });
+    let check_gate_1 = check_gate_1.unwrap();
+    harness.wait(
+        |_| check_gate_1.is_entered(),
+        "form 1 worktree_check entered apply gate",
+    );
+
+    // Exit form 1 while its Invalid reply is still parked.
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| view.exit_new_worktree(window, cx));
+    });
+
+    // 2. R5: open form 2 on "main", switch the repo's default to "release" while the SAME form 2
+    // stays open, then type "feat/delayed" -> default_base and worktree_spec both update to "release".
+    let mut default_gate_2 = None;
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| {
+            default_gate_2 = Some(view.stage_default_base_gate_for_test());
+            view.enter_new_worktree(window, cx);
+        });
+    });
+    let default_gate_2 = default_gate_2.unwrap();
+    harness.wait(
+        |_| default_gate_2.is_entered(),
+        "form 2 default_base entered gate",
+    );
+    let default_applied_2 = default_gate_2.release();
+    harness.wait(
+        |_| default_applied_2.is_applied(),
+        "form 2 default_base applied main",
+    );
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                launcher.read(cx).new_worktree_default_base_for_test() == Some("main")
+            })
+        },
+        "form 2 initial default_base recorded main",
+    );
+
+    // Change repo default while the SAME form 2 stays open.
+    run_git(&repo, &["switch", "-q", "release"]);
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| {
+            view.set_new_worktree_branch_for_test("feat/delayed", cx)
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                let view = launcher.read(cx);
+                view.new_worktree_default_base_for_test() == Some("release")
+                    && matches!(
+                        view.new_worktree_check_state(),
+                        Some(WorktreeNameCheck::NewBranch { base, .. }) if base == "release"
+                    )
+            })
+        },
+        "same form picked up switched default base release",
+    );
+
+    // 3. Release form 1's delayed Invalid callback and wait until it completes against ChatLauncher.
+    let applied_1 = check_gate_1.release();
+    harness.wait(
+        |_| applied_1.is_applied(),
+        "stale form 1 callback completed and dropped",
+    );
+    harness.act(|_, _, cx| {
+        let view = launcher.read(cx);
+        assert!(view.new_worktree_allows_start());
+        assert_eq!(view.new_worktree_default_base_for_test(), Some("release"));
+        assert_eq!(
+            view.new_worktree_base_label_for_test().as_deref(),
+            Some("release")
+        );
+        assert_eq!(
+            view.new_worktree_check_state().map(
+                |c| matches!(c, WorktreeNameCheck::NewBranch { base, .. } if base == "release")
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            view.worktree_spec(),
+            Some(WorktreeSpec {
+                branch: "feat/delayed".into(),
+                base: Some("release".into()),
+            })
+        );
+    });
+}
+
+#[test]
+fn launcher_pickers_drop_stale_replies_across_picker_and_repo_switches() {
+    let temp = tempfile::Builder::new()
+        .prefix("1213-m2-r9-")
+        .tempdir()
+        .unwrap();
+    let run_git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let setup_repo = |name: &str, branch: &str, extra_branch: &str| {
+        let dir = temp.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        run_git(&dir, &["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("README.md"), format!("{name}\n")).unwrap();
+        run_git(&dir, &["add", "-A"]);
+        run_git(&dir, &["commit", "-q", "-m", "init"]);
+        run_git(&dir, &["branch", extra_branch]);
+        let wt = dir.join(".worktrees").join(branch.replace('/', "-"));
+        run_git(
+            &dir,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                branch,
+                wt.to_str().unwrap(),
+                "main",
+            ],
+        );
+        dir.to_string_lossy().into_owned()
+    };
+
+    let repo_a = setup_repo("repo-a", "feat/wt-a", "branch-a");
+    let repo_b = setup_repo("repo-b", "feat/wt-b", "branch-b");
+
+    let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut page = None;
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.open_launcher_page(ProjectScope::Root, Step::Start, false, window, cx);
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |view, cx| view.set_cwd_for_test(&repo_a, cx));
+        page = Some(launcher);
+    });
+    let launcher = page.unwrap();
+    harness.wait(
+        |h| h.read_root(|_, cx| launcher.read(cx).has_checkout()),
+        "repo-a checkout loaded",
+    );
+
+    // 1. Checkout picker: suspend repo-a's files_worktrees reply, switch to repo-b and open Checkout,
+    // wait for feat/wt-b, then release repo-a's callback and confirm feat/wt-a does not clobber repo-b.
+    let mut gate_ckpt_a = None;
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| {
+            gate_ckpt_a = Some(view.stage_checkout_picker_gate_for_test());
+            view.toggle_checkout_picker(window, cx);
+        });
+    });
+    let gate_ckpt_a = gate_ckpt_a.unwrap();
+    harness.wait(
+        |_| gate_ckpt_a.is_entered(),
+        "repo-a checkout picker entered apply gate",
+    );
+
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| {
+            view.toggle_checkout_picker(window, cx);
+            view.set_cwd_for_test(&repo_b, cx);
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                matches!(
+                    launcher.read(cx).checkout,
+                    Some(WorktreeCheckout::Git { ref top, .. })
+                        if runner_core::app_paths::same_checkout_path(
+                            top,
+                            std::path::Path::new(&repo_b),
+                        )
+                )
+            })
+        },
+        "switched to repo-b checkout",
+    );
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| view.toggle_checkout_picker(window, cx));
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                launcher
+                    .read(cx)
+                    .checkout_picker_labels_for_test()
+                    .is_some_and(|items| items.iter().any(|b| b == "feat/wt-b"))
+            })
+        },
+        "repo-b checkout picker loaded feat/wt-b",
+    );
+
+    let applied_ckpt_a = gate_ckpt_a.release();
+    harness.wait(
+        |_| applied_ckpt_a.is_applied(),
+        "stale repo-a checkout picker callback completed and dropped",
+    );
+    harness.act(|_, _, cx| {
+        let items = launcher.read(cx).checkout_picker_labels_for_test().unwrap();
+        assert!(
+            items.iter().any(|b| b == "feat/wt-b"),
+            "missing feat/wt-b: {items:?}"
+        );
+        assert!(
+            !items.iter().any(|b| b == "feat/wt-a"),
+            "stale repo-a worktree clobbered repo-b picker: {items:?}"
+        );
+    });
+
+    // 2. Base picker: suspend repo-b's changes_branches reply, exit & switch to repo-a, reopen New worktree
+    // and Base picker on repo-a, then release repo-b's callback and confirm branch-b does not clobber repo-a.
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| {
+            view.toggle_checkout_picker(window, cx);
+            view.enter_new_worktree(window, cx);
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                launcher
+                    .read(cx)
+                    .new_worktree_default_base_for_test()
+                    .is_some()
+            })
+        },
+        "repo-b new worktree default base ready",
+    );
+    let mut gate_base_b = None;
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| {
+            gate_base_b = Some(view.stage_base_picker_gate_for_test());
+            view.toggle_base_picker_for_test(window, cx);
+        });
+    });
+    let gate_base_b = gate_base_b.unwrap();
+    harness.wait(
+        |_| gate_base_b.is_entered(),
+        "repo-b base picker entered apply gate",
+    );
+
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| {
+            view.exit_new_worktree(window, cx);
+            view.set_cwd_for_test(&repo_a, cx);
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                matches!(
+                    launcher.read(cx).checkout,
+                    Some(WorktreeCheckout::Git { ref top, .. })
+                        if runner_core::app_paths::same_checkout_path(
+                            top,
+                            std::path::Path::new(&repo_a),
+                        )
+                )
+            })
+        },
+        "switched back to repo-a checkout",
+    );
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| view.enter_new_worktree(window, cx));
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                launcher
+                    .read(cx)
+                    .new_worktree_default_base_for_test()
+                    .is_some()
+            })
+        },
+        "repo-a new worktree default base ready",
+    );
+    harness.act(|_, window, cx| {
+        launcher.update(cx, |view, cx| view.toggle_base_picker_for_test(window, cx));
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                launcher
+                    .read(cx)
+                    .base_picker_labels_for_test()
+                    .is_some_and(|items| items.iter().any(|l| l == "branch-a"))
+            })
+        },
+        "repo-a base picker loaded branch-a",
+    );
+
+    let applied_base_b = gate_base_b.release();
+    harness.wait(
+        |_| applied_base_b.is_applied(),
+        "stale repo-b base picker callback completed and dropped",
+    );
+    harness.act(|_, _, cx| {
+        let items = launcher.read(cx).base_picker_labels_for_test().unwrap();
+        assert!(
+            items.iter().any(|l| l == "branch-a"),
+            "missing branch-a: {items:?}"
+        );
+        assert!(
+            !items.iter().any(|l| l == "branch-b"),
+            "stale repo-b branch clobbered repo-a base picker: {items:?}"
+        );
+    });
+}
+
+#[test]
+fn choosing_no_project_returns_to_the_default_directory() {
+    let mut harness = modal_harness(1200., 1000., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let projects = project_fixture(&mut harness);
+    open_tab_in(&mut harness, Some(&projects[0].id));
+    harness.act(|root, window, cx| root.open_new_tab_modal(&NewTab, window, cx));
+    assert_eq!(page_directory(&mut harness), projects[0].cwd);
+    let default_directory =
+        harness.read_root(|root, cx| local_default_directory(root.settings(cx)).unwrap());
+    assert_ne!(default_directory, projects[0].cwd);
+    harness.act(|root, window, cx| {
+        let launcher = root.render_launcher(None, true, window, cx);
+        launcher.update(cx, |launcher, cx| {
+            let picker = launcher.project.select();
+            picker.update(cx, |select, cx| select.set_value(String::new(), cx));
+            launcher.choose_project("", cx);
+        });
+    });
+    assert_eq!(page_picker(&mut harness), (ProjectScope::Root, false));
+    assert_eq!(page_directory(&mut harness), default_directory);
+}
+
+#[test]
+fn choosing_a_project_clears_a_new_worktree_draft_when_the_folder_stays() {
+    use runner_core::protocol::worktree::WorktreeNameCheck;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("launcher-repick-")
+        .tempdir()
+        .unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_launcher_git_repo(&repo);
+    let repo_str = repo.to_string_lossy().into_owned();
+    let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut project_id = String::new();
+    harness.act(|root, _, cx| {
+        project_id = root
+            .core(cx)
+            .project_create_checked("Repo".into(), repo_str.clone())
+            .unwrap()
+            .id;
+        root.app_store.update(cx, |store, _| {
+            store.settings.default_working_dir = repo_str.clone();
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                root.app_store
+                    .read(cx)
+                    .projects
+                    .iter()
+                    .any(|project| project.id == project_id)
+            })
+        },
+        "project listed",
+    );
+    let mut page = None;
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.open_launcher_page(
+            ProjectScope::Project(project_id.clone()),
+            Step::Start,
+            false,
+            window,
+            cx,
+        );
+        page = Some(root.render_launcher(None, true, window, cx));
+    });
+    let launcher = page.unwrap();
+
+    // Re-picking the project, then No project whose default is the same
+    // folder: neither moves the folder, and both drop the draft.
+    for pick in [project_id.clone(), String::new()] {
+        harness.wait(
+            |h| {
+                h.read_root(|_, cx| {
+                    let view = launcher.read(cx);
+                    view.has_checkout() && view.cwd.read(cx).text() == repo_str
+                })
+            },
+            "launcher at the repository's main checkout",
+        );
+        harness.act(|_, window, cx| {
+            launcher.update(cx, |view, cx| view.enter_new_worktree(window, cx));
+        });
+        harness.wait(
+            |h| {
+                h.read_root(|_, cx| {
+                    launcher
+                        .read(cx)
+                        .new_worktree_base_label_for_test()
+                        .is_some()
+                })
+            },
+            "New worktree form with its default base",
+        );
+        harness.act(|_, _, cx| {
+            launcher.update(cx, |view, cx| {
+                view.set_new_worktree_branch_for_test("feat/draft", cx);
+            });
+        });
+        harness.wait(
+            |h| {
+                h.read_root(|_, cx| {
+                    matches!(
+                        launcher.read(cx).new_worktree_check_state(),
+                        Some(WorktreeNameCheck::NewBranch { .. })
+                    )
+                })
+            },
+            "draft branch checked",
+        );
+        harness.act(|_, _, cx| launcher.update(cx, |view, cx| view.choose_project(&pick, cx)));
+        harness.wait(
+            |h| {
+                h.read_root(|_, cx| {
+                    let view = launcher.read(cx);
+                    !view.new_worktree_is_open()
+                        && view.worktree_spec().is_none()
+                        && view.has_checkout()
+                        && view.cwd.read(cx).text() == repo_str
+                })
+            },
+            "the pick leaves New worktree mode in the same folder",
+        );
+    }
+}
+
+#[test]
+fn choosing_no_project_stays_no_project_when_the_default_is_a_linked_worktree() {
+    use runner_core::protocol::files::WorktreeKind;
+    use runner_core::protocol::worktree::WorktreeCheckout;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("launcher-no-project-wt-")
+        .tempdir()
+        .unwrap();
+    let repo = tmp.path().join("repo");
+    let outside = tmp.path().join("outside-wt");
+    std::fs::create_dir_all(&repo).unwrap();
+    init_launcher_git_repo(&repo);
+    let out = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args([
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat/outside",
+            outside.to_str().unwrap(),
+            "main",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let repo_str = repo.to_string_lossy().into_owned();
+    let outside_str = outside.to_string_lossy().into_owned();
+    let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+    let mut project_id = String::new();
+    harness.act(|root, _, cx| {
+        project_id = root
+            .core(cx)
+            .project_create_checked("Repo".into(), repo_str.clone())
+            .unwrap()
+            .id;
+        root.app_store.update(cx, |store, _| {
+            store.settings.default_working_dir = outside_str.clone();
+        });
+    });
+    harness.wait(
+        |h| {
+            h.read_root(|root, cx| {
+                root.app_store
+                    .read(cx)
+                    .projects
+                    .iter()
+                    .any(|project| project.id == project_id)
+            })
+        },
+        "project listed",
+    );
+    let mut page = None;
+    harness.act(|root, window, cx| {
+        root.start_chat_modal = None;
+        root.open_launcher_page(
+            ProjectScope::Project(project_id.clone()),
+            Step::Start,
+            false,
+            window,
+            cx,
+        );
+        page = Some(root.render_launcher(None, true, window, cx));
+    });
+    let launcher = page.unwrap();
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                let view = launcher.read(cx);
+                matches!(
+                    view.checkout,
+                    Some(WorktreeCheckout::Git {
+                        kind: WorktreeKind::Main,
+                        ..
+                    })
+                ) && view.cwd.read(cx).text() == repo_str
+            })
+        },
+        "launcher at the project's main checkout",
+    );
+
+    harness.act(|_, _, cx| {
+        launcher.update(cx, |view, cx| {
+            let picker = view.project.select();
+            picker.update(cx, |select, cx| select.set_value(String::new(), cx));
+            view.choose_project("", cx);
+        });
+    });
+    // The linked worktree's checkout arrives with its main checkout, the
+    // project's folder; No project must survive it.
+    harness.wait(
+        |h| {
+            h.read_root(|_, cx| {
+                let view = launcher.read(cx);
+                matches!(
+                    view.checkout,
+                    Some(WorktreeCheckout::Git {
+                        kind: WorktreeKind::Linked,
+                        ..
+                    })
+                ) && view.project.scope() == ProjectScope::Root
+                    && view.project.select().read(cx).value().is_empty()
+                    && view.cwd.read(cx).text() == outside_str
+            })
+        },
+        "No project kept after the linked worktree's checkout is applied",
+    );
 }

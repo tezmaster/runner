@@ -45,29 +45,37 @@ impl SessionRuntime for InertRuntime {
     }
 }
 
-pub(crate) fn test_core_in(app_data_dir: PathBuf) -> AppCore {
-    let runtime_shell_env = Arc::new(std::sync::RwLock::new(LoginShellEnv::default()));
+pub(crate) fn test_core_in_with_runtime(
+    app_data_dir: PathBuf,
+    runtime: Arc<dyn SessionRuntime>,
+) -> AppCore {
+    let runtime_shell_env = Arc::new(std::sync::RwLock::new(isolated_shell_env(None)));
     let runtime_discovery = Arc::new(std::sync::RwLock::new(
         crate::shell_path::DiscoveryState::startup(None, None),
     ));
     let events = EventChannel::new();
+    let sessions = SessionManager::new(
+        Arc::clone(&runtime_shell_env),
+        Arc::clone(&runtime_discovery),
+        runtime,
+    );
+    sessions.set_runtime_events(events.clone());
     AppCore {
         remote: Default::default(),
         db: Arc::new(db::open_in_memory().unwrap()),
         app_data_dir,
-        sessions: SessionManager::new(
-            Arc::clone(&runtime_shell_env),
-            Arc::clone(&runtime_discovery),
-            Arc::new(InertRuntime),
-        ),
+        sessions,
         files: Arc::new(crate::files::FilesService::new(
-            Arc::clone(&runtime_shell_env),
+            Arc::new(std::sync::RwLock::new(LoginShellEnv::default())),
             events.clone(),
         )),
         runtime_shell_env,
         runtime_discovery,
         usage: Arc::new(crate::usage::UsageService::default()),
-        claude_accounts: Arc::new(crate::claude_accounts::AccountService::without_authentication()),
+        telemetry: Arc::new(crate::telemetry::TelemetryService::without_network()),
+        claude_accounts: Arc::new(
+            crate::runtimes::claude_code::accounts::AccountService::without_authentication(),
+        ),
         buses: BusRegistry::new(),
         routers: RouterRegistry::new(),
         mission_roster_locks: Default::default(),
@@ -80,8 +88,41 @@ pub(crate) fn test_core_in(app_data_dir: PathBuf) -> AppCore {
     }
 }
 
+pub(crate) fn test_core_in(app_data_dir: PathBuf) -> AppCore {
+    test_core_in_with_runtime(app_data_dir, Arc::new(InertRuntime))
+}
+
+pub(crate) fn test_core_with_runtime(runtime: Arc<dyn SessionRuntime>) -> AppCore {
+    test_core_in_with_runtime(PathBuf::new(), runtime)
+}
+
 pub(crate) fn test_core() -> AppCore {
     test_core_in(PathBuf::new())
+}
+
+pub(crate) fn isolate_shell_env(env: &mut LoginShellEnv) {
+    env.vars.insert(
+        crate::runtime_status::TEST_ISOLATE_PATH_ENV.into(),
+        "1".into(),
+    );
+}
+
+pub(crate) fn isolated_shell_env(path: Option<&std::path::Path>) -> LoginShellEnv {
+    let mut env = LoginShellEnv {
+        path: path.map(|path| path.display().to_string()),
+        vars: Default::default(),
+    };
+    isolate_shell_env(&mut env);
+    env
+}
+
+pub(crate) fn isolate_runtime_path(core: &AppCore, path: Option<&std::path::Path>) {
+    {
+        let mut env = core.runtime_shell_env.write().unwrap();
+        env.path = path.map(|path| path.display().to_string());
+        isolate_shell_env(&mut env);
+    }
+    core.runtime_discovery.write().unwrap().checking = false;
 }
 
 pub(crate) fn insert_test_role(

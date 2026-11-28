@@ -37,11 +37,53 @@ pub use runner_core::protocol::runtime::RuntimeStatusResponse;
 
 pub use runner_core::protocol::runtime::OverrideValidationError;
 
+pub fn withholds_below_minimum(runtime: &crate::runtimes::RuntimeCatalog) -> bool {
+    runner_core::protocol::runtime_metadata::withhold_below_version(runtime.name).is_some()
+}
+
+pub fn is_withheld_version(
+    runtime: &crate::runtimes::RuntimeCatalog,
+    installed: Option<&str>,
+) -> bool {
+    let Some(limit) = runner_core::protocol::runtime_metadata::withhold_below_version(runtime.name)
+    else {
+        return false;
+    };
+    versions::below_minimum(installed, Some(limit))
+}
+
+pub(crate) fn unsupported_version_message(
+    runtime: &crate::runtimes::RuntimeCatalog,
+    installed: &str,
+) -> String {
+    let detected = if runtime.name == Runtime::OpenCode {
+        "OpenCode"
+    } else {
+        runtime.display_name
+    };
+    let minimum = runtime.min_version.unwrap_or_default();
+    format!(
+        "{detected} {installed} was found. Runner only supports {} ({minimum} or newer).",
+        runtime.display_name
+    )
+}
+
 pub fn status_list(
     pool: &DbPool,
     shell_env: &SharedShellEnv,
     discovery: &SharedDiscoveryState,
 ) -> Result<RuntimeStatusResponse> {
+    status_list_with_events(pool, shell_env, discovery, None)
+}
+
+pub(crate) fn status_list_with_events(
+    pool: &DbPool,
+    shell_env: &SharedShellEnv,
+    discovery: &SharedDiscoveryState,
+    events: Option<&crate::events::EventChannel>,
+) -> Result<RuntimeStatusResponse> {
+    let shell_env_arc = shell_env;
+    let discovery_arc = discovery;
     let shell_env = shell_env
         .read()
         .map_err(|_| Error::msg("runtime shell environment lock poisoned"))?
@@ -50,10 +92,12 @@ pub fn status_list(
         .read()
         .map_err(|_| Error::msg("runtime discovery lock poisoned"))?
         .clone();
-    let config_env = crate::claude_accounts::sharing::config_env(pool, shell_env.vars.clone());
+    let config_env =
+        crate::runtimes::claude_code::accounts::sharing::config_env(pool, shell_env.vars.clone());
     let overrides = db::runtime_overrides(pool)?;
     let launch_options = db::runtime_launch_options(pool)?;
     let path = direct_chat_path(&shell_env);
+    let npm_available = find_executable("npm", &path).is_some();
     let home = runner_core::app_paths::home_dir();
     let result = discovery.result.as_ref();
     let failed = result.is_some_and(|result| !result.outcome.is_success());
@@ -71,30 +115,69 @@ pub fn status_list(
             let detected_path =
                 find_executable(runtime.command, &path).map(|path| path.display().to_string());
             let override_path = overrides.get(runtime.name.key()).cloned();
-            let invalid_reason = override_path
+            let mut invalid_reason = override_path
                 .as_deref()
                 .and_then(|path| validate_executable_path(Path::new(path)).err())
                 .map(|error| error.message);
-            let valid_override = override_path
+            let mut valid_override = override_path
                 .as_deref()
                 .filter(|_| invalid_reason.is_none())
                 .map(str::to_string);
-            let (effective_command, effective_source) = if let Some(path) = valid_override {
-                (Some(path), Some(RuntimeCommandSource::Override))
-            } else if let Some(path) = detected_path.clone() {
-                (Some(path), Some(RuntimeCommandSource::Detected))
-            } else if discovery.checking {
-                (
-                    Some(runtime.command.to_string()),
-                    Some(RuntimeCommandSource::Catalog),
-                )
-            } else {
-                (None, None)
-            };
+            let mut override_version = None;
+            let mut override_below_minimum = false;
+            if let Some(path) = valid_override.as_deref() {
+                override_version = match discovery.versions.probed(runtime.name, path) {
+                    Some(version) => version.map(str::to_owned),
+                    None if withholds_below_minimum(runtime) => versions::ensure_probed(
+                        runtime.name,
+                        path,
+                        shell_env_arc,
+                        discovery_arc,
+                        events,
+                    ),
+                    None => None,
+                };
+                if is_withheld_version(runtime, override_version.as_deref()) {
+                    invalid_reason = Some(unsupported_version_message(
+                        runtime,
+                        override_version.as_deref().unwrap(),
+                    ));
+                    valid_override = None;
+                    override_below_minimum = true;
+                }
+            }
+            let detected_version = override_path
+                .is_none()
+                .then(|| {
+                    detected_path
+                        .as_deref()
+                        .and_then(|command| discovery.versions.installed(runtime.name, command))
+                        .map(str::to_owned)
+                })
+                .flatten();
+            let detected_below_minimum = override_path.is_none()
+                && is_withheld_version(runtime, detected_version.as_deref());
+            let (effective_command, effective_source) =
+                if override_below_minimum || detected_below_minimum {
+                    (None, None)
+                } else if let Some(path) = valid_override {
+                    (Some(path), Some(RuntimeCommandSource::Override))
+                } else if let Some(path) = detected_path.clone() {
+                    (Some(path), Some(RuntimeCommandSource::Detected))
+                } else if discovery.checking {
+                    (
+                        Some(runtime.command.to_string()),
+                        Some(RuntimeCommandSource::Catalog),
+                    )
+                } else {
+                    (None, None)
+                };
             let state = if invalid_reason.is_some() {
                 RuntimeRowState::InvalidOverride
             } else if override_path.is_some() {
                 RuntimeRowState::Override
+            } else if detected_below_minimum {
+                RuntimeRowState::NotFound
             } else if discovery.checking {
                 RuntimeRowState::Checking
             } else if failed {
@@ -104,11 +187,21 @@ pub fn status_list(
             } else {
                 RuntimeRowState::NotFound
             };
-            let installed_version = effective_command
-                .as_deref()
-                .filter(|_| effective_source != Some(RuntimeCommandSource::Catalog))
-                .and_then(|command| discovery.versions.installed(runtime.name, command))
-                .map(str::to_owned);
+            let installed_version = if override_below_minimum {
+                override_version
+            } else if detected_below_minimum {
+                detected_version
+            } else {
+                effective_command
+                    .as_deref()
+                    .filter(|_| effective_source != Some(RuntimeCommandSource::Catalog))
+                    .and_then(|command| {
+                        override_version
+                            .as_deref()
+                            .or_else(|| discovery.versions.installed(runtime.name, command))
+                    })
+                    .map(str::to_owned)
+            };
             let available_version = versions::updatable(runtime.name)
                 .then(|| {
                     discovery
@@ -140,11 +233,13 @@ pub fn status_list(
                 min_version: runtime.min_version.map(str::to_owned),
                 installed_version,
                 available_version,
+                sign_in: runner_core::protocol::RuntimeSignInStatus::Unknown,
             }
         })
         .collect();
 
     Ok(RuntimeStatusResponse {
+        npm_available,
         shell: ShellDiscoveryStatus {
             shell: result
                 .and_then(|result| result.shell.clone())
@@ -160,7 +255,7 @@ pub fn status_list(
     })
 }
 
-pub fn effective_runtime_command(
+pub(crate) fn candidate_runtime_command(
     runtime: Runtime,
     pool: &DbPool,
     shell_env: &SharedShellEnv,
@@ -174,13 +269,43 @@ pub fn effective_runtime_command(
     let checking = discovery
         .read()
         .map_err(|_| Error::msg("runtime discovery lock poisoned"))?
-        .clone();
-    effective_runtime_command_on_path(
-        runtime,
-        &overrides,
-        &direct_chat_path(&shell_env),
-        checking.checking,
-    )
+        .checking;
+    effective_runtime_command_on_path(runtime, &overrides, &direct_chat_path(&shell_env), checking)
+}
+
+pub fn effective_runtime_command(
+    runtime: Runtime,
+    pool: &DbPool,
+    shell_env: &SharedShellEnv,
+    discovery: &SharedDiscoveryState,
+) -> Result<EffectiveRuntimeCommand> {
+    effective_runtime_command_with_events(runtime, pool, shell_env, discovery, None)
+}
+
+pub(crate) fn effective_runtime_command_with_events(
+    runtime: Runtime,
+    pool: &DbPool,
+    shell_env: &SharedShellEnv,
+    discovery: &SharedDiscoveryState,
+    events: Option<&crate::events::EventChannel>,
+) -> Result<EffectiveRuntimeCommand> {
+    let candidate = candidate_runtime_command(runtime, pool, shell_env, discovery)?;
+    let Some(definition) = crate::runtimes::adapter(runtime).catalog() else {
+        return Ok(candidate);
+    };
+    if candidate.source != RuntimeCommandSource::Catalog && withholds_below_minimum(&definition) {
+        let installed =
+            versions::ensure_probed(runtime, &candidate.command, shell_env, discovery, events);
+        if is_withheld_version(&definition, installed.as_deref()) {
+            return Err(runner_core::protocol::runtime::RuntimeVersionGate {
+                runtime,
+                installed_version: installed.unwrap(),
+                min_version: definition.min_version.unwrap().into(),
+            }
+            .into());
+        }
+    }
+    Ok(candidate)
 }
 
 fn effective_runtime_command_on_path(
@@ -248,20 +373,97 @@ pub fn validate_override(
     runtime: Runtime,
     path: &str,
 ) -> std::result::Result<(), OverrideValidationError> {
-    if crate::runtimes::adapter(runtime).catalog().is_none() {
+    validate_override_with_env(runtime, path, &LoginShellEnv::default())
+}
+
+pub(crate) fn validate_override_with_env(
+    runtime: Runtime,
+    path: &str,
+    env: &LoginShellEnv,
+) -> std::result::Result<(), OverrideValidationError> {
+    validate_and_probe_override(runtime, path, env).map(|_| ())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedOverrideProbe {
+    pub(crate) version: Option<String>,
+    pub(crate) fingerprint: Option<versions::ExecutableFingerprint>,
+}
+
+pub(crate) fn validate_and_probe_override(
+    runtime: Runtime,
+    path: &str,
+    env: &LoginShellEnv,
+) -> std::result::Result<Option<ValidatedOverrideProbe>, OverrideValidationError> {
+    let Some(definition) = crate::runtimes::adapter(runtime).catalog() else {
         return Err(validation_error(
             "unknown_runtime",
             format!("Unknown runtime: {runtime}."),
         ));
+    };
+    validate_executable_path(Path::new(path))?;
+    if withholds_below_minimum(&definition) {
+        let fingerprint = versions::executable_fingerprint(path);
+        let version = versions::probe_command_version(path, env);
+        if let Some(installed) = version
+            .as_deref()
+            .filter(|version| is_withheld_version(&definition, Some(version)))
+        {
+            return Err(validation_error(
+                "unsupported_version",
+                unsupported_version_message(&definition, installed),
+            ));
+        }
+        return Ok(Some(ValidatedOverrideProbe {
+            version,
+            fingerprint,
+        }));
     }
-    validate_executable_path(Path::new(path))
+    Ok(None)
 }
 
 use runner_core::protocol::runtime_paths::validate_executable_path;
 
 use runner_core::protocol::runtime_paths::validation_error;
 
+#[cfg(test)]
+pub(crate) const TEST_ISOLATE_PATH_ENV: &str = "__RUNNER_TEST_ISOLATE_PATH";
+
+#[cfg(test)]
+pub(crate) const TEST_FALLBACK_PATH_ENV: &str = "__RUNNER_TEST_FALLBACK_PATH";
+
+#[cfg(test)]
+pub(crate) fn is_path_isolated(shell_env: &SharedShellEnv) -> bool {
+    shell_env.read().is_ok_and(|env| {
+        env.vars
+            .get(TEST_ISOLATE_PATH_ENV)
+            .is_some_and(|value| value == "1")
+    })
+}
+
 pub fn direct_chat_path(shell_env: &LoginShellEnv) -> String {
+    #[cfg(test)]
+    if shell_env
+        .vars
+        .get(TEST_ISOLATE_PATH_ENV)
+        .is_some_and(|value| value == "1")
+    {
+        return shell_env.path.clone().unwrap_or_default();
+    }
+
+    #[cfg(test)]
+    if let Some(fallback_path) = shell_env.vars.get(TEST_FALLBACK_PATH_ENV) {
+        return match shell_env.path.as_deref() {
+            Some(path) if !path.is_empty() => std::env::join_paths(
+                std::env::split_paths(path).chain(std::env::split_paths(fallback_path)),
+            )
+            .expect("test PATH entries must not contain the platform separator")
+            .to_string_lossy()
+            .into_owned(),
+            _ => fallback_path.clone(),
+        };
+    }
+
     let process_path = std::env::var("PATH").ok();
     let home = runner_core::app_paths::home_dir();
     launch::compose_path(
@@ -332,34 +534,58 @@ pub fn start_background_discovery(
     force_models: bool,
     model_runtimes: Vec<Runtime>,
 ) {
+    #[cfg(test)]
+    if is_path_isolated(&shell_env) {
+        return;
+    }
     std::thread::spawn(move || {
-        // Persisted catalogs publish before the shell probe, so model fields
-        // never wait on discovery to show what they already know.
-        models::load_cached(&pool, &discovery, &events);
-        let result = crate::shell_path::resolve_login_shell_env();
-        if let Err(error) = apply_discovery_result(&pool, &shell_env, &discovery, result) {
-            log::warn!("runtime discovery state update failed: {error}");
-            if let Ok(mut state) = discovery.write() {
-                state.checking = false;
-            }
-        }
-        log_runtime_paths(&pool, &shell_env);
-        events.emit("runtime/changed", &());
-        let runtimes: Vec<_> = crate::runtimes::catalogs()
-            .iter()
-            .map(|runtime| runtime.name)
-            .collect();
-        versions::request_probes(&pool, &shell_env, &discovery, &events, &runtimes, true);
-        versions::run_deferred_latest(&pool, &shell_env, &discovery, &events);
-        models::request(
-            &pool,
-            &shell_env,
-            &discovery,
-            &events,
-            &model_runtimes,
+        run_background_discovery_with(
+            events,
+            pool,
+            shell_env,
+            discovery,
             force_models,
+            model_runtimes,
+            crate::shell_path::resolve_login_shell_env,
         );
     });
+}
+
+pub(crate) fn run_background_discovery_with(
+    events: EventChannel,
+    pool: Arc<DbPool>,
+    shell_env: SharedShellEnv,
+    discovery: SharedDiscoveryState,
+    force_models: bool,
+    model_runtimes: Vec<Runtime>,
+    resolve_env: impl FnOnce() -> DiscoveryResult,
+) {
+    // Persisted catalogs publish before the shell probe, so model fields
+    // never wait on discovery to show what they already know.
+    models::load_cached(&pool, &discovery, &events);
+    let result = resolve_env();
+    if let Err(error) = apply_discovery_result(&pool, &shell_env, &discovery, result) {
+        log::warn!("runtime discovery state update failed: {error}");
+        if let Ok(mut state) = discovery.write() {
+            state.checking = false;
+        }
+    }
+    log_runtime_paths(&pool, &shell_env);
+    events.emit("runtime/changed", &());
+    let runtimes: Vec<_> = crate::runtimes::catalogs()
+        .iter()
+        .map(|runtime| runtime.name)
+        .collect();
+    versions::request_probes(&pool, &shell_env, &discovery, &events, &runtimes, true);
+    versions::run_deferred_latest(&pool, &shell_env, &discovery, &events);
+    models::request(
+        &pool,
+        &shell_env,
+        &discovery,
+        &events,
+        &model_runtimes,
+        force_models,
+    );
 }
 
 pub fn refresh_background_discovery(
@@ -369,19 +595,51 @@ pub fn refresh_background_discovery(
     discovery: SharedDiscoveryState,
     model_runtimes: Vec<Runtime>,
 ) -> Result<bool> {
+    #[cfg(test)]
+    if is_path_isolated(&shell_env) {
+        return Ok(false);
+    }
+    refresh_background_discovery_with(
+        events,
+        pool,
+        shell_env,
+        discovery,
+        model_runtimes,
+        crate::shell_path::resolve_login_shell_env,
+    )
+    .map(|worker| worker.is_some())
+}
+
+fn refresh_background_discovery_with(
+    events: EventChannel,
+    pool: Arc<DbPool>,
+    shell_env: SharedShellEnv,
+    discovery: SharedDiscoveryState,
+    model_runtimes: Vec<Runtime>,
+    resolve_env: impl FnOnce() -> DiscoveryResult + Send + 'static,
+) -> Result<Option<std::thread::JoinHandle<()>>> {
     {
         let mut state = discovery
             .write()
             .map_err(|_| Error::msg("runtime discovery lock poisoned"))?;
         if state.checking {
-            return Ok(false);
+            return Ok(None);
         }
         state.checking = true;
-        state.versions.clear_help_flags(None);
+        state.versions.clear_probes();
     }
     events.emit("runtime/changed", &());
-    start_background_discovery(events, pool, shell_env, discovery, true, model_runtimes);
-    Ok(true)
+    Ok(Some(std::thread::spawn(move || {
+        run_background_discovery_with(
+            events,
+            pool,
+            shell_env,
+            discovery,
+            true,
+            model_runtimes,
+            resolve_env,
+        );
+    })))
 }
 
 fn log_runtime_paths(pool: &DbPool, shell_env: &SharedShellEnv) {
@@ -448,7 +706,7 @@ mod tests {
     #[test]
     fn status_list_includes_all_catalog_runtimes() {
         let pool = crate::db::open_in_memory().unwrap();
-        let shell_env = Arc::new(RwLock::new(LoginShellEnv::default()));
+        let shell_env = Arc::new(RwLock::new(crate::test_support::isolated_shell_env(None)));
         let status = status_list(&pool, &shell_env, &completed_discovery()).unwrap();
         assert_eq!(
             status
@@ -469,7 +727,7 @@ mod tests {
                 (Runtime::Trae, "TRAE CLI", "traecli"),
                 (Runtime::Cursor, "Cursor", "cursor-agent"),
                 (Runtime::Grok, "Grok", "grok"),
-                (Runtime::OpenCode, "OpenCode", "opencode"),
+                (Runtime::OpenCode, "OpenCode v2", "opencode"),
                 (Runtime::Muse, "Muse Code", "muse"),
             ],
         );
@@ -478,7 +736,7 @@ mod tests {
     #[test]
     fn no_shell_classification_reports_failed_discovery() {
         let pool = crate::db::open_in_memory().unwrap();
-        let shell_env = Arc::new(RwLock::new(LoginShellEnv::default()));
+        let shell_env = Arc::new(RwLock::new(crate::test_support::isolated_shell_env(None)));
         let discovery = completed_discovery();
         discovery.write().unwrap().last_known_good_captured_at = Some("saved".into());
         let success = status_list(&pool, &shell_env, &discovery).unwrap();
@@ -497,7 +755,7 @@ mod tests {
     #[test]
     fn windows_registry_classification_is_successful() {
         let pool = crate::db::open_in_memory().unwrap();
-        let shell_env = Arc::new(RwLock::new(LoginShellEnv::default()));
+        let shell_env = Arc::new(RwLock::new(crate::test_support::isolated_shell_env(None)));
         let discovery = completed_discovery();
         discovery.write().unwrap().result.as_mut().unwrap().outcome =
             DiscoveryOutcome::WindowsRegistry;
@@ -649,10 +907,9 @@ mod tests {
         let override_dir = tempfile::tempdir().unwrap();
         let detected = executable(detected_dir.path(), "codex");
         let override_path = executable(override_dir.path(), "codex-custom");
-        let shell_env = Arc::new(RwLock::new(LoginShellEnv {
-            path: Some(detected_dir.path().display().to_string()),
-            vars: Default::default(),
-        }));
+        let shell_env = Arc::new(RwLock::new(crate::test_support::isolated_shell_env(Some(
+            detected_dir.path(),
+        ))));
         let discovery = completed_discovery();
 
         db::set_runtime_override(
@@ -777,5 +1034,172 @@ mod tests {
         assert_eq!(snapshot.env, refreshed);
         assert!(snapshot.shell.is_empty());
         assert_ne!(snapshot.captured_at, "2026-09-20T00:00:00Z");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn opencode_v1_on_path_is_not_found_and_still_probes_until_upgraded_to_v2() {
+        let pool = crate::db::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("opencode");
+        std::fs::write(&bin, "#!/bin/sh\necho '1.19.5'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let shell_env = Arc::new(RwLock::new(LoginShellEnv {
+            path: Some(dir.path().display().to_string()),
+            vars: Default::default(),
+        }));
+        let discovery = completed_discovery();
+        let events = EventChannel::new();
+
+        assert_eq!(
+            versions::probe_now(Runtime::OpenCode, &pool, &shell_env, &discovery, &events)
+                .as_deref(),
+            Some("1.19.5")
+        );
+        let status = status_list(&pool, &shell_env, &discovery).unwrap();
+        let row = status
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.name == Runtime::OpenCode)
+            .unwrap();
+        assert_eq!(row.state, RuntimeRowState::NotFound);
+        assert_eq!(row.effective_command, None);
+        assert_eq!(row.effective_source, None);
+        assert!(row.below_minimum);
+        assert_eq!(row.installed_version.as_deref(), Some("1.19.5"));
+        assert_eq!(row.detected_path.as_deref(), Some(bin.to_str().unwrap()));
+
+        let err = effective_runtime_command(Runtime::OpenCode, &pool, &shell_env, &discovery)
+            .unwrap_err();
+        let Error::RuntimeVersionGate(gate) = err else {
+            panic!("expected RuntimeVersionGate, got {err}");
+        };
+        assert_eq!(gate.installed_version, "1.19.5");
+        assert_eq!(gate.min_version, "2.1.0");
+
+        // Candidate executable still probes after an in-place upgrade to v2.1+.
+        std::fs::write(&bin, "#!/bin/sh\necho '2.1.0'\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            versions::probe_now(Runtime::OpenCode, &pool, &shell_env, &discovery, &events)
+                .as_deref(),
+            Some("2.1.0")
+        );
+        let status = status_list(&pool, &shell_env, &discovery).unwrap();
+        let row = status
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.name == Runtime::OpenCode)
+            .unwrap();
+        assert_eq!(row.state, RuntimeRowState::Detected);
+        assert_eq!(
+            row.effective_command.as_deref(),
+            Some(bin.to_str().unwrap())
+        );
+        assert_eq!(row.effective_source, Some(RuntimeCommandSource::Detected));
+        assert!(!row.below_minimum);
+        assert_eq!(row.installed_version.as_deref(), Some("2.1.0"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn opencode_v1_override_is_rejected_in_validation_and_status_list() {
+        let pool = crate::db::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let v1 = dir.path().join("opencode-v1");
+        std::fs::write(&v1, "#!/bin/sh\necho 'opencode 1.19.5'\n").unwrap();
+        std::fs::set_permissions(&v1, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = validate_override(Runtime::OpenCode, v1.to_str().unwrap()).unwrap_err();
+        assert_eq!(err.code, "unsupported_version");
+        assert!(err.message.contains("1.19.5"), "{}", err.message);
+        assert!(
+            err.message.contains("OpenCode v2 (2.1.0 or newer)"),
+            "{}",
+            err.message
+        );
+
+        db::set_runtime_override(&pool, "opencode", Some(v1.to_str().unwrap())).unwrap();
+        let shell_env = Arc::new(RwLock::new(crate::test_support::isolated_shell_env(None)));
+        let discovery = completed_discovery();
+        let status = status_list(&pool, &shell_env, &discovery).unwrap();
+        let row = status
+            .runtimes
+            .iter()
+            .find(|runtime| runtime.name == Runtime::OpenCode)
+            .unwrap();
+        assert_eq!(row.state, RuntimeRowState::InvalidOverride);
+        assert_eq!(row.effective_command, None);
+        assert_eq!(row.effective_source, None);
+        assert!(row.below_minimum);
+        assert_eq!(row.installed_version.as_deref(), Some("1.19.5"));
+        assert!(row
+            .invalid_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("1.19.5")
+                && reason.contains("OpenCode v2 (2.1.0 or newer)")));
+
+        let v2 = dir.path().join("opencode-v2");
+        std::fs::write(&v2, "#!/bin/sh\necho '2.1.0'\n").unwrap();
+        std::fs::set_permissions(&v2, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(validate_override(Runtime::OpenCode, v2.to_str().unwrap()).is_ok());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn refresh_clears_cached_version_before_discovery_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = executable(dir.path(), "opencode");
+        let command = bin.to_str().unwrap();
+        let pool = Arc::new(crate::db::open_fixture_pool(&dir.path().join("runner.db")).unwrap());
+        let shell_env = Arc::new(RwLock::new(crate::test_support::isolated_shell_env(None)));
+        let discovery = completed_discovery();
+        discovery.write().unwrap().versions.record_override_probe(
+            Runtime::OpenCode,
+            command.into(),
+            versions::executable_fingerprint(command),
+            Some("2.0.29".into()),
+        );
+        assert_eq!(
+            discovery
+                .read()
+                .unwrap()
+                .versions
+                .probed(Runtime::OpenCode, command),
+            Some(Some("2.0.29"))
+        );
+
+        let (release, wait) = std::sync::mpsc::channel();
+        let worker = refresh_background_discovery_with(
+            EventChannel::new(),
+            pool,
+            shell_env,
+            Arc::clone(&discovery),
+            vec![Runtime::OpenCode],
+            move || {
+                let _ = wait.recv();
+                DiscoveryResult {
+                    shell: None,
+                    outcome: DiscoveryOutcome::Ok,
+                    duration_ms: 0,
+                    env: LoginShellEnv {
+                        path: None,
+                        vars: [(TEST_ISOLATE_PATH_ENV.into(), "1".into())].into(),
+                    },
+                }
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(
+            discovery
+                .read()
+                .unwrap()
+                .versions
+                .probed(Runtime::OpenCode, command),
+            None
+        );
+        release.send(()).unwrap();
+        worker.join().unwrap();
     }
 }

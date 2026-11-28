@@ -27,10 +27,14 @@ pub enum PermissionPromptPolicy {
 #[derive(Clone, Copy, Default)]
 pub struct StatusSemantics {
     pub interaction_prefix: Option<&'static str>,
-    pub batch_feedback: bool,
     pub startup_ready_batch: bool,
     pub native_attention: bool,
     pub program_status_authority: bool,
+    pub program_status_root_app: Option<&'static str>,
+    pub program_status_transcript_outcomes: bool,
+    pub program_status_cancel_interrupt: bool,
+    pub program_status_idle_completes: bool,
+    pub program_status_suppress_child_tasks: bool,
     pub interruption_ends_invocation: bool,
     pub reject_events_after_interruption: bool,
     pub reject_completions_after_outcome: bool,
@@ -48,4 +52,10 @@ pub struct StatusSemantics {
     pub deduplicate_wait_events: bool,
     pub idle_clears_compaction: bool,
     pub detail_after_outcome: bool,
+}
+
+impl StatusSemantics {
+    pub fn program_status_authoritative(self, _status_hooks_enabled: bool) -> bool {
+        self.program_status_authority
+    }
 }

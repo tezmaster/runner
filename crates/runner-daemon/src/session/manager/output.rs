@@ -1,7 +1,8 @@
+use super::input_writer::Written;
 use super::*;
 use crate::session::pty_runtime::interrupt_key;
 pub(crate) use crate::session::state::LocalInputClass;
-use crate::session::state::CTRL_C_INTERRUPT;
+use crate::session::state::{InputCheckpoint, CTRL_C_INTERRUPT};
 use rusqlite::OptionalExtension;
 
 // Match alacritty's read budget while bounding a single terminal-lock hold.
@@ -12,23 +13,19 @@ const EARLY_RESUME_EXIT: Duration = Duration::from_secs(3);
 /// conversation probe sees it; `None` when the runtime cannot tell.
 pub(super) type ConversationCheck = Box<dyn FnOnce() -> Option<bool> + Send>;
 
-/// A Claude account chat keeps its transcript in the account's origin
-/// folder; every other chat asks its runtime adapter.
+/// A session with an account origin checks that folder through the adapter's
+/// accounts hook; every other chat asks its runtime adapter directly.
 pub(super) fn conversation_exists(
     adapter: &dyn crate::runtimes::RuntimeAdapter,
-    account_folder: Option<&str>,
+    account_origin: Option<&Path>,
     cwd: Option<&str>,
     env: &HashMap<String, String>,
     key: &str,
 ) -> Option<bool> {
-    match account_folder {
-        Some(folder) => {
-            crate::claude_accounts::transcript(folder, cwd, key).map(|path| path.is_file())
-        }
-        None => {
-            adapter.conversation_exists(key, &crate::runtimes::ProbeContext { cwd, role_env: env })
-        }
+    if let (Some(accounts), Some(origin)) = (adapter.accounts(), account_origin) {
+        return accounts.conversation_exists_in(origin, cwd, key);
     }
+    adapter.conversation_exists(key, &crate::runtimes::ProbeContext { cwd, role_env: env })
 }
 
 // `log::set_logger` is once per process and a remote test owns it.
@@ -186,28 +183,13 @@ impl SessionManager {
                     .take()
                     .map(Ok)
                     .unwrap_or_else(|| output.recv_timeout(Duration::from_millis(500)));
-                if let Ok(RuntimeOutput::TerminalEvent(
-                    crate::runtimes::TerminalEvent::CodexAttention(blocked),
-                )) = &next
-                {
-                    manager_t.publish_model_event_for_launch(
-                        &session_id,
-                        SessionEvent::CodexAttention {
-                            blocked: *blocked,
-                            live: true,
-                        },
-                        Some(&stop),
-                        events.as_ref(),
-                    );
-                    continue;
-                }
                 let terminal = match &next {
                     Ok(RuntimeOutput::TerminalEvent(event)) => Some(*event),
                     _ => None,
                 };
                 let next = next.map(|output| match output {
                     RuntimeOutput::TerminalEvent(event) => RuntimeOutput::StatusTransition {
-                        state: event.state().expect("attention handled above"),
+                        state: event.state(),
                         source: crate::session::state::StatusSource::Forwarder,
                     },
                     other => other,
@@ -273,6 +255,7 @@ impl SessionManager {
                     Ok(RuntimeOutput::ConversationStart(key)) => {
                         let result = (|| -> Result<()> {
                             let mut mission = None;
+                            let mut replaced_key = false;
                             let updated = manager_t.report_key(
                                 &session_id,
                                 PersistKey {
@@ -291,10 +274,25 @@ impl SessionManager {
                                     if row.agent_session_key == effect.key {
                                         return Ok(false);
                                     }
+                                    replaced_key = row.agent_session_key.is_some();
                                     Self::write_key_effect(&conn, &session_id, effect)
                                 },
                             )?;
                             if updated {
+                                if replaced_key {
+                                    manager_t.publish_model_event_for_launch(
+                                        &session_id,
+                                        SessionEvent::Agent {
+                                            event: crate::session::state::agent::AgentEvent::ProgramSessionStarted {
+                                                conversation_changed: true,
+                                                compacted: false,
+                                            },
+                                            live: true,
+                                        },
+                                        Some(&stop),
+                                        events.as_ref(),
+                                    );
+                                }
                                 events.updated(&SessionUpdatedEvent {
                                     session_id: session_id.clone(),
                                     mission_id: mission,
@@ -329,6 +327,8 @@ impl SessionManager {
                                 state,
                                 source,
                                 status: manager_t.agent_status(&session_id),
+                                program_done: false,
+                                program_idle_completed: false,
                             });
                             let outcome = ctx.try_append_session_status(
                                 state,
@@ -525,21 +525,37 @@ impl SessionManager {
                 exit_code,
                 final_status == crate::model::SessionStatus::Crashed,
             );
+            let mut runtime_probe_cleared = false;
             if exit_code.is_some_and(|code| code != 0)
                 && !was_killed
                 && elapsed < Duration::from_secs(10)
                 && !turn_started
             {
                 let output = String::from_utf8_lossy(&startup_tail);
-                if let Some(error) =
-                    crate::runtimes::for_key(&role.runtime).classify_startup_error(&output)
-                {
+                let adapter = crate::runtimes::for_key(&role.runtime);
+                if let Some(error) = adapter.classify_startup_error(&output) {
+                    if adapter.catalog().is_some_and(|catalog| {
+                        crate::runtime_status::withholds_below_minimum(&catalog)
+                    }) {
+                        runtime_probe_cleared =
+                            manager_t
+                                .discovery_state
+                                .write()
+                                .is_ok_and(|mut discovery| {
+                                    discovery.versions.clear_runtime_probe(error.runtime)
+                                });
+                    }
                     if let Some(state) = manager_t.session_state(&session_id) {
                         state.lock().unwrap().model.apply(
                             SessionEvent::StartupError(error),
                             super::super::clock::state_now(),
                         );
                     }
+                }
+            }
+            if runtime_probe_cleared {
+                if let Some(events) = manager_t.runtime_events.read().unwrap().as_ref() {
+                    events.emit("runtime/changed", &());
                 }
             }
             events.exit(&ExitEvent {
@@ -619,8 +635,84 @@ impl SessionManager {
     /// keystrokes that might trigger an early submit on the first
     /// `\n`.
     pub fn inject_stdin(&self, session_id: &str, bytes: &[u8]) -> Result<()> {
-        let rt_session = self.live_runtime_session(session_id)?;
-        self.write_stdin(session_id, &rt_session, bytes)
+        let written = self.live_input_writer(session_id)?.push(bytes)?.wait()?;
+        self.report_overdue(session_id, written);
+        if bytes == b"\r" {
+            self.capture_codex_session_key(session_id);
+        }
+        Ok(())
+    }
+
+    /// A terminal's reply to a query from its program. A released terminal's late reply is
+    /// dropped, so it cannot reach a terminal installed after it.
+    pub(super) fn inject_reply(
+        &self,
+        session_id: &str,
+        terminal: &Arc<runner_terminal::terminal::TerminalModel>,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let write = {
+            let state = self
+                .session_state(session_id)
+                .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?;
+            let state = state.lock().unwrap();
+            if !state
+                .terminal
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, terminal))
+            {
+                return Err(Error::msg(format!("terminal released: {session_id}")));
+            }
+            let handle = state
+                .handle
+                .as_ref()
+                .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?;
+            self.input_writer(handle).push(bytes)?
+        };
+        let written = write.wait()?;
+        self.report_overdue(session_id, written);
+        Ok(())
+    }
+
+    /// An overdue write stands, so its caller carries on as if it were written, but the person
+    /// learns that the session stopped reading its input.
+    pub(super) fn report_overdue(&self, session_id: &str, written: Written) {
+        let Written::Overdue(message) = written else {
+            return;
+        };
+        if let Some(events) = self.runtime_events.read().unwrap().as_ref() {
+            events.emit(
+                "session/input-error",
+                &serde_json::json!({ "session_id": session_id, "message": message }),
+            );
+        }
+    }
+
+    fn live_input_writer(&self, session_id: &str) -> Result<Arc<input_writer::InputWriter>> {
+        let state = self
+            .session_state(session_id)
+            .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?;
+        let state = state.lock().unwrap();
+        state
+            .handle
+            .as_ref()
+            .map(|handle| self.input_writer(handle))
+            .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))
+    }
+
+    /// Undo what a dropped input changed in the model and no later event has changed since.
+    fn roll_back_input(
+        session: &Mutex<SessionState>,
+        before: InputCheckpoint,
+        after: InputCheckpoint,
+    ) {
+        session.lock().unwrap().model.apply(
+            SessionEvent::InputWriteFailed {
+                before: Box::new(before),
+                after: Box::new(after),
+            },
+            crate::session::clock::state_now(),
+        );
     }
 
     /// Return whether a live PTY has handed control to a foreground process
@@ -649,10 +741,10 @@ impl SessionManager {
         {
             return Ok(false);
         }
-        let Some(rt_session) = session
+        let Some(input) = session
             .handle
             .as_ref()
-            .map(|handle| handle.runtime_session.clone())
+            .map(|handle| self.input_writer(handle))
         else {
             return Ok(false);
         };
@@ -669,8 +761,10 @@ impl SessionManager {
                 terminal.track_delivery_input(text);
             }
         }
-        self.write_stdin_bytes(&rt_session, bytes)?;
+        let write = input.push(bytes);
         drop(delivery);
+        let written = write?.wait()?;
+        self.report_overdue(session_id, written);
         if bytes == b"\r" {
             self.capture_codex_session_key(session_id);
         }
@@ -688,6 +782,24 @@ impl SessionManager {
             bytes,
             events,
             DIRECT_INPUT_GATE_TIMEOUT,
+            None,
+        )
+    }
+
+    /// Input from the session's terminal input worker, on that worker's thread. Input from a
+    /// worker the session has since retired is refused, so it cannot reach a later handle.
+    pub(super) fn inject_terminal_input(
+        &self,
+        session_id: &str,
+        bytes: &[u8],
+        events: &dyn SessionEvents,
+    ) -> Result<()> {
+        self.inject_direct_stdin_with_wait_timeout(
+            session_id,
+            bytes,
+            events,
+            DIRECT_INPUT_GATE_TIMEOUT,
+            Some(thread::current().id()),
         )
     }
 
@@ -697,6 +809,7 @@ impl SessionManager {
         bytes: &[u8],
         events: &dyn SessionEvents,
         wait_timeout: Duration,
+        worker: Option<thread::ThreadId>,
     ) -> Result<()> {
         let submitted = bytes == b"\r";
         let input_class = classify_local_input(bytes);
@@ -743,12 +856,20 @@ impl SessionManager {
             )));
         }
 
-        let outcome = (|| {
+        let queued = (|| {
             let mut session = session.lock().unwrap();
-            let rt_session = session
+            if worker.is_some_and(|worker| {
+                session
+                    .terminal_input_worker
+                    .as_ref()
+                    .is_none_or(|current| current.thread().id() != worker)
+            }) {
+                return Err(Error::msg(format!("terminal input closed: {session_id}")));
+            }
+            let input = session
                 .handle
                 .as_ref()
-                .map(|handle| handle.runtime_session.clone())
+                .map(|handle| self.input_writer(handle))
                 .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?;
             let previous = session.model.input_checkpoint();
             let mission_status_sink = session.mission_status_sink.clone();
@@ -760,6 +881,7 @@ impl SessionManager {
                 SessionEvent::Input {
                     class: input_class,
                     submitted,
+                    cancel: interrupt_key(bytes).is_some(),
                 },
                 crate::session::clock::state_now(),
             );
@@ -770,28 +892,66 @@ impl SessionManager {
                     state,
                     source,
                     status: session.model.status().clone(),
+                    program_done: false,
+                    program_idle_completed: false,
                 });
             let input_cleared = effects
                 .input_cleared
                 .then_some(router::SessionDeliveryEvent::ReadinessChanged);
-            if let Err(error) = self.write_stdin_bytes(&rt_session, bytes) {
-                session.model.apply(
-                    SessionEvent::InputWriteFailed(previous),
-                    crate::session::clock::state_now(),
-                );
-                return Err(error);
-            }
+            let applied = session.model.input_checkpoint();
+            let write = match input.push(bytes) {
+                Ok(write) => write,
+                Err(error) => {
+                    session.model.apply(
+                        SessionEvent::InputWriteFailed {
+                            before: Box::new(previous),
+                            after: Box::new(applied),
+                        },
+                        crate::session::clock::state_now(),
+                    );
+                    return Err(error);
+                }
+            };
             Ok((
-                transition,
-                mission_status_sink,
-                mission_scoped,
-                input_cleared,
+                write,
+                previous,
+                applied,
+                (
+                    transition,
+                    mission_status_sink,
+                    mission_scoped,
+                    input_cleared,
+                ),
             ))
         })();
+        // The ticket stays unserved until the write settles, so delivery still sees this input
+        // pending, but nothing holds the gate or the session while the bytes are written.
+        drop(delivery);
+        let mut dropped = None;
+        let outcome = queued.and_then(|(write, previous, applied, effects)| match write.wait() {
+            Ok(Written::Done) => Ok(effects),
+            // The bytes arrive once the agent reads again, so the input stands.
+            Ok(Written::Overdue(message)) => {
+                events.input_error(session_id, &message);
+                Ok(effects)
+            }
+            Err(error) => {
+                dropped = Some((previous, applied));
+                Err(error)
+            }
+        });
 
-        delivery.next_served = delivery.next_served.wrapping_add(1);
-        delivery.skip_cancelled_tickets();
-        let input_queue_drained = delivery.next_served == delivery.next_ticket;
+        let mut delivery = gate.state.lock().unwrap();
+        let current = delivery.generation == generation;
+        // A stopped or replaced process has a model the input never touched.
+        if let Some((previous, applied)) = dropped.filter(|_| current) {
+            Self::roll_back_input(&session, previous, applied);
+        }
+        if current {
+            delivery.next_served = delivery.next_served.wrapping_add(1);
+            delivery.skip_cancelled_tickets();
+        }
+        let input_queue_drained = current && delivery.next_served == delivery.next_ticket;
         let successful_clear = outcome
             .as_ref()
             .is_ok_and(|(_, _, _, input_cleared)| input_cleared.is_some());
@@ -826,39 +986,6 @@ impl SessionManager {
         Ok(())
     }
 
-    fn write_stdin(
-        &self,
-        session_id: &str,
-        rt_session: &RuntimeSession,
-        bytes: &[u8],
-    ) -> Result<()> {
-        self.write_stdin_bytes(rt_session, bytes)?;
-        if bytes == b"\r" {
-            self.capture_codex_session_key(session_id);
-        }
-        Ok(())
-    }
-
-    pub(super) fn write_stdin_bytes(
-        &self,
-        rt_session: &RuntimeSession,
-        bytes: &[u8],
-    ) -> Result<()> {
-        // ASCII CR (0x0D) is what claude-code's TUI editor reads as
-        // "Enter" — bare-byte writes that just contain `\r` map to
-        // `send_key("Enter")`. Everything else routes as a literal
-        // byte stream.
-        if bytes == b"\r" {
-            self.runtime
-                .send_key(rt_session, "Enter")
-                .map_err(Into::into)
-        } else {
-            self.runtime
-                .send_bytes(rt_session, bytes)
-                .map_err(Into::into)
-        }
-    }
-
     fn capture_codex_session_key(&self, session_id: &str) {
         if let Some(ctx) = self.rollout_capture_context(session_id) {
             self.spawn_rollout_capture_if_unkeyed(session_id, &ctx);
@@ -875,35 +1002,33 @@ impl SessionManager {
     /// keeps the same constant — fake runtimes complete instantly so
     /// the wait is harmless.
     pub fn inject_paste(&self, session_id: &str, payload: &[u8]) -> Result<()> {
-        let rt_session = self.live_runtime_session(session_id)?;
-        self.runtime.send_bytes(&rt_session, payload)?;
+        // One writer for both halves, so the Enter cannot reach a process started after the paste.
+        let input = self.live_input_writer(session_id)?;
+        let written = input.push(payload)?.wait()?;
+        self.report_overdue(session_id, written);
         std::thread::sleep(std::time::Duration::from_millis(120));
-        let result = match self.session_state(session_id) {
-            Some(session) => {
-                let mut session = session.lock().unwrap();
-                let result = self
-                    .runtime
-                    .send_key(&rt_session, "Enter")
-                    .map_err(Into::into);
-                if result.is_ok() {
-                    session.model.apply(
-                        SessionEvent::ArmCompletion,
-                        crate::session::clock::state_now(),
-                    );
-                }
-                result
-            }
-            _ => self
-                .runtime
-                .send_key(&rt_session, "Enter")
-                .map_err(Into::into),
+        let session = self
+            .session_state(session_id)
+            .ok_or_else(|| Error::msg(format!("session not found: {session_id}")))?;
+        let (write, previous, armed) = {
+            let mut state = session.lock().unwrap();
+            let write = input.push(b"\r")?;
+            let previous = state.model.input_checkpoint();
+            state.model.apply(
+                SessionEvent::ArmCompletion,
+                crate::session::clock::state_now(),
+            );
+            (write, previous, state.model.input_checkpoint())
         };
-        if result.is_ok() {
-            if let Some(ctx) = self.rollout_capture_context(session_id) {
-                self.spawn_rollout_capture_if_unkeyed(session_id, &ctx);
+        match write.wait() {
+            Ok(written) => self.report_overdue(session_id, written),
+            Err(error) => {
+                Self::roll_back_input(&session, previous, armed);
+                return Err(error);
             }
         }
-        result
+        self.capture_codex_session_key(session_id);
+        Ok(())
     }
 
     /// Resize the session's pane. The frontend calls this after the GPUI
@@ -911,13 +1036,14 @@ impl SessionManager {
     /// the spawn-time grid regardless of how big the visible grid
     /// is.
     pub fn resize(&self, session_id: &str, cols: u16, rows: u16, pool: &Arc<DbPool>) -> Result<()> {
-        let _control = self.terminal_control.lock().unwrap();
+        let mut control = self.terminal_control.lock().unwrap();
         self.resize_controlled(
             session_id,
             cols,
             rows,
             pool,
             terminal::ResizeControl::Desktop,
+            &mut control,
         )
     }
     pub(super) fn resize_controlled(
@@ -927,6 +1053,7 @@ impl SessionManager {
         rows: u16,
         pool: &Arc<DbPool>,
         control: terminal::ResizeControl,
+        control_state: &mut terminal::ControlState,
     ) -> Result<()> {
         let state = self.session_state_or_insert(session_id);
         let settle_ms = self
@@ -941,6 +1068,7 @@ impl SessionManager {
                 .map(|model| model.size())
                 .or(session.last_requested_size);
             let applied = control.apply(&mut session.controller);
+            control_state.record_session_controller(session_id, &session.controller);
             let size_changed = previous_size != Some((cols, rows));
             let controller_changed = session.controller != previous_controller;
             log::debug!(
@@ -973,6 +1101,7 @@ impl SessionManager {
             );
             session.last_requested_size = Some((cols, rows));
             session.last_requested_size_dirty = true;
+            let stamp = session.bump_resize_stamp();
 
             let mut ioctl_count = 0;
             let resize_result = if session.killed || session.resuming {
@@ -992,12 +1121,14 @@ impl SessionManager {
 
             let settle_generation = match session.pending_resize.as_mut() {
                 Some(pending) => {
+                    pending.stamp = stamp;
                     pending.cols = cols;
                     pending.rows = rows;
                     pending.deadline = Instant::now() + Duration::from_millis(settle_ms);
                     pending.suppressed += 1;
                     pending.ioctl_count += ioctl_count;
-                    None
+                    std::mem::take(&mut pending.deferred_during_lifecycle)
+                        .then_some(pending.generation)
                 }
                 None => {
                     let generation = self
@@ -1006,11 +1137,13 @@ impl SessionManager {
                         .wrapping_add(1);
                     session.pending_resize = Some(PendingResize {
                         generation,
+                        stamp,
                         cols,
                         rows,
                         deadline: Instant::now() + Duration::from_millis(settle_ms),
                         suppressed: 0,
                         ioctl_count,
+                        deferred_during_lifecycle: false,
                         pool: Arc::clone(pool),
                     });
                     Some(generation)
@@ -1019,29 +1152,54 @@ impl SessionManager {
             (settle_generation, resize_result)
         };
         if let Some(generation) = settle_generation {
-            let session_id = session_id.to_string();
-            let state = Arc::clone(&state);
-            thread::spawn(move || loop {
-                let wait = {
-                    let state = state.lock().unwrap();
-                    let Some(pending) = state
-                        .pending_resize
-                        .as_ref()
-                        .filter(|pending| pending.generation == generation)
-                    else {
-                        return;
-                    };
-                    pending.deadline.saturating_duration_since(Instant::now())
-                };
-                if !wait.is_zero() {
-                    thread::sleep(wait);
-                    continue;
-                }
-                Self::settle_pending_resize(&session_id, &state, Some(generation));
-                return;
-            });
+            Self::spawn_settle_worker(session_id.to_owned(), Arc::clone(&state), generation);
         }
         resize_result
+    }
+
+    fn spawn_settle_worker(session_id: String, state: Arc<Mutex<SessionState>>, generation: u64) {
+        thread::spawn(move || loop {
+            let wait = {
+                let state = state.lock().unwrap();
+                let Some(pending) = state
+                    .pending_resize
+                    .as_ref()
+                    .filter(|pending| pending.generation == generation)
+                else {
+                    return;
+                };
+                pending.deadline.saturating_duration_since(Instant::now())
+            };
+            if !wait.is_zero() {
+                thread::sleep(wait);
+                continue;
+            }
+            Self::settle_pending_resize(&session_id, &state, Some(generation));
+            return;
+        });
+    }
+
+    pub(super) fn rearm_deferred_resize_after_rollback(
+        session_id: &str,
+        state: &Arc<Mutex<SessionState>>,
+    ) {
+        let generation = {
+            let mut state_guard = state.lock().unwrap();
+            if state_guard.killed || state_guard.resuming {
+                return;
+            }
+            state_guard
+                .pending_resize
+                .as_mut()
+                .filter(|pending| pending.deferred_during_lifecycle)
+                .map(|pending| {
+                    pending.deferred_during_lifecycle = false;
+                    pending.generation
+                })
+        };
+        if let Some(generation) = generation {
+            Self::spawn_settle_worker(session_id.to_owned(), Arc::clone(state), generation);
+        }
     }
 
     fn settle_pending_resize(
@@ -1049,69 +1207,69 @@ impl SessionManager {
         state: &Arc<Mutex<SessionState>>,
         expected_generation: Option<u64>,
     ) {
-        // The runtime resolves a reusable session id to the live child. Keep
-        // the state lock through the ioctl so kill/resume cannot retarget it.
-        let mut state = state.lock().unwrap();
-        if expected_generation.is_some_and(|generation| {
-            state
-                .pending_resize
-                .as_ref()
-                .is_none_or(|pending| pending.generation != generation)
-        }) {
-            return;
-        }
-        let Some(pending) = state.pending_resize.take() else {
-            return;
-        };
-        if state.killed || state.resuming {
-            log::info!(
-                "cols-gate settle abandoned: session={session_id} {}x{} ({} coalesced) — \
-                 kill/resume in flight",
-                pending.cols,
-                pending.rows,
-                pending.suppressed,
-            );
-            return;
-        }
-
-        // Serialize this settled write with resize/install so an older storm
-        // can never overwrite a newer in-memory measurement.
-        let persisted = match pending.pool.get() {
-            Ok(conn) => match crate::repo::session::update_last_size(
-                &conn,
-                session_id,
-                pending.cols,
-                pending.rows,
-            ) {
-                Ok(0) => {
-                    log::warn!("resize persistence found no session row: session={session_id}");
-                    false
-                }
-                Ok(_) => {
-                    if state.last_requested_size == Some((pending.cols, pending.rows)) {
-                        state.last_requested_size_dirty = false;
-                    }
-                    true
-                }
-                Err(error) => {
-                    log::warn!(
-                        "resize persistence failed: session={session_id} {}x{}: {error}",
+        let (pending, work) = {
+            let mut state_guard = state.lock().unwrap();
+            if expected_generation.is_some_and(|generation| {
+                state_guard
+                    .pending_resize
+                    .as_ref()
+                    .is_none_or(|pending| pending.generation != generation)
+            }) {
+                return;
+            }
+            if state_guard.killed || state_guard.resuming {
+                if let Some(pending) = state_guard.pending_resize.as_mut() {
+                    pending.deferred_during_lifecycle = true;
+                    log::info!(
+                        "cols-gate settle deferred: session={session_id} {}x{} ({} coalesced) — \
+                         kill/resume in flight",
                         pending.cols,
                         pending.rows,
+                        pending.suppressed,
                     );
-                    false
                 }
-            },
+                return;
+            }
+            let Some(pending) = state_guard.pending_resize.take() else {
+                return;
+            };
+            let work = state_guard.prepare_resize_persist(
+                state,
+                pending.cols,
+                pending.rows,
+                pending.stamp,
+            );
+            (pending, work)
+        };
+
+        let pool = Arc::clone(&pending.pool);
+        let persisted = work.run(|cols, rows, is_current| match pool.get() {
+            Ok(conn) => {
+                if !is_current() {
+                    return false;
+                }
+                match crate::repo::session::update_last_size(&conn, session_id, cols, rows) {
+                    Ok(0) => {
+                        log::warn!("resize persistence found no session row: session={session_id}");
+                        false
+                    }
+                    Ok(_) => true,
+                    Err(error) => {
+                        log::warn!(
+                            "resize persistence failed: session={session_id} {cols}x{rows}: {error}",
+                        );
+                        false
+                    }
+                }
+            }
             Err(error) => {
                 log::warn!(
                     "resize persistence pool checkout failed: session={session_id} \
-                     {}x{}: {error}",
-                    pending.cols,
-                    pending.rows,
+                     {cols}x{rows}: {error}",
                 );
                 false
             }
-        };
+        });
 
         log::debug!(
             "resize trace: session={session_id} pushes={} immediate_ioctls={} \
@@ -1137,8 +1295,12 @@ impl SessionManager {
     }
 
     pub fn forget_session_state(&self, session_id: &str) {
-        let _control = self.terminal_control.lock().unwrap();
-        if let Some(state) = self.raw_session_state(session_id) {
+        let workers = {
+            let _control = self.terminal_control.lock().unwrap();
+            self.control_group_revision.fetch_add(1, Ordering::AcqRel);
+            let Some(state) = self.raw_session_state(session_id) else {
+                return;
+            };
             let mut state = state.lock().unwrap();
             if state.handle.is_some() {
                 return;
@@ -1147,13 +1309,14 @@ impl SessionManager {
             state.output_seq = 0;
             state.last_requested_size = None;
             state.last_requested_size_dirty = false;
+            state.bump_resize_stamp();
             state.pending_resize = None;
-            drop(state);
-            // Worker callbacks acquire the session lock. Finish them before a new
-            // terminal can install, even when a reader still holds the old model.
-            for worker in workers {
-                let _ = worker.join();
-            }
+            workers
+        };
+        // A terminal can install while these finish: a retired input worker's input and a
+        // released terminal's replies are refused.
+        for worker in workers {
+            let _ = worker.join();
         }
         self.prune_empty_session_state(session_id);
     }
@@ -1216,13 +1379,13 @@ impl SessionManager {
             model.publish_input(observation);
         }
         if let Some(launch) = launch {
-            for (subseq, (seq, report)) in program_statuses.into_iter().enumerate() {
+            for (subseq, (seq, update)) in program_statuses.into_iter().enumerate() {
                 self.publish_model_event_for_launch(
                     session_id,
                     SessionEvent::ProgramStatus {
                         seq,
                         subseq,
-                        report,
+                        update: Box::new(update),
                         live: true,
                     },
                     Some(&launch),
@@ -1256,7 +1419,14 @@ impl SessionManager {
 fn has_started_turn(event: &crate::session::state::agent::AgentEvent) -> bool {
     use crate::session::state::agent::AgentEvent;
     match event {
-        AgentEvent::TurnStarted | AgentEvent::Working { .. } | AgentEvent::TurnEnded { .. } => true,
+        AgentEvent::TurnStarted
+        | AgentEvent::ProgramTurnConfirmed { .. }
+        | AgentEvent::ProgramTurnFinished
+        | AgentEvent::ProgramSessionFinished { .. }
+        | AgentEvent::ProgramTurnOutcome { .. }
+        | AgentEvent::ProgramSessionOutcome { .. }
+        | AgentEvent::Working { .. }
+        | AgentEvent::TurnEnded { .. } => true,
         AgentEvent::Batch { events, .. } => events.iter().any(has_started_turn),
         _ => false,
     }

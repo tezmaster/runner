@@ -83,6 +83,44 @@ impl Caller for RecordingClient {
             "mission_get" | "mission_status" | "crew_get" | "role_get" => {
                 json!({"id": "object-id"})
             }
+            "project_get" => json!({"id": "project-id", "cwd": "/tmp/project"}),
+            "template_export_crew" => json!({
+                "filename": "peer.crew.toml",
+                "toml": "version = 1\nkind = \"crew\"\n"
+            }),
+            "template_export_role" => json!({
+                "filename": "coder.role.toml",
+                "toml": "version = 1\nkind = \"role\"\n"
+            }),
+            "template_preview" => {
+                let toml = self
+                    .calls
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .and_then(|(_, args)| args.get("toml").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_owned();
+                let parsed = runner_core::template::parse_template(&toml).unwrap();
+                let preview = runner_core::template::TemplatePreview::Valid(Box::new(
+                    runner_core::template::build_preview(
+                        parsed,
+                        &[],
+                        &std::collections::HashSet::new(),
+                        &[
+                            runner_core::Runtime::Codex,
+                            runner_core::Runtime::ClaudeCode,
+                        ],
+                    ),
+                ));
+                serde_json::to_value(preview).unwrap()
+            }
+            "template_import" => json!({
+                "kind": "role",
+                "roles": [],
+                "slots": [],
+                "uninstalled_runtimes": []
+            }),
             _ => json!({"id": "changed-id"}),
         };
         response(value)
@@ -270,6 +308,226 @@ fn role_change_flags_and_person_only_refusals() {
         assert!(
             Cli::try_parse_from(["runner", "mission", verb, "m", "coder", "--as", "lead"]).is_err()
         );
+    }
+}
+
+#[test]
+fn cross_mission_writes_are_refused_inside_a_mission() {
+    const OWN_ID: &str = "01M00000000000000000000000";
+    const OWN_PREFIX: &str = "01M000";
+    const OTHER_ID: &str = "01A00000000000000000000000";
+
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("events.ndjson");
+    std::fs::write(
+        dir.path().join("roster.json"),
+        r#"{"version":2,"crew_name":"Peer","crew_addendum":null,"slots":[{"id":"s1","role_id":"r1","position":0,"handle":"coder","lead":false}]}"#,
+    )
+    .unwrap();
+    let context = BusContext::Mission(MissionEnv {
+        crew_id: Some("c".into()),
+        mission_id: OWN_ID.into(),
+        handle: "coder".into(),
+        event_log: log.clone(),
+    });
+
+    let cross_cases: &[(&[&str], &str, &str)] = &[
+        (
+            &["runner", "msg", "post", "hello", "--mission", OTHER_ID],
+            "runner msg post",
+            "posting to another mission isn't allowed",
+        ),
+        (
+            &[
+                "runner",
+                "msg",
+                "post",
+                "hello",
+                "--mission",
+                "01A",
+                "--as",
+                "coder",
+            ],
+            "runner msg post",
+            "posting to another mission isn't allowed",
+        ),
+        (
+            &["runner", "signal", "ask_human", "--mission", OTHER_ID],
+            "runner signal",
+            "signaling another mission isn't allowed",
+        ),
+        (
+            &[
+                "runner",
+                "signal",
+                "ask_human",
+                "--mission",
+                "01A",
+                "--as",
+                "coder",
+            ],
+            "runner signal",
+            "signaling another mission isn't allowed",
+        ),
+        (
+            &["runner", "signal", "ask_lead", "--mission", OTHER_ID],
+            "runner signal",
+            "signaling another mission isn't allowed",
+        ),
+        (
+            &["runner", "ask", "Ship?", "--mission", OTHER_ID],
+            "runner ask",
+            "asking in another mission isn't allowed",
+        ),
+        (
+            &[
+                "runner",
+                "ask",
+                "Ship?",
+                "--mission",
+                "01A",
+                "--as",
+                "coder",
+            ],
+            "runner ask",
+            "asking in another mission isn't allowed",
+        ),
+        (
+            &[
+                "runner",
+                "ask",
+                "--human",
+                "Ship?",
+                "--choices",
+                "yes,no",
+                "--mission",
+                OTHER_ID,
+            ],
+            "runner ask",
+            "asking in another mission isn't allowed",
+        ),
+        (
+            &[
+                "runner",
+                "ask",
+                "--human",
+                "Ship?",
+                "--choices",
+                "yes,no",
+                "--mission",
+                "01A",
+                "--as",
+                "coder",
+            ],
+            "runner ask",
+            "asking in another mission isn't allowed",
+        ),
+    ];
+
+    for &(argv, command, action) in cross_cases {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        assert_eq!(run_local(&cli, &context), None, "{argv:?}");
+        let with_title = validate_remote_with(&cli, &context, |id| {
+            assert_eq!(id, OWN_ID);
+            Some("3D优化".into())
+        })
+        .unwrap_err();
+        assert_eq!(with_title.code, 2, "{argv:?}");
+        assert_eq!(
+            with_title.message,
+            format!("{command}: you're in mission \"3D优化\"; {action} — ask the person"),
+            "{argv:?}"
+        );
+        for fallback_title in [None, Some("   ".to_owned())] {
+            let fallback = validate_remote_with(&cli, &context, |id| {
+                assert_eq!(id, OWN_ID);
+                fallback_title
+            })
+            .unwrap_err();
+            assert_eq!(fallback.code, 2, "{argv:?}");
+            assert_eq!(
+                fallback.message,
+                format!("{command}: you're in mission {OWN_ID}; {action} — ask the person"),
+                "{argv:?}"
+            );
+        }
+    }
+    assert!(
+        !log.exists(),
+        "refused cross-mission writes must not touch the event log"
+    );
+
+    for reference in [OWN_ID, OWN_PREFIX] {
+        for argv in [
+            vec!["runner", "msg", "post", "local", "--mission", reference],
+            vec!["runner", "signal", "mission_goal", "--mission", reference],
+            vec!["runner", "ask", "Ship?", "--mission", reference],
+            vec![
+                "runner",
+                "ask",
+                "--human",
+                "Ship?",
+                "--choices",
+                "yes,no",
+                "--mission",
+                reference,
+            ],
+        ] {
+            let cli = Cli::try_parse_from(&argv).unwrap();
+            assert_eq!(run_local(&cli, &context), Some(0), "{argv:?}");
+        }
+    }
+    let event_log = runner_core::event_log::EventLog::open(dir.path()).unwrap();
+    assert_eq!(event_log.read_from(0).unwrap().len(), 8);
+
+    for argv in [
+        &["runner", "msg", "post", "hello", "--mission", OTHER_ID][..],
+        &[
+            "runner",
+            "msg",
+            "post",
+            "hello",
+            "--mission",
+            OTHER_ID,
+            "--as",
+            "coder",
+        ],
+        &["runner", "signal", "ask_human", "--mission", OTHER_ID],
+        &[
+            "runner",
+            "signal",
+            "ask_human",
+            "--mission",
+            OTHER_ID,
+            "--as",
+            "coder",
+        ],
+        &[
+            "runner",
+            "ask",
+            "Ship?",
+            "--mission",
+            OTHER_ID,
+            "--as",
+            "coder",
+        ],
+        &[
+            "runner",
+            "ask",
+            "--human",
+            "Ship?",
+            "--choices",
+            "yes,no",
+            "--mission",
+            OTHER_ID,
+            "--as",
+            "coder",
+        ],
+    ] {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        validate_remote(&cli, &BusContext::OffBus).unwrap_or_else(|error| {
+            panic!("off-bus {argv:?} should pass validation: {}", error.message);
+        });
     }
 }
 
@@ -1527,6 +1785,15 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
     const MISSION_SESSION_ID: &str = "01X00000000000000000000000";
     let cwd = absolute_path(Path::new(".")).unwrap();
     let nested_cwd = absolute_path(Path::new("./x/../y")).unwrap();
+    let template_dir = tempfile::tempdir().unwrap();
+    let role_template_path = template_dir.path().join("coder.role.toml");
+    let role_template_toml = "version = 1\nkind = \"role\"\n[role]\nhandle = \"coder\"\ndisplay_name = \"Coder\"\nruntime = \"codex\"\n";
+    std::fs::write(&role_template_path, role_template_toml).unwrap();
+    let crew_template_path = template_dir.path().join("peer.crew.toml");
+    let crew_template_toml = "version = 1\nkind = \"crew\"\n[crew]\nname = \"Peer\"\n[[slots]]\nhandle = \"coder\"\nrole = \"coder\"\n[[roles]]\nhandle = \"coder\"\ndisplay_name = \"Coder\"\nruntime = \"codex\"\n";
+    std::fs::write(&crew_template_path, crew_template_toml).unwrap();
+    let role_template_arg = role_template_path.to_str().unwrap();
+    let crew_template_arg = crew_template_path.to_str().unwrap();
     let cases = vec![
         (vec!["project", "list"], vec!["project_list"], json!({})),
         (
@@ -1548,6 +1815,23 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
             vec!["project", "delete", "Runner", "--force"],
             vec!["project_list", "project_delete"],
             json!({"id": "project-id", "force": true}),
+        ),
+        (
+            vec![
+                "worktree", "create", "feat/wt", "--cwd", "./x/../y", "--base", "main",
+            ],
+            vec!["worktree_create"],
+            json!({"dir": nested_cwd, "branch": "feat/wt", "base": "main"}),
+        ),
+        (
+            vec!["worktree", "list", "--project", "Runner"],
+            vec!["project_list", "project_get", "worktree_list"],
+            json!({"dir": "/tmp/project"}),
+        ),
+        (
+            vec!["worktree", "remove", "feat/wt", "--cwd", "./x/../y"],
+            vec!["worktree_remove"],
+            json!({"dir": nested_cwd, "target": "feat/wt"}),
         ),
         (vec!["role", "list"], vec!["role_list"], json!({})),
         (
@@ -1581,6 +1865,28 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
             vec!["role", "delete", "coder"],
             vec!["role_list", "role_delete"],
             json!({"id": "role-id"}),
+        ),
+        (
+            vec!["role", "export", "coder"],
+            vec!["role_list", "template_export_role"],
+            json!({"id": "role-id"}),
+        ),
+        (
+            vec![
+                "role",
+                "import",
+                role_template_arg,
+                "--handle",
+                "coder-2",
+                "--runtime",
+                "claude-code",
+            ],
+            vec!["template_preview", "template_import"],
+            json!({
+                "toml": role_template_toml,
+                "role_handle": "coder-2",
+                "runtime_overrides": {"coder": "claude-code"},
+            }),
         ),
         (vec!["crew", "list"], vec!["crew_list"], json!({})),
         (
@@ -1629,6 +1935,28 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
             }),
         ),
         (
+            vec!["crew", "export", "Peer"],
+            vec!["crew_list", "template_export_crew"],
+            json!({"id": "crew-id"}),
+        ),
+        (
+            vec![
+                "crew",
+                "import",
+                crew_template_arg,
+                "--name",
+                "Peer 2",
+                "--map-runtime",
+                "codex=claude-code",
+            ],
+            vec!["template_preview", "template_import"],
+            json!({
+                "toml": crew_template_toml,
+                "crew_name": "Peer 2",
+                "runtime_overrides": {"coder": "claude-code"},
+            }),
+        ),
+        (
             vec![
                 "mission", "start", "--crew", "Peer", "--title", "CLI", "--cwd", "./x/../y",
             ],
@@ -1641,6 +1969,33 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
                 "cwd": nested_cwd,
                 "started_by_session_id": null,
                 "no_report": false,
+            }),
+        ),
+        (
+            vec![
+                "mission",
+                "start",
+                "--crew",
+                "Peer",
+                "--title",
+                "CLI",
+                "--cwd",
+                "./x/../y",
+                "--worktree",
+                "feat/wt",
+                "--base",
+                "main",
+            ],
+            vec!["crew_list", "mission_start"],
+            json!({
+                "crew_id": "crew-id",
+                "project_id": null,
+                "title": "CLI",
+                "goal_override": null,
+                "cwd": nested_cwd,
+                "started_by_session_id": null,
+                "no_report": false,
+                "worktree": {"branch": "feat/wt", "base": "main"},
             }),
         ),
         (
@@ -1829,6 +2184,30 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
             }),
         ),
         (
+            vec![
+                "chat",
+                "start",
+                "--runtime",
+                "codex",
+                "--project",
+                "Runner",
+                "--worktree",
+                "feat/wt",
+                "--base",
+                "main",
+            ],
+            vec!["project_list", "session_start_direct"],
+            json!({
+                "role_id": null,
+                "runtime": "codex",
+                "model": null,
+                "effort": null,
+                "project_id": "project-id",
+                "cwd": null,
+                "worktree": {"branch": "feat/wt", "base": "main"},
+            }),
+        ),
+        (
             vec!["chat", "start", "--runtime", "codex", "--cwd", "."],
             vec!["session_start_direct"],
             json!({
@@ -1984,6 +2363,10 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
         "crew_create",
         "crew_update",
         "crew_delete",
+        "template_export_crew",
+        "template_export_role",
+        "template_preview",
+        "template_import",
         "role_list",
         "role_get",
         "role_get_by_handle",
@@ -2000,6 +2383,9 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
         "project_create_checked",
         "project_rename",
         "project_delete_checked",
+        "worktree_create",
+        "worktree_list",
+        "worktree_remove",
         "mission_list",
         "mission_get",
         "mission_list_summary_impl",
@@ -2048,11 +2434,16 @@ fn every_command_leaf_parses_without_a_socket() {
         &["project", "create", "Runner", "--path", "."],
         &["project", "rename", "Runner", "New"],
         &["project", "delete", "Runner", "--force"],
+        &["worktree", "create", "feat/x"],
+        &["worktree", "list"],
+        &["worktree", "remove", "feat/x"],
         &["role", "list"],
         &["role", "show", "coder"],
         &["role", "create", "coder", "--runtime", "codex"],
         &["role", "update", "coder", "--model", "gpt"],
         &["role", "delete", "coder"],
+        &["role", "export", "coder"],
+        &["role", "import", "coder.role.toml", "--dry-run"],
         &["crew", "list"],
         &["crew", "show", "Peer"],
         &["crew", "create", "Peer"],
@@ -2062,6 +2453,8 @@ fn every_command_leaf_parses_without_a_socket() {
         &["crew", "set", "Peer", "impl", "--effort", "high"],
         &["crew", "remove", "Peer", "impl"],
         &["crew", "order", "Peer", "lead", "impl"],
+        &["crew", "export", "Peer"],
+        &["crew", "import", "peer.crew.toml", "--dry-run"],
         &["mission", "list", "--crew", "Peer"],
         &["mission", "show", "01M"],
         &[
@@ -2203,4 +2596,126 @@ async fn mission_commands_carry_the_calling_chat() {
         error.message
     );
     assert!(calls.is_empty());
+}
+
+#[tokio::test]
+async fn mission_start_without_crew_explains_setup_when_no_crews_exist() {
+    let cli = Cli::try_parse_from(["runner", "mission", "start", "--title", "First"]).unwrap();
+    let client = SequenceClient::new(vec![("crew_list", Ok(json!([])))]);
+    let error = run_connected(&client, &cli, &BusContext::OffBus, None)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, 2);
+    assert!(
+        error.message.contains("runner role create"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error.message.contains("runner crew create"),
+        "{}",
+        error.message
+    );
+    assert!(error.message.contains("setup"), "{}", error.message);
+}
+
+#[test]
+fn base_requires_worktree_on_chat_and_mission_start() {
+    assert!(Cli::try_parse_from([
+        "runner",
+        "chat",
+        "start",
+        "--runtime",
+        "codex",
+        "--base",
+        "main"
+    ])
+    .is_err());
+    assert!(
+        Cli::try_parse_from(["runner", "mission", "start", "--title", "t", "--base", "main"])
+            .is_err()
+    );
+    assert!(Cli::try_parse_from([
+        "runner",
+        "chat",
+        "start",
+        "--runtime",
+        "codex",
+        "--worktree",
+        "feat/x",
+        "--base",
+        "main"
+    ])
+    .is_ok());
+    assert!(Cli::try_parse_from([
+        "runner",
+        "mission",
+        "start",
+        "--title",
+        "t",
+        "--worktree",
+        "feat/x",
+        "--base",
+        "main"
+    ])
+    .is_ok());
+}
+
+#[tokio::test]
+async fn worktree_remove_preserves_relative_branch_names_and_resolves_deleted_absolute_targets() {
+    let cwd = absolute_path(Path::new(".")).unwrap();
+    let rel_cli =
+        Cli::try_parse_from(["runner", "worktree", "remove", "crates/runner-cli"]).unwrap();
+    let rel_client = SequenceClient::new(vec![(
+        "worktree_remove",
+        Ok(json!({
+            "path": "/tmp/1213-m1-wt",
+            "branch": "crates/runner-cli",
+        })),
+    )]);
+    run_connected(&rel_client, &rel_cli, &BusContext::OffBus, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        *rel_client.calls.lock().unwrap(),
+        vec![(
+            "worktree_remove".to_string(),
+            json!({ "dir": cwd, "target": "crates/runner-cli" }),
+        )]
+    );
+
+    #[cfg(unix)]
+    let root = tempfile::Builder::new()
+        .prefix("1213-m1-cli-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    #[cfg(windows)]
+    let root = tempfile::Builder::new()
+        .prefix("1213-m1-cli-")
+        .tempdir()
+        .unwrap();
+    let worktrees_dir = root.path().join(".worktrees");
+    std::fs::create_dir_all(&worktrees_dir).unwrap();
+    let missing_target = worktrees_dir.join("deleted-branch");
+    let missing_str = missing_target.to_string_lossy().into_owned();
+    let expected_dir = absolute_path(&worktrees_dir).unwrap();
+
+    let abs_cli = Cli::try_parse_from(["runner", "worktree", "remove", &missing_str]).unwrap();
+    let abs_client = SequenceClient::new(vec![(
+        "worktree_remove",
+        Ok(json!({
+            "path": missing_str.clone(),
+            "branch": Value::Null,
+        })),
+    )]);
+    run_connected(&abs_client, &abs_cli, &BusContext::OffBus, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        *abs_client.calls.lock().unwrap(),
+        vec![(
+            "worktree_remove".to_string(),
+            json!({ "dir": expected_dir, "target": missing_str }),
+        )]
+    );
 }

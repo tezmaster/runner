@@ -1,6 +1,6 @@
 [
   {
-    "min_version": "0.149.0",
+    "min_version": "0.164.0",
     "name": "codex",
     "display_name": "Codex",
     "command": "codex",
@@ -97,6 +97,7 @@
     ]
   },
   {
+    "min_version": "2.1.295",
     "name": "claude-code",
     "display_name": "Claude Code",
     "command": "claude",
@@ -168,6 +169,7 @@
     ]
   },
   {
+    "min_version": "1.5.8",
     "name": "antigravity",
     "display_name": "Antigravity CLI",
     "command": "agy",
@@ -300,6 +302,7 @@
     ]
   },
   {
+    "min_version": "1.1.0",
     "name": "pi",
     "display_name": "pi",
     "command": "pi",
@@ -629,6 +632,7 @@
     ]
   },
   {
+    "min_version": "1.0.89",
     "name": "grok",
     "display_name": "Grok",
     "command": "grok",
@@ -655,12 +659,13 @@
     ]
   },
   {
+    "min_version": "2.1.0",
     "name": "opencode",
-    "display_name": "OpenCode",
+    "display_name": "OpenCode v2",
     "command": "opencode",
     "native_fork": false,
     "description": "OpenCode v2 CLI (native smoke pending)",
-    "install_url": "https://opencode.ai",
+    "install_url": "https://opencode.ai/v2/docs",
     "default_enabled": true,
     "available": false,
     "default_model": null,

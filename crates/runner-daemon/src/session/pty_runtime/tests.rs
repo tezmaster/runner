@@ -49,13 +49,12 @@ fn hook_startup_deadline_requires_output_and_quiet_and_stops_after_any_valid_rep
     let mut startup = codex_detector(DEFAULT_IDLE_THRESHOLD, true);
     startup.awaiting_first_hook = true;
     startup.on_output_event_at(b"startup", false, start);
-    // Codex suppresses startup-ready while argv is pending, but the bridge is alive.
-    assert!(
-        !startup.accept_event(&super::super::state::agent::AgentEvent::Batch {
-            runtime: crate::model::Runtime::Codex,
-            events: vec![super::super::state::agent::AgentEvent::StartupReady],
-        })
-    );
+    assert!(startup.accept_event(
+        &super::super::state::agent::AgentEvent::ProgramTurnConfirmed {
+            conversation_changed: false,
+            prompt: None,
+        }
+    ));
     assert!(!startup.hook_startup_timed_out_at(start + Duration::from_secs(3600)));
 }
 
@@ -103,7 +102,10 @@ fn allocated_hook_receiver_with_no_reports_enters_output_fallback() {
                 tx,
                 stop,
                 Arc::new(AtomicBool::new(false)),
-                Some(watcher),
+                Some(HookMonitor {
+                    watcher,
+                    program_status_primary: false,
+                }),
             )
         }
     });
@@ -121,16 +123,38 @@ fn allocated_hook_receiver_with_no_reports_enters_output_fallback() {
 
 #[test]
 #[cfg(unix)]
-fn resumed_codex_reports_after_startup_timeout_restore_hook_status() {
+fn codex_identity_watcher_confirms_turns_and_never_fails_program_status_bridge() {
+    struct ObservingWatcher {
+        inner: Box<dyn HookWatcher>,
+        errored: Option<mpsc::Sender<()>>,
+    }
+    impl HookWatcher for ObservingWatcher {
+        fn drain_events(
+            &mut self,
+            cancel: u8,
+            emit: &mut dyn FnMut(
+                crate::session::state::agent::AgentEvent,
+            ) -> crate::session::state::agent::AdapterFeedback,
+            session_start: &mut dyn FnMut(String),
+        ) -> crate::error::Result<()> {
+            let result = self.inner.drain_events(cancel, emit, session_start);
+            if result.is_err() {
+                if let Some(tx) = self.errored.take() {
+                    let _ = tx.send(());
+                }
+            }
+            result
+        }
+    }
     let routes = Arc::new(super::super::hook_queue::HookRoutes::default());
     let receiver = routes.register(
         crate::model::Runtime::Codex,
-        "resumed-bridge".into(),
+        "codex-primary".into(),
         "launch".into(),
     );
     let spec = SpawnSpec {
         agent_runtime: Some(crate::model::Runtime::Codex),
-        session_id: "resumed-bridge".into(),
+        session_id: "codex-primary".into(),
         mission: true,
         pending_turn: Some(false),
         ..Default::default()
@@ -140,9 +164,15 @@ fn resumed_codex_reports_after_startup_timeout_restore_hook_status() {
         .unwrap()
         .start_receiver(&spec, receiver)
         .unwrap();
+    let (errored_tx, errored_rx) = mpsc::channel();
+    let watcher = Box::new(ObservingWatcher {
+        inner: watcher,
+        errored: Some(errored_tx),
+    });
+    let thread = uuid::Uuid::new_v4().to_string();
     let start = Instant::now() - HOOK_STARTUP_TIMEOUT;
     let mut detector = codex_detector(DEFAULT_IDLE_THRESHOLD, false);
-    detector.awaiting_first_hook = true;
+    detector.hooks_unavailable();
     detector.on_output_event_at(b"resumed history", false, start);
     let detector = Arc::new(Mutex::new(detector));
     let stop = Arc::new(AtomicBool::new(false));
@@ -156,24 +186,21 @@ fn resumed_codex_reports_after_startup_timeout_restore_hook_status() {
                 tx,
                 stop,
                 Arc::new(AtomicBool::new(false)),
-                Some(watcher),
+                Some(HookMonitor {
+                    watcher,
+                    program_status_primary: true,
+                }),
             )
         }
     });
-    let failed = rx.recv_timeout(Duration::from_secs(5));
-    {
-        let mut detector = detector.lock().unwrap();
-        detector.on_input(b"next task");
-        detector.on_input(b"\r");
-    }
     for (event, payload) in [
         (
             "SessionStart",
-            serde_json::json!({"session_id": "thread", "source": "resume", "transcript_path": null}),
+            serde_json::json!({"session_id": thread, "source": "resume", "transcript_path": null}),
         ),
         (
             "UserPromptSubmit",
-            serde_json::json!({"session_id": "thread", "turn_id": "turn", "transcript_path": null}),
+            serde_json::json!({"session_id": thread, "turn_id": "turn-1", "transcript_path": null}),
         ),
     ] {
         routes
@@ -181,104 +208,72 @@ fn resumed_codex_reports_after_startup_timeout_restore_hook_status() {
                 bridge_unavailable: false,
                 version: runner_core::protocol::hook::VERSION,
                 runtime: crate::model::Runtime::Codex,
-                session_id: "resumed-bridge".into(),
+                session_id: "codex-primary".into(),
                 generation: "launch".into(),
                 event: event.into(),
                 payload,
-                caller_thread_id: Some("thread".into()),
+                caller_thread_id: Some(thread.clone()),
             })
             .unwrap();
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    let restored = loop {
+    let mut saw_key = false;
+    let mut saw_started = false;
+    let mut saw_confirmed = false;
+    while !(saw_key && saw_started && saw_confirmed) {
         match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-            Ok(RuntimeOutput::AgentEvent { event, .. }) => break Some(event),
+            Ok(RuntimeOutput::ConversationStart(id)) if id == thread => saw_key = true,
+            Ok(RuntimeOutput::AgentEvent {
+                event:
+                    super::super::state::agent::AgentEvent::ProgramSessionStarted {
+                        conversation_changed: false,
+                        compacted: false,
+                    },
+                ..
+            }) => saw_started = true,
+            Ok(RuntimeOutput::AgentEvent {
+                event:
+                    super::super::state::agent::AgentEvent::ProgramTurnConfirmed {
+                        conversation_changed: false,
+                        ..
+                    },
+                ..
+            }) => saw_confirmed = true,
+            Ok(RuntimeOutput::StatusBridgeFailed) => {
+                panic!("program-status-primary runtime must not emit StatusBridgeFailed")
+            }
             Ok(_) => {}
-            Err(_) => break None,
-        }
-    };
-    stop.store(true, Ordering::Release);
-    monitor.join().unwrap();
-    assert!(
-        matches!(failed, Ok(RuntimeOutput::StatusBridgeFailed)),
-        "{failed:?}"
-    );
-    // The late SessionStart is dropped so it cannot end the submitted turn.
-    assert!(
-        matches!(
-            &restored,
-            Some(super::super::state::agent::AgentEvent::Batch { events, .. })
-                if matches!(
-                    events.as_slice(),
-                    [super::super::state::agent::AgentEvent::TurnStarted]
-                )
-        ),
-        "{restored:?}"
-    );
-}
-
-#[test]
-#[cfg(unix)]
-fn claude_feedback_wait_releases_detector_and_ends_on_detach() {
-    struct Watcher(mpsc::Sender<()>);
-    impl HookWatcher for Watcher {
-        fn drain_events(
-            &mut self,
-            _cancel: u8,
-            emit: &mut dyn FnMut(
-                crate::session::state::agent::AgentEvent,
-            ) -> crate::session::state::agent::AdapterFeedback,
-            _session_start: &mut dyn FnMut(String),
-        ) -> crate::error::Result<()> {
-            emit(crate::session::state::agent::AgentEvent::Batch {
-                runtime: crate::model::Runtime::ClaudeCode,
-                events: vec![crate::session::state::agent::AgentEvent::TurnStarted],
-            });
-            self.0.send(()).unwrap();
-            Ok(())
+            Err(error) => panic!("timed out waiting for Codex identity events: {error}"),
         }
     }
-    let detector = Arc::new(Mutex::new(IdleDetector::new_at(
-        DEFAULT_IDLE_THRESHOLD,
-        Instant::now(),
-    )));
-    let stop = Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel();
-    let (ended_tx, ended_rx) = mpsc::channel();
-    let (returned_tx, returned_rx) = mpsc::channel();
-    let monitor = thread::spawn({
-        let detector = Arc::clone(&detector);
-        let stop = Arc::clone(&stop);
-        move || {
-            idle_monitor_thread(
-                detector,
-                tx,
-                stop,
-                Arc::new(AtomicBool::new(false)),
-                Some(Box::new(Watcher(returned_tx))),
-            );
-            ended_tx.send(()).unwrap();
-        }
-    });
-    let event = rx.recv_timeout(Duration::from_secs(2));
-    let has_feedback = matches!(
-        &event,
-        Ok(RuntimeOutput::AgentEvent {
-            feedback: Some(_),
-            ..
-        })
-    );
-    let unlocked = detector.try_lock().is_ok();
-    let waiting = returned_rx.try_recv() == Err(mpsc::TryRecvError::Empty);
+    // Retiring the hook route closes the identity watcher with ProgramIdentityUnavailable
+    // (letting no-OSC startup fall back) without emitting StatusBridgeFailed.
+    routes.retire("codex-primary");
+    errored_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("monitor should observe retired hook route");
     stop.store(true, Ordering::Release);
-    let ended = ended_rx.recv_timeout(Duration::from_secs(2));
-    drop(event);
     monitor.join().unwrap();
-    assert!(has_feedback);
-    assert!(unlocked);
-    assert!(waiting);
-    ended.unwrap();
-    returned_rx.try_recv().unwrap();
+    let mut saw_unavailable = false;
+    for event in rx.try_iter() {
+        assert!(
+            !matches!(event, RuntimeOutput::StatusBridgeFailed),
+            "program-status-primary watcher close must not emit StatusBridgeFailed: {event:?}"
+        );
+        if matches!(
+            event,
+            RuntimeOutput::AgentEvent {
+                event: super::super::state::agent::AgentEvent::ProgramIdentityUnavailable,
+                ..
+            }
+        ) {
+            saw_unavailable = true;
+        }
+    }
+    assert!(
+        saw_unavailable,
+        "retired identity watcher must emit ProgramIdentityUnavailable for no-OSC startup fallback"
+    );
 }
 
 #[cfg(unix)]
@@ -298,6 +293,7 @@ fn spec(session_id: &str, command: &str, args: &[&str]) -> SpawnSpec {
         command: command.to_string(),
         args: args.iter().map(|s| s.to_string()).collect(),
         env,
+        env_remove: Vec::new(),
         cwd: None,
         mission: false,
         shim_dir: None,
@@ -590,8 +586,7 @@ fn accept_hook(
 }
 
 #[test]
-fn codex_native_attention_bypasses_activity_dedup_and_survives_hook_takeover() {
-    use crate::runtimes::TerminalEvent;
+fn codex_osc7501_controls_never_count_as_activity_with_or_without_hooks() {
     use crate::session::state::agent::AgentEvent;
     for hooks in [false, true] {
         let mut detector = codex_detector(Duration::from_secs(2), false);
@@ -600,31 +595,43 @@ fn codex_native_attention_bypasses_activity_dedup_and_survives_hook_takeover() {
             detector.accept_event(&AgentEvent::TurnStarted);
         } else {
             detector.hooks_unavailable();
-        }
-        for (report, blocked) in [
-            (b"\x1b]7501;state=blocked:app=codex\x1b\\".as_slice(), true),
-            (b"\x1b]7501;state=blocked:app=codex\x07", true),
-            (b"\x1b]7501;state=working:app=codex\x07", false),
-            (b"\x1b]7501;state=idle:app=codex\x07", false),
-            (b"\x1b]7501;state=clear\x1b\\", false),
-        ] {
-            detector.on_output_event_at(report, true, start);
             assert_eq!(
-                detector.take_attention(),
-                Some(TerminalEvent::CodexAttention(blocked))
+                detector.tick_event_at(start + Duration::from_secs(3)),
+                Some(crate::runtimes::TerminalEvent::Activity(
+                    SessionActivityState::Idle
+                ))
             );
-            assert_eq!(detector.current, SessionActivityState::Busy);
+        }
+        let expected = detector.current;
+        for report in [
+            b"\x1b]7501;state=blocked:app=codex\x1b\\".as_slice(),
+            b"\x1b]7501;state=blocked:app=codex:kind=permission\x1b\\",
+            b"\x1b]7501;state=blocked:app=codex:kind=question\x1b\\",
+            b"\x1b]7501;state=blocked:app=codex:kind=auth\x07",
+            b"\x1b]7501;state=working:app=codex\x07",
+            b"\x1b]7501;state=done:app=codex\x1b\\",
+            b"\x1b]7501;state=error:app=codex\x1b\\",
+            b"\x1b]7501;state=idle:app=codex\x07",
+            b"\x1b]7501;state=clear\x1b\\",
+        ] {
+            assert_eq!(
+                detector.on_output_event_at(report, false, start + Duration::from_secs(4)),
+                None
+            );
+            assert_eq!(detector.current, expected);
         }
     }
 }
 
 #[test]
-fn codex_native_attention_preserves_nonquiet_activity_and_readiness_in_the_same_chunk() {
+fn codex_osc7501_controls_preserve_nonquiet_activity_and_readiness_in_the_same_chunk() {
     use crate::runtimes::TerminalEvent as T;
     let start = Instant::now();
     for payload in [
         b"\x1b]7501;state=working:app=codex\x1b\\ordinary response".as_slice(),
         b"ordinary response\x1b]7501;state=idle:app=codex\x07",
+        b"\x1b]7501;state=done:app=codex\x1b\\ordinary response",
+        b"ordinary response\x1b]7501;state=error:app=codex\x1b\\",
     ] {
         let mut detector = codex_detector(Duration::from_secs(2), false);
         detector.hooks_unavailable();
@@ -636,34 +643,77 @@ fn codex_native_attention_preserves_nonquiet_activity_and_readiness_in_the_same_
             detector.on_output_event_at(payload, false, start + Duration::from_secs(4)),
             Some(T::Activity(SessionActivityState::Busy))
         );
-        assert_eq!(detector.take_attention(), Some(T::CodexAttention(false)));
         assert_eq!(detector.current, SessionActivityState::Busy);
     }
     let mut detector = codex_detector(Duration::from_secs(2), false);
     detector.hooks_unavailable();
     assert_eq!(
         detector.on_output_event_at(
-            b"\x1b[?2004h\x1b]7501;state=blocked:app=codex\x07",
+            b"\x1b[?2004h\x1b]7501;state=blocked:app=codex:kind=permission\x1b\\",
             false,
             start
         ),
         Some(T::Ready(SessionActivityState::Idle))
     );
-    assert_eq!(detector.take_attention(), Some(T::CodexAttention(true)));
     let mut detector = codex_detector(Duration::from_secs(2), false);
     detector.hooks_unavailable();
     detector.on_output_event_at(&osc_title("⠋ project"), false, start);
     detector.on_output_event_at(&osc_title("⠙ project"), false, start);
     let combined = [
         osc_title("project"),
-        b"\x1b]7501;state=blocked:app=codex\x07".to_vec(),
+        b"\x1b]7501;state=blocked:app=codex:kind=question\x1b\\".to_vec(),
     ]
     .concat();
     assert_eq!(
         detector.on_output_event_at(&combined, false, start),
         Some(T::Title(SessionActivityState::Idle))
     );
-    assert_eq!(detector.take_attention(), Some(T::CodexAttention(true)));
+}
+
+#[test]
+fn codex_reader_emits_stream_before_heuristic_transition_on_mixed_read() {
+    use crate::runtimes::TerminalEvent as T;
+
+    // Ready(Idle) + blocked in one read: Stream must precede TerminalEvent.
+    let mut raw = codex_detector(Duration::from_secs(2), false);
+    raw.hooks_unavailable();
+    let detector = Mutex::new(raw);
+    let (tx, rx) = mpsc::channel();
+    let ready_mixed = b"\x1b[?2004h\x1b]7501;state=blocked:app=codex:kind=permission\x1b\\";
+    assert!(emit_read_chunk(ready_mixed, false, &detector, &tx));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        RuntimeOutput::Stream(bytes) if bytes == ready_mixed
+    ));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        RuntimeOutput::TerminalEvent(T::Ready(SessionActivityState::Idle))
+    ));
+    assert!(rx.try_recv().is_err());
+
+    // Title(Idle) + blocked in one read: Stream must precede TerminalEvent.
+    let mut raw = codex_detector(Duration::from_secs(2), false);
+    raw.hooks_unavailable();
+    let start = Instant::now();
+    raw.on_output_event_at(&osc_title("⠋ project"), false, start);
+    raw.on_output_event_at(&osc_title("⠙ project"), false, start);
+    let detector = Mutex::new(raw);
+    let (tx, rx) = mpsc::channel();
+    let title_mixed = [
+        osc_title("project"),
+        b"\x1b]7501;state=blocked:app=codex:kind=question\x1b\\".to_vec(),
+    ]
+    .concat();
+    assert!(emit_read_chunk(&title_mixed, false, &detector, &tx));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        RuntimeOutput::Stream(bytes) if bytes == title_mixed
+    ));
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        RuntimeOutput::TerminalEvent(T::Title(SessionActivityState::Idle))
+    ));
+    assert!(rx.try_recv().is_err());
 }
 
 #[test]
@@ -916,22 +966,19 @@ fn codex_startup_readiness_input_and_missing_hooks_are_baseline_only() {
     assert_eq!(detector.tick_state(), Some(SessionActivityState::Busy));
     assert_eq!(detector.on_output_state(ready, false), None);
     assert_eq!(detector.current, SessionActivityState::Busy);
-    assert!(!accept_hook(
-        &mut detector,
-        &super::super::status::AgentObservation {
-            activity: super::super::status::Activity::Idle,
-            source: super::super::status::ObservationSource::Hook,
-            ..Default::default()
+    assert!(detector.accept_event(
+        &super::super::state::agent::AgentEvent::ProgramTurnConfirmed {
+            conversation_changed: false,
+            prompt: None,
         }
     ));
-    assert!(accept_hook(
-        &mut detector,
-        &super::super::status::AgentObservation {
-            activity: super::super::status::Activity::Working,
-            source: super::super::status::ObservationSource::Hook,
-            ..Default::default()
+    assert!(detector.accept_event(
+        &super::super::state::agent::AgentEvent::ProgramTurnOutcome {
+            outcome: super::super::status::TurnOutcome::Interrupted,
+            policy: super::super::state::agent::ProgramOutcomePolicy::Immediate,
         }
     ));
+    detector.hooks_unavailable();
     assert_eq!(detector.adapter.as_ref().unwrap().held_activity(), None);
     let mut detector = codex_detector(DEFAULT_IDLE_THRESHOLD, true);
     assert_eq!(detector.tick_state(), Some(SessionActivityState::Busy));
@@ -1227,63 +1274,111 @@ fn codex_title_fallback_is_identical_for_direct_and_mission_sessions() {
 #[test]
 #[cfg(unix)]
 fn codex_hook_runtime_events_bridge_failure_and_teardown() {
-    use super::super::status::{Activity, TurnOutcome};
+    use super::super::state::agent::AgentEvent;
     let rt = PtyRuntime::new();
     let mut spawn = spec("codex-hooks", "/bin/cat", &[]);
     spawn.agent_runtime = Some(crate::model::Runtime::Codex);
     spawn.env.insert(GENERATION_ENV.into(), "current".into());
     let (session, stream) = rt.spawn(spawn).unwrap();
-    for event in ["UserPromptSubmit", "Stop", "PreToolUse", "Interrupt"] {
+    let thread = uuid::Uuid::new_v4().to_string();
+    admit_hook(
+        &rt,
+        "codex-hooks",
+        crate::model::Runtime::Codex,
+        "SessionStart",
+        serde_json::json!({"session_id":thread,"source":"startup","transcript_path":null}),
+    );
+    for (event, turn) in [
+        ("UserPromptSubmit", "one"),
+        ("Stop", "one"),
+        ("PreToolUse", "one"),
+        ("Interrupt", "one"),
+        // Final valid hook acts as a FIFO fence proving the removed status hooks were drained.
+        ("UserPromptSubmit", "two"),
+    ] {
         admit_hook(
             &rt,
             "codex-hooks",
             crate::model::Runtime::Codex,
             event,
-            serde_json::json!({"session_id":"main","turn_id":"one"}),
+            serde_json::json!({"session_id":thread,"turn_id":turn}),
         );
     }
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut values = Vec::new();
-    while values.len() < 4 && Instant::now() < deadline {
-        if let Ok(super::super::runtime::TestOutput::AgentObservation(value)) =
-            stream.recv_status_timeout(Duration::from_millis(50))
-        {
-            values.push(value);
+    let mut saw_key = false;
+    let mut started = 0usize;
+    let mut confirmed = 0usize;
+    while !(saw_key && started >= 1 && confirmed >= 2) && Instant::now() < deadline {
+        match stream.recv_timeout(Duration::from_millis(50)) {
+            Ok(RuntimeOutput::ConversationStart(id)) if id == thread => saw_key = true,
+            Ok(RuntimeOutput::AgentEvent {
+                event:
+                    AgentEvent::ProgramSessionStarted {
+                        conversation_changed: false,
+                        compacted: false,
+                    },
+                ..
+            }) => started += 1,
+            Ok(RuntimeOutput::AgentEvent {
+                event:
+                    AgentEvent::ProgramTurnConfirmed {
+                        conversation_changed: false,
+                        ..
+                    },
+                ..
+            }) => confirmed += 1,
+            Ok(RuntimeOutput::AgentEvent { event, .. }) => {
+                panic!("removed Codex status hook must not emit agent event: {event:?}")
+            }
+            Ok(RuntimeOutput::StatusBridgeFailed) => {
+                panic!("Codex program-status runtime must not emit StatusBridgeFailed")
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    assert!(saw_key);
+    assert_eq!(started, 1);
+    assert_eq!(confirmed, 2);
+
+    // Retiring the identity hook route signals ProgramIdentityUnavailable (never StatusBridgeFailed).
     rt.hooks.retire(&session.session_id);
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut failed = false;
-    while !failed && Instant::now() < deadline {
-        failed = matches!(
-            stream.recv_status_timeout(Duration::from_millis(50)),
-            Ok(super::super::runtime::TestOutput::StatusBridgeFailed)
-        );
+    let mut unavailable = false;
+    while !unavailable && Instant::now() < deadline {
+        match stream.recv_timeout(Duration::from_millis(50)) {
+            Ok(RuntimeOutput::StatusBridgeFailed) => {
+                panic!("Codex identity hook retirement must not emit StatusBridgeFailed")
+            }
+            Ok(RuntimeOutput::AgentEvent {
+                event: AgentEvent::ProgramIdentityUnavailable,
+                ..
+            }) => unavailable = true,
+            Ok(RuntimeOutput::AgentEvent { event, .. }) => {
+                panic!("unexpected Codex agent event after retirement: {event:?}")
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
+    assert!(unavailable);
+
     rt.stop(&session).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut closed = false;
     while !closed && Instant::now() < deadline {
-        closed = matches!(
-            stream.recv_status_timeout(Duration::from_millis(50)),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        );
+        match stream.recv_timeout(Duration::from_millis(50)) {
+            Ok(RuntimeOutput::StatusBridgeFailed) => {
+                panic!("Codex identity hook teardown must not emit StatusBridgeFailed")
+            }
+            Ok(RuntimeOutput::AgentEvent { event, .. }) => {
+                panic!("unexpected Codex agent event during teardown: {event:?}")
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => closed = true,
+        }
     }
-    assert!(failed);
     assert!(closed);
-    assert_eq!(
-        values.iter().map(|v| v.activity).collect::<Vec<_>>(),
-        [
-            Activity::Working,
-            Activity::Ready,
-            Activity::Working,
-            Activity::Unavailable
-        ]
-    );
-    assert_eq!(
-        values.last().unwrap().outcome,
-        Some(TurnOutcome::Interrupted)
-    );
 }
 
 #[test]
@@ -1363,7 +1458,7 @@ fn copilot_hook_runtime_uses_shared_reporter_interrupt_and_bridge_fallback() {
 #[test]
 #[cfg(unix)]
 fn pi_hook_runtime_uses_external_extension_without_an_input_interrupt_signal() {
-    use super::super::status::{Activity, TurnOutcome};
+    use super::super::state::agent::AgentEvent;
     let rt = PtyRuntime::new();
     let mut spawn = spec("pi-hooks", "/bin/cat", &[]);
     spawn.agent_runtime = Some(crate::model::Runtime::Pi);
@@ -1378,7 +1473,33 @@ fn pi_hook_runtime_uses_external_extension_without_an_input_interrupt_signal() {
         }),
         serde_json::json!({
             "generation":"current",
+            "hook_event_name":"editor_draft",
+            "drafting":true,
+        }),
+        serde_json::json!({
+            "generation":"current",
+            "hook_event_name":"input",
+            "session_id":"11111111-1111-4111-8111-111111111111",
+            "text":"hello",
+        }),
+        // Removed status hooks must be ignored.
+        serde_json::json!({
+            "generation":"current",
             "hook_event_name":"agent_start",
+        }),
+        serde_json::json!({
+            "generation":"current",
+            "hook_event_name":"tool_execution_start",
+        }),
+        serde_json::json!({
+            "generation":"current",
+            "hook_event_name":"ui_prompt_start",
+            "kind":"confirm",
+        }),
+        serde_json::json!({
+            "generation":"current",
+            "hook_event_name":"ui_prompt_end",
+            "kind":"confirm",
         }),
         serde_json::json!({
             "generation":"current",
@@ -1388,6 +1509,12 @@ fn pi_hook_runtime_uses_external_extension_without_an_input_interrupt_signal() {
         serde_json::json!({
             "generation":"current",
             "hook_event_name":"agent_settled",
+        }),
+        // FIFO fence proving all removed status hooks were drained.
+        serde_json::json!({
+            "generation":"current",
+            "hook_event_name":"editor_draft",
+            "drafting":false,
         }),
     ] {
         admit_hook(
@@ -1399,96 +1526,194 @@ fn pi_hook_runtime_uses_external_extension_without_an_input_interrupt_signal() {
         );
     }
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut values = Vec::new();
-    while values.len() < 3 && Instant::now() < deadline {
-        if let Ok(super::super::runtime::TestOutput::AgentObservation(value)) =
-            stream.recv_status_timeout(Duration::from_millis(50))
-        {
-            values.push(value);
+    let mut saw_key = false;
+    let mut started = 0usize;
+    let mut confirmed = 0usize;
+    let mut overlays = Vec::new();
+    let mut drafts = Vec::new();
+    while !(saw_key && started >= 1 && confirmed >= 1 && overlays.len() >= 2 && drafts.len() >= 2)
+        && Instant::now() < deadline
+    {
+        match stream.recv_timeout(Duration::from_millis(50)) {
+            Ok(RuntimeOutput::ConversationStart(id))
+                if id == "11111111-1111-4111-8111-111111111111" =>
+            {
+                saw_key = true;
+            }
+            Ok(RuntimeOutput::AgentEvent {
+                event:
+                    AgentEvent::ProgramSessionStarted {
+                        conversation_changed: false,
+                        compacted: false,
+                    },
+                ..
+            }) => started += 1,
+            Ok(RuntimeOutput::AgentEvent {
+                event:
+                    AgentEvent::ProgramTurnConfirmed {
+                        conversation_changed: false,
+                        prompt,
+                    },
+                ..
+            }) => {
+                assert_eq!(prompt.as_deref(), Some("hello"));
+                confirmed += 1;
+            }
+            Ok(RuntimeOutput::AgentEvent {
+                event: AgentEvent::ProgramWaitOverlay { active },
+                ..
+            }) => overlays.push(active),
+            Ok(RuntimeOutput::AgentEvent {
+                event: AgentEvent::EditorDraft { drafting },
+                ..
+            }) => drafts.push(drafting),
+            Ok(RuntimeOutput::AgentEvent { event, .. }) => {
+                panic!("removed pi status hook must not emit agent event: {event:?}")
+            }
+            Ok(RuntimeOutput::StatusBridgeFailed) => {
+                panic!("pi program-status runtime must not emit StatusBridgeFailed")
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
+    assert!(saw_key);
+    assert_eq!(started, 1);
+    assert_eq!(confirmed, 1);
+    assert_eq!(overlays, vec![true, false]);
+    assert_eq!(drafts, vec![true, false]);
+
+    // Retiring the identity route emits ProgramIdentityUnavailable, never StatusBridgeFailed.
     rt.hooks.retire(&session.session_id);
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut failed = false;
-    while !failed && Instant::now() < deadline {
-        failed = matches!(
-            stream.recv_status_timeout(Duration::from_millis(50)),
-            Ok(super::super::runtime::TestOutput::StatusBridgeFailed)
-        );
+    let mut saw_unavailable = false;
+    while !saw_unavailable && Instant::now() < deadline {
+        match stream.recv_timeout(Duration::from_millis(50)) {
+            Ok(RuntimeOutput::AgentEvent {
+                event: AgentEvent::ProgramIdentityUnavailable,
+                ..
+            }) => saw_unavailable = true,
+            Ok(RuntimeOutput::StatusBridgeFailed) => {
+                panic!("pi program-status runtime must not emit StatusBridgeFailed on retire")
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
     }
+    assert!(saw_unavailable);
+
     rt.stop(&session).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut closed = false;
     while !closed && Instant::now() < deadline {
         closed = matches!(
-            stream.recv_status_timeout(Duration::from_millis(50)),
+            stream.recv_timeout(Duration::from_millis(50)),
             Err(mpsc::RecvTimeoutError::Disconnected)
         );
     }
-    assert!(failed);
     assert!(closed);
-    assert_eq!(
-        values
-            .iter()
-            .map(|value| value.activity)
-            .collect::<Vec<_>>(),
-        [Activity::Idle, Activity::Working, Activity::Ready]
-    );
-    assert_eq!(values[2].outcome, Some(TurnOutcome::Completed));
 }
 
 #[test]
 #[cfg(unix)]
 fn claude_hook_admission_feeds_runtime_output_and_closes_on_exit() {
+    use super::super::state::agent::AgentEvent;
     let rt = PtyRuntime::new();
     let mut spawn = spec("hooks", "/bin/cat", &[]);
     spawn.agent_runtime = Some(crate::model::Runtime::ClaudeCode);
     spawn.env.insert(GENERATION_ENV.into(), "current".into());
     let (session, stream) = rt.spawn(spawn).unwrap();
-    for event in [
-        "UserPromptSubmit",
-        "Stop",
-        "PreToolUse",
-        "StopFailure",
-        "Notification",
+    let sid = "11111111-1111-4111-8111-111111111111";
+    admit_hook(
+        &rt,
+        "hooks",
+        crate::model::Runtime::ClaudeCode,
+        "SessionStart",
+        serde_json::json!({"session_id": sid, "source": "startup"}),
+    );
+    for (event, payload) in [
+        (
+            "UserPromptSubmit",
+            serde_json::json!({"session_id": sid, "prompt": "first"}),
+        ),
+        ("PreToolUse", serde_json::json!({"session_id": sid})),
+        ("PermissionRequest", serde_json::json!({"session_id": sid})),
+        ("Elicitation", serde_json::json!({"session_id": sid})),
+        (
+            "Notification",
+            serde_json::json!({"session_id": sid, "notification_type": "idle_prompt"}),
+        ),
+        ("Stop", serde_json::json!({"session_id": sid})),
+        ("StopFailure", serde_json::json!({"session_id": sid})),
+        // FIFO fence proving all removed status hooks were drained.
+        (
+            "UserPromptSubmit",
+            serde_json::json!({"session_id": sid, "prompt": "second"}),
+        ),
     ] {
         admit_hook(
             &rt,
             "hooks",
             crate::model::Runtime::ClaudeCode,
             event,
-            serde_json::json!({"notification_type":"idle_prompt"}),
+            payload,
         );
     }
     let deadline = Instant::now() + Duration::from_secs(3);
-    let mut statuses = Vec::new();
-    while statuses.len() < 5 {
-        assert!(
-            Instant::now() < deadline,
-            "missing hook transitions: {statuses:?}"
-        );
-        if let Ok(super::super::runtime::TestOutput::AgentObservation(observation)) =
-            stream.recv_status_timeout(Duration::from_millis(50))
-        {
-            statuses.push(
-                if observation.activity == super::super::status::Activity::Working {
-                    SessionActivityState::Busy
-                } else {
-                    SessionActivityState::Idle
-                },
-            );
+    let mut saw_key = false;
+    let mut started = 0usize;
+    let mut prompts = Vec::new();
+    while !(saw_key && started >= 1 && prompts.len() >= 2) && Instant::now() < deadline {
+        match stream.recv_timeout(Duration::from_millis(50)) {
+            Ok(RuntimeOutput::ConversationStart(id)) if id == sid => saw_key = true,
+            Ok(RuntimeOutput::AgentEvent {
+                event:
+                    AgentEvent::ProgramSessionStarted {
+                        conversation_changed: false,
+                        compacted: false,
+                    },
+                ..
+            }) => started += 1,
+            Ok(RuntimeOutput::AgentEvent {
+                event:
+                    AgentEvent::ProgramTurnConfirmed {
+                        conversation_changed: false,
+                        prompt,
+                    },
+                ..
+            }) => prompts.push(prompt),
+            Ok(RuntimeOutput::AgentEvent { event, .. }) => {
+                panic!("removed Claude status hook must not emit agent event: {event:?}")
+            }
+            Ok(RuntimeOutput::StatusBridgeFailed) => {
+                panic!("Claude program-status runtime must not emit StatusBridgeFailed")
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    assert_eq!(
-        statuses,
-        [
-            SessionActivityState::Busy,
-            SessionActivityState::Idle,
-            SessionActivityState::Busy,
-            SessionActivityState::Idle,
-            SessionActivityState::Idle,
-        ]
-    );
+    assert!(saw_key);
+    assert_eq!(started, 1);
+    assert_eq!(prompts, vec![Some("first".into()), Some("second".into())]);
+
+    rt.hooks.retire(&session.session_id);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut saw_unavailable = false;
+    while !saw_unavailable && Instant::now() < deadline {
+        match stream.recv_timeout(Duration::from_millis(50)) {
+            Ok(RuntimeOutput::AgentEvent {
+                event: AgentEvent::ProgramIdentityUnavailable,
+                ..
+            }) => saw_unavailable = true,
+            Ok(RuntimeOutput::StatusBridgeFailed) => {
+                panic!("Claude program-status runtime must not emit StatusBridgeFailed on retire")
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(saw_unavailable);
+
     rt.stop(&session).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
@@ -1497,7 +1722,7 @@ fn claude_hook_admission_feeds_runtime_output_and_closes_on_exit() {
             "hook watcher kept output channel alive"
         );
         if let Err(mpsc::RecvTimeoutError::Disconnected) =
-            stream.recv_status_timeout(Duration::from_millis(50))
+            stream.recv_timeout(Duration::from_millis(50))
         {
             break;
         }
@@ -1505,167 +1730,26 @@ fn claude_hook_admission_feeds_runtime_output_and_closes_on_exit() {
 }
 
 #[test]
-#[cfg(unix)]
-fn claude_interrupt_keys_go_idle_without_a_hook_and_allow_dialog_recovery() {
-    let rt = PtyRuntime::new();
-    let mut spawn = spec(
-        "interrupt",
-        "/bin/sh",
-        &["-c", "trap '' INT; printf ready; exec cat"],
-    );
-    spawn.agent_runtime = Some(crate::model::Runtime::ClaudeCode);
-    spawn.env.insert(GENERATION_ENV.into(), "current".into());
-    let (session, stream) = rt.spawn(spawn).unwrap();
-    let mut ready = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while !ready.windows(5).any(|bytes| bytes == b"ready") {
-        assert!(Instant::now() < deadline, "test child did not become ready");
-        if let Ok(super::super::runtime::TestOutput::Stream(bytes)) =
-            stream.recv_status_timeout(IDLE_MONITOR_POLL)
-        {
-            ready.extend(bytes);
-        }
-    }
-    let wait_for_status = |expected: SessionActivityState, expected_source: &str| {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            assert!(
-                Instant::now() < deadline,
-                "missing {expected_source} {expected:?}"
-            );
-            if let Ok(super::super::runtime::TestOutput::AgentObservation(observation)) =
-                stream.recv_status_timeout(IDLE_MONITOR_POLL)
-            {
-                let state = if observation.activity == super::super::status::Activity::Working {
-                    SessionActivityState::Busy
-                } else {
-                    SessionActivityState::Idle
-                };
-                if state == expected {
-                    assert_eq!(
-                        observation.activity,
-                        if expected == SessionActivityState::Busy {
-                            super::super::status::Activity::Working
-                        } else {
-                            super::super::status::Activity::Ready
-                        }
-                    );
-                    assert_eq!(
-                        observation.outcome == Some(super::super::status::TurnOutcome::Interrupted),
-                        expected_source != "hook"
-                    );
-                    break;
-                }
-            }
-        }
-    };
-    for (interrupt, source) in [
-        (b"\x03".as_slice(), "input-interrupt"),
-        (b"\x1b", "input-escape"),
-        (b"\x1b[99;5u", "input-interrupt"),
-        (b"\x1b[27u", "input-escape"),
+fn interrupt_key_recognizes_raw_and_kitty_cancel_keys_and_ignores_editing_and_pastes() {
+    for (bytes, expected) in [
+        (
+            b"\x03".as_slice(),
+            Some(super::super::state::CTRL_C_INTERRUPT),
+        ),
+        (b"\x1b", Some(super::super::state::ESCAPE_INTERRUPT)),
+        (b"\x1b[99;5u", Some(super::super::state::CTRL_C_INTERRUPT)),
+        (b"\x1b[27u", Some(super::super::state::ESCAPE_INTERRUPT)),
+        (b"\x1b[A", None),
+        (b"\x1bd", None),
+        (b"\x1b[100;3u", None),
+        (b"\x1b[13;2u", None),
+        (b"x", None),
+        (b"\x1b[200~\x03\x1b[201~", None),
+        (b"\x1b[200~\x1b\x1b[201~", None),
+        (b"\x1b[200~\x1b[27u\x1b[99;5u\x1b[201~", None),
     ] {
-        admit_hook(
-            &rt,
-            "interrupt",
-            crate::model::Runtime::ClaudeCode,
-            "PreToolUse",
-            serde_json::json!({"tool_name":"AskUserQuestion"}),
-        );
-        wait_for_status(SessionActivityState::Busy, "hook");
-        for bytes in [
-            b"\x1b[A".as_slice(),
-            b"\x1bd",
-            b"\x1b[100;3u",
-            b"\x1b[13;2u",
-            b"x",
-            b"\x1b[200~\x03\x1b[201~",
-            b"\x1b[200~\x1b\x1b[201~",
-            b"\x1b[200~\x1b[27u\x1b[99;5u\x1b[201~",
-        ] {
-            rt.send_bytes(&session, bytes).unwrap();
-        }
-        let deadline = Instant::now() + IDLE_MONITOR_POLL * 3;
-        while Instant::now() < deadline {
-            assert!(!matches!(
-                stream.recv_status_timeout(IDLE_MONITOR_POLL),
-                Ok(super::super::runtime::TestOutput::AgentObservation(
-                    super::super::status::AgentObservation {
-                        outcome: Some(super::super::status::TurnOutcome::Interrupted),
-                        ..
-                    }
-                ))
-            ));
-        }
-        rt.send_bytes(&session, interrupt).unwrap();
-        wait_for_status(SessionActivityState::Idle, source);
+        assert_eq!(interrupt_key(bytes), expected, "bytes={bytes:?}");
     }
-    // Cancelling a dialog can continue the turn without another prompt.
-    admit_hook(
-        &rt,
-        "interrupt",
-        crate::model::Runtime::ClaudeCode,
-        "PreToolUse",
-        serde_json::json!({}),
-    );
-    wait_for_status(SessionActivityState::Busy, "hook");
-    rt.stop(&session).unwrap();
-}
-
-#[test]
-#[cfg(unix)]
-fn claude_streamed_kitty_escape_without_stop_allows_a_recovery_turn() {
-    use super::super::status::{Activity, TurnOutcome};
-
-    let rt = PtyRuntime::new();
-    let mut spawn = spec("stream", "/bin/cat", &[]);
-    spawn.agent_runtime = Some(crate::model::Runtime::ClaudeCode);
-    spawn.env.insert(GENERATION_ENV.into(), "current".into());
-    let (session, stream) = rt.spawn(spawn).unwrap();
-    // The live #783 stream ended after UserPromptSubmit with no Stop or tool record.
-    admit_hook(
-        &rt,
-        "stream",
-        crate::model::Runtime::ClaudeCode,
-        "UserPromptSubmit",
-        serde_json::json!({"session_id":"main","prompt_id":"stream"}),
-    );
-    rt.send_bytes(&session, b"\x1b[27u").unwrap();
-    let read_observations = || {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        let mut values = Vec::new();
-        while values.len() < 2 && Instant::now() < deadline {
-            if let Ok(super::super::runtime::TestOutput::AgentObservation(value)) =
-                stream.recv_status_timeout(IDLE_MONITOR_POLL)
-            {
-                values.push(value);
-            }
-        }
-        assert_eq!(values.len(), 2);
-        values
-    };
-    let values = read_observations();
-    assert_eq!(values[0].activity, Activity::Working);
-    assert_eq!(values[1].activity, Activity::Ready);
-    assert_eq!(values[1].outcome, Some(TurnOutcome::Interrupted));
-    assert!(values[1].interactions.is_empty());
-    assert_eq!(values[1].detail, None);
-
-    for event in ["UserPromptSubmit", "Stop"] {
-        admit_hook(
-            &rt,
-            "stream",
-            crate::model::Runtime::ClaudeCode,
-            event,
-            serde_json::json!({"session_id":"main","prompt_id":"recovery"}),
-        );
-    }
-    let values = read_observations();
-    assert_eq!(values[0].activity, Activity::Working);
-    assert_eq!(values[0].outcome, None);
-    assert_eq!(values[1].activity, Activity::Ready);
-    assert_eq!(values[1].outcome, Some(TurnOutcome::Completed));
-    rt.stop(&session).unwrap();
 }
 
 #[test]
@@ -2592,39 +2676,142 @@ fn windows_hook_bridge(
 #[test]
 #[cfg(windows)]
 fn codex_admitted_hooks_bridge_failure_and_teardown_windows() {
-    use super::super::status::{Activity, TurnOutcome};
-    let values = windows_hook_bridge(
-        crate::model::Runtime::Codex,
+    use super::super::state::agent::AgentEvent;
+    let rt = PtyRuntime::new();
+    let mut spawn = spec(
         "codex-hooks",
-        &[(
-            runner_core::protocol::hook::GENERATION_ENV,
-            "current".into(),
-        )],
-        |rt| {
-            for event in ["UserPromptSubmit", "Stop", "PreToolUse", "Interrupt"] {
-                admit_hook(
-                    rt,
-                    "codex-hooks",
-                    crate::model::Runtime::Codex,
-                    event,
-                    serde_json::json!({"session_id":"main","turn_id":"one"}),
-                );
+        "cmd",
+        &["/d", "/c", "ping -n 30 127.0.0.1 >nul"],
+    );
+    spawn.agent_runtime = Some(crate::model::Runtime::Codex);
+    spawn.env.insert(
+        runner_core::protocol::hook::GENERATION_ENV.into(),
+        "current".into(),
+    );
+    let (session, stream) = rt.spawn(spawn).unwrap();
+    let mut handshake = HostHandshake::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !handshake.answered && Instant::now() < deadline {
+        match stream.recv_timeout(Duration::from_millis(50)) {
+            Ok(RuntimeOutput::Stream(bytes)) => handshake.observe(&rt, &session, &bytes),
+            Ok(RuntimeOutput::StatusBridgeFailed) => {
+                panic!("Codex program-status runtime must not emit StatusBridgeFailed")
             }
-        },
-        4,
+            Ok(RuntimeOutput::AgentEvent { event, .. }) => {
+                panic!("unexpected Codex agent event before hooks: {event:?}")
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(
+        handshake.answered,
+        "host never asked for the cursor position"
     );
-    assert_eq!(
-        values.iter().map(|v| v.activity).collect::<Vec<_>>(),
-        [
-            Activity::Working,
-            Activity::Ready,
-            Activity::Working,
-            Activity::Unavailable
-        ]
+    let thread = uuid::Uuid::new_v4().to_string();
+    admit_hook(
+        &rt,
+        "codex-hooks",
+        crate::model::Runtime::Codex,
+        "SessionStart",
+        serde_json::json!({"session_id":thread,"source":"startup","transcript_path":null}),
     );
-    assert_eq!(
-        values.last().unwrap().outcome,
-        Some(TurnOutcome::Interrupted)
+    for (event, turn) in [
+        ("UserPromptSubmit", "one"),
+        ("Stop", "one"),
+        ("PreToolUse", "one"),
+        ("Interrupt", "one"),
+        // Final valid hook acts as a FIFO fence proving the removed status hooks were drained.
+        ("UserPromptSubmit", "two"),
+    ] {
+        admit_hook(
+            &rt,
+            "codex-hooks",
+            crate::model::Runtime::Codex,
+            event,
+            serde_json::json!({"session_id":thread,"turn_id":turn}),
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_key = false;
+    let mut started = 0usize;
+    let mut confirmed = 0usize;
+    while !(saw_key && started >= 1 && confirmed >= 2) && Instant::now() < deadline {
+        match stream.recv_timeout(Duration::from_millis(50)) {
+            Ok(RuntimeOutput::ConversationStart(id)) if id == thread => saw_key = true,
+            Ok(RuntimeOutput::AgentEvent {
+                event:
+                    AgentEvent::ProgramSessionStarted {
+                        conversation_changed: false,
+                        compacted: false,
+                    },
+                ..
+            }) => started += 1,
+            Ok(RuntimeOutput::AgentEvent {
+                event:
+                    AgentEvent::ProgramTurnConfirmed {
+                        conversation_changed: false,
+                        ..
+                    },
+                ..
+            }) => confirmed += 1,
+            Ok(RuntimeOutput::AgentEvent { event, .. }) => {
+                panic!("removed Codex status hook must not emit agent event: {event:?}")
+            }
+            Ok(RuntimeOutput::StatusBridgeFailed) => {
+                panic!("Codex program-status runtime must not emit StatusBridgeFailed")
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(saw_key);
+    assert_eq!(started, 1);
+    assert_eq!(confirmed, 2);
+
+    // Retiring the identity hook route signals ProgramIdentityUnavailable (never StatusBridgeFailed).
+    rt.hooks.retire(&session.session_id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut unavailable = false;
+    while !unavailable && Instant::now() < deadline {
+        match stream.recv_timeout(Duration::from_millis(50)) {
+            Ok(RuntimeOutput::StatusBridgeFailed) => {
+                panic!("Codex identity hook retirement must not emit StatusBridgeFailed")
+            }
+            Ok(RuntimeOutput::AgentEvent {
+                event: AgentEvent::ProgramIdentityUnavailable,
+                ..
+            }) => unavailable = true,
+            Ok(RuntimeOutput::AgentEvent { event, .. }) => {
+                panic!("unexpected Codex agent event after retirement: {event:?}")
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    assert!(
+        unavailable,
+        "codex-hooks: identity bridge loss not reported"
+    );
+
+    rt.stop(&session).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut closed = false;
+    while !closed && Instant::now() < deadline {
+        match stream.recv_timeout(Duration::from_millis(50)) {
+            Ok(RuntimeOutput::StatusBridgeFailed) => {
+                panic!("Codex identity hook teardown must not emit StatusBridgeFailed")
+            }
+            Ok(RuntimeOutput::AgentEvent { event, .. }) => {
+                panic!("unexpected Codex agent event during teardown: {event:?}")
+            }
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => closed = true,
+        }
+    }
+    assert!(
+        closed,
+        "codex-hooks: hook watcher kept the output channel alive"
     );
 }
 
@@ -2718,6 +2905,7 @@ fn hook_status_argv_survives_a_batch_shim_launch_windows() {
                 model: Some("fixture-model-with-a-long-name"),
                 effort: Some("xhigh"),
                 codex_speed: None,
+                codex_tui_workspace: false,
                 system_prompt: None,
                 first_turn: None,
                 mission: false,
@@ -2811,9 +2999,134 @@ fn conversation_update_finishing_after_eof_is_not_forwarded() {
         tx,
         Arc::new(AtomicBool::new(false)),
         done.clone(),
-        Some(Box::new(ClosingWatcher(done))),
+        Some(HookMonitor {
+            watcher: Box::new(ClosingWatcher(done)),
+            program_status_primary: false,
+        }),
     );
     assert!(rx
         .try_iter()
         .all(|event| !matches!(event, RuntimeOutput::ConversationStart(_))));
+}
+
+#[test]
+fn apply_command_env_strips_inherited_and_case_aliased_env_removals() {
+    let mut agy_spec = spec("agy-update", "agy", &["update"]);
+    agy_spec.env.insert("KEEP_SPEC".into(), "ok".into());
+    agy_spec
+        .env
+        .insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
+    agy_spec
+        .env
+        .insert("agy_cli_disable_auto_update".into(), "true".into());
+    agy_spec.remove_env("AGY_CLI_DISABLE_AUTO_UPDATE", true);
+
+    // Windows-style case-folded removal clears every case alias from inherited
+    // base env as well as spec.env while keeping unrelated variables.
+    let mut win_cmd = CommandBuilder::new("agy");
+    win_cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    win_cmd.env("agy_cli_disable_auto_update", "true");
+    win_cmd.env("Agy_Cli_Disable_Auto_Update", "true");
+    win_cmd.env("KEEP_INHERITED", "1");
+    apply_command_env(&mut win_cmd, &agy_spec, "/bin", 80, 24, true).unwrap();
+    assert!(!win_cmd
+        .iter_full_env_as_str()
+        .any(|(k, _)| k.eq_ignore_ascii_case("AGY_CLI_DISABLE_AUTO_UPDATE")));
+    assert_eq!(win_cmd.get_env("KEEP_INHERITED"), Some("1".as_ref()));
+    assert_eq!(win_cmd.get_env("KEEP_SPEC"), Some("ok".as_ref()));
+
+    // Unix-style exact removal strips AGY_CLI_DISABLE_AUTO_UPDATE without
+    // touching unrelated variables, and specs without env_remove keep it.
+    let mut unix_spec = spec("agy-update-unix", "agy", &["update"]);
+    unix_spec.remove_env("AGY_CLI_DISABLE_AUTO_UPDATE", false);
+    let mut unix_cmd = CommandBuilder::new("agy");
+    unix_cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    unix_cmd.env("KEEP_INHERITED", "1");
+    apply_command_env(&mut unix_cmd, &unix_spec, "/bin", 80, 24, false).unwrap();
+    assert!(unix_cmd.get_env("AGY_CLI_DISABLE_AUTO_UPDATE").is_none());
+    assert_eq!(unix_cmd.get_env("KEEP_INHERITED"), Some("1".as_ref()));
+
+    let other_spec = spec("codex-update", "codex", &["update"]);
+    let mut other_cmd = CommandBuilder::new("codex");
+    other_cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+    apply_command_env(&mut other_cmd, &other_spec, "/bin", 80, 24, cfg!(windows)).unwrap();
+    assert_eq!(
+        other_cmd.get_env("AGY_CLI_DISABLE_AUTO_UPDATE"),
+        Some("true".as_ref())
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn spawn_with_base_command_omits_inherited_disable_auto_update_for_agy_update() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let script = "#!/bin/sh\nprintf 'auto=%s\\n' \"${AGY_CLI_DISABLE_AUTO_UPDATE-UNSET}\"\n";
+    for name in ["agy", "codex"] {
+        let path = dir.path().join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let state = crate::test_support::test_core();
+    {
+        let mut env = state.runtime_shell_env.write().unwrap();
+        env.path = Some(dir.path().display().to_string());
+        env.vars.insert(
+            crate::runtime_status::TEST_ISOLATE_PATH_ENV.into(),
+            "1".into(),
+        );
+        env.vars
+            .insert("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into());
+    }
+    state.runtime_discovery.write().unwrap().checking = false;
+
+    let collect_output = |rt: &PtyRuntime, spec: SpawnSpec| -> String {
+        let mut base = CommandBuilder::new(&spec.command);
+        base.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        let (_session, stream) = rt.spawn_with_base_command(spec, base).unwrap();
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match stream.recv_timeout(remaining) {
+                Ok(RuntimeOutput::Stream(bytes)) => out.extend_from_slice(&bytes),
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => break,
+            }
+        }
+        String::from_utf8_lossy(&out).into_owned()
+    };
+
+    let rt = PtyRuntime::new();
+    let agy_spec = crate::ops::runtime::runtime_update_spawn_spec(
+        &state,
+        crate::model::Runtime::Antigravity,
+        (80, 24),
+    )
+    .unwrap();
+    let agy_output = collect_output(&rt, agy_spec);
+    assert!(
+        agy_output.contains("auto=UNSET"),
+        "expected inherited AGY_CLI_DISABLE_AUTO_UPDATE to be unset for agy update, got: {agy_output:?}"
+    );
+
+    let codex_spec = crate::ops::runtime::runtime_update_spawn_spec(
+        &state,
+        crate::model::Runtime::Codex,
+        (80, 24),
+    )
+    .unwrap();
+    assert!(codex_spec.env_remove.is_empty());
+    let codex_output = collect_output(&rt, codex_spec);
+    assert!(
+        codex_output.contains("auto=true"),
+        "expected other update commands to keep inherited env untouched, got: {codex_output:?}"
+    );
+    rt.drain_workers();
 }

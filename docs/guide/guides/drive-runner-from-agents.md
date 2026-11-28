@@ -24,19 +24,19 @@ From a shell, start the mission and follow its feed yourself. When an agent in a
 Write a UTF-8 `brief.md` containing the task, directory assumptions, validation and authorized Git actions. In a macOS shell, run:
 
 ```sh
-mission=$(runner mission start --crew "Pair coding crew" --title "Fix the login bug" --cwd /absolute/path/to/project --goal-file brief.md -q)
+mission=$(runner mission start --crew "Pair coding" --title "Fix the login bug" --cwd /absolute/path/to/project --goal-file brief.md -q)
 runner mission feed "$mission" --follow --json
 ```
 
 In Windows PowerShell:
 
 ```powershell
-$mission = runner mission start --crew "Pair coding crew" --title "Fix the login bug" --cwd 'C:\Users\you\src\project' --goal-file brief.md -q
+$mission = runner mission start --crew "Pair coding" --title "Fix the login bug" --cwd 'C:\Users\you\src\project' --goal-file brief.md -q
 if ($LASTEXITCODE -ne 0) { throw 'Mission start failed' }
 runner mission feed $mission --follow --json
 ```
 
-Replace the crew name, title and directory with yours. `--goal-file -` reads standard input; a file path avoids shell-specific input-redirection differences. Use `--project "My app"` instead of `--cwd` when the project already names the folder.
+Replace the crew name, title and directory with yours. `--goal-file -` reads standard input; a file path avoids shell-specific input-redirection differences. Use `--project "My app"` instead of `--cwd` when the project already names the folder. Pass `--worktree <branch>` (with optional `--base <ref>`) on `runner mission start` or `runner chat start` to create or reuse a linked worktree under `.worktrees/` for that launch, or manage them separately with `runner worktree create|list|remove` (see [CLI reference](../reference/cli.md#runner-worktree)). Setup creates the **Pair coding** starter crew unless opted out; if no crews exist yet, omitting `--crew` prints how to create one.
 
 The follower displays new events until the mission ends or all its sessions exit. Pressing **Ctrl+C** ends your follower; it does not stop the mission. Leave it running in one terminal and use another for commands.
 
@@ -74,7 +74,7 @@ runner mission archive <mission-id>
 
 Add `--note <text>`, or `--note-file <path>` (`-` reads stdin), when an answer needs a condition the choices don't carry. The member gets the choice and the note in one inbox message. A blank note is refused. The note goes to the member who asked: the app's mission feed shows only the choice.
 
-Inside a mission, members can use `runner msg post --to reviewer "Ready for review"` and `runner msg read` without supplying a mission ID. Outside a mission, writes need `--mission`. An outside caller without `--as` speaks as the person; do not use `--as` to impersonate another member.
+Inside a mission, members can use `runner msg post --to reviewer "Ready for review"` and `runner msg read` without supplying a mission ID. Inside a mission, `msg post`, `signal`, and `ask` apply only to the caller's own mission; passing `--mission` for another mission is refused. Outside a mission, writes need `--mission`. An outside caller without `--as` speaks as the person; do not use `--as` to impersonate another member.
 
 Runner pushes inbox notifications to every mission member. When waiting for a teammate and no independent work remains, finish your turn. Do not start a feed watcher, poll, or sleep-loop to wait for messages. Iterate with teammates across turns. Bounded diagnostic inspection, independent work and watching CI for an authorized PR remain valid.
 

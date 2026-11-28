@@ -217,27 +217,32 @@ pub(super) const MIGRATIONS: &[(i64, &str, bool)] = &[
     ),
     (
         31,
-        include_str!("../../migrations/0031_mission_review.sql"),
+        include_str!("../../migrations/0031_onboarding_completed.sql"),
         false,
     ),
     (
         32,
-        include_str!("../../migrations/0032_mission_budget.sql"),
+        include_str!("../../migrations/0032_mission_review.sql"),
         false,
     ),
     (
         33,
-        include_str!("../../migrations/0033_mission_budget_basis.sql"),
+        include_str!("../../migrations/0033_mission_budget.sql"),
         false,
     ),
     (
         34,
-        include_str!("../../migrations/0034_mission_usage_call.sql"),
+        include_str!("../../migrations/0034_mission_budget_basis.sql"),
         false,
     ),
     (
         35,
-        include_str!("../../migrations/0035_mission_budget_config.sql"),
+        include_str!("../../migrations/0035_mission_usage_call.sql"),
+        false,
+    ),
+    (
+        36,
+        include_str!("../../migrations/0036_mission_budget_config.sql"),
         false,
     ),
 ];
@@ -292,6 +297,9 @@ pub(super) fn apply_migration(
         }
         if version == 26 {
             backfill_0026_launch_definitions(&tx)?;
+        }
+        if version == 31 {
+            backfill_0031_onboarding_completed(&tx)?;
         }
         if foreign_keys_off {
             let mut check = tx.prepare("PRAGMA foreign_key_check")?;
@@ -608,6 +616,25 @@ fn backfill_0026_launch_definitions(tx: &rusqlite::Transaction) -> rusqlite::Res
             }
             Err(error) => log::warn!("session {} launch definition conversion: {error}", row.id),
         }
+    }
+    Ok(())
+}
+
+fn backfill_0031_onboarding_completed(tx: &rusqlite::Transaction) -> Result<()> {
+    let has_user_history: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sessions LIMIT 1)
+             OR EXISTS (SELECT 1 FROM missions LIMIT 1)
+             OR EXISTS (SELECT 1 FROM crews WHERE id != ?1 LIMIT 1)
+             OR EXISTS (SELECT 1 FROM roles WHERE id NOT IN (?2, ?3) LIMIT 1)",
+        params![
+            super::seed::SEED_CREW_ID,
+            super::seed::SEED_CODER_ROLE_ID,
+            super::seed::SEED_REVIEWER_ROLE_ID
+        ],
+        |row| row.get(0),
+    )?;
+    if has_user_history {
+        super::app_state::mark_onboarding_completed_conn(tx)?;
     }
     Ok(())
 }

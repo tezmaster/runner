@@ -1,18 +1,17 @@
 //! Installed agent CLI versions and whether a newer one exists (#533).
 //!
 //! The installed version is the first semver token `<command> --version`
-//! prints. "Newer" comes from the npm registry's `latest` dist-tag, which
-//! every supported CLI publishes at the version it ships natively, so one
-//! endpoint covers native, npm and Homebrew installs. Every failure degrades
-//! to showing the version alone.
+//! prints. "Newer" comes from either the npm registry's dist-tag (`latest` or
+//! Claude Code's configured channel) or a runtime's HTTPS JSON release
+//! manifest (Antigravity CLI). Every failure degrades to showing the version
+//! alone.
 
-use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
-    effective_runtime_command, RuntimeCommandSource, SharedDiscoveryState, SharedShellEnv,
+    candidate_runtime_command, RuntimeCommandSource, SharedDiscoveryState, SharedShellEnv,
 };
 use crate::db::DbPool;
 use crate::events::EventChannel;
@@ -26,13 +25,21 @@ const LATEST_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 #[derive(Debug, Clone, Default)]
 pub(crate) struct VersionDiscovery {
     installed: HashMap<Runtime, Probe>,
-    /// The newest probe started per runtime: its command and generation.
-    /// Only that probe may store its result; older ones are superseded.
-    probing: HashMap<Runtime, (String, u64)>,
+    /// The newest probe started per runtime (async or sync). Only that
+    /// probe's generation may commit its result into `installed` or retire
+    /// `probing[runtime]`.
+    probing: HashMap<Runtime, ActiveProbe>,
+    /// Currently running `EventChannel`-backed background workers per runtime.
+    in_flight_async: HashMap<Runtime, ActiveProbe>,
+    /// A `changed` result committed by an `events: None` sync probe while a
+    /// matching background worker was still in flight; cleared once that worker
+    /// or a newer channeled probe delivers `runtime/changed`.
+    pending_async_notify: HashMap<Runtime, u64>,
     next_probe: u64,
     latest: HashMap<Runtime, Latest>,
-    /// The newest npm check started per runtime: its tag and generation.
-    /// A check for another tag supersedes it, like an override does a probe.
+    /// The newest remote check started per runtime: its source key (npm tag or
+    /// manifest URL) and generation. A check for another source supersedes it,
+    /// like an override does a probe.
     checking: HashMap<Runtime, (&'static str, u64)>,
     next_check: u64,
     /// A check asked for while discovery was still resolving executables;
@@ -51,17 +58,88 @@ struct HelpCacheKey {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExecutableFingerprint {
+    modified_ns: Option<u128>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+pub(crate) fn executable_fingerprint(command: &str) -> Option<ExecutableFingerprint> {
+    let metadata = std::fs::metadata(command).ok()?;
+    let modified_ns = metadata
+        .modified()
+        .ok()
+        .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|elapsed| elapsed.as_nanos());
+    #[cfg(unix)]
+    let (dev, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        (metadata.dev(), metadata.ino())
+    };
+    Some(ExecutableFingerprint {
+        modified_ns,
+        len: metadata.len(),
+        #[cfg(unix)]
+        dev,
+        #[cfg(unix)]
+        ino,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Probe {
     command: String,
+    fingerprint: Option<ExecutableFingerprint>,
     version: Option<String>,
+}
+
+impl Probe {
+    fn matches(&self, command: &str, fingerprint: Option<&ExecutableFingerprint>) -> bool {
+        self.command == command && self.fingerprint.as_ref() == fingerprint
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveProbe {
+    command: String,
+    fingerprint: Option<ExecutableFingerprint>,
+    generation: u64,
 }
 
 #[derive(Debug, Clone)]
 struct Latest {
-    /// The npm dist-tag this answer came from.
+    /// The upstream source key (npm dist-tag or manifest URL) this answer came from.
     tag: &'static str,
     version: String,
     fetched_at: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LatestSource {
+    Npm {
+        package: &'static str,
+        tag: &'static str,
+    },
+    ManifestUrl(&'static str),
+}
+
+impl LatestSource {
+    fn url(self) -> String {
+        match self {
+            Self::Npm { package, tag } => format!("https://registry.npmjs.org/{package}/{tag}"),
+            Self::ManifestUrl(url) => url.to_owned(),
+        }
+    }
+
+    fn cache_key(self) -> &'static str {
+        match self {
+            Self::Npm { tag, .. } => tag,
+            Self::ManifestUrl(url) => url,
+        }
+    }
 }
 
 impl VersionDiscovery {
@@ -71,6 +149,7 @@ impl VersionDiscovery {
             runtime,
             Probe {
                 command: command.into(),
+                fingerprint: executable_fingerprint(command),
                 version: version.map(str::to_owned),
             },
         );
@@ -83,10 +162,118 @@ impl VersionDiscovery {
 
     /// The probed version of `command`, if the last probe ran that command.
     pub(crate) fn installed(&self, runtime: Runtime, command: &str) -> Option<&str> {
+        let fingerprint = executable_fingerprint(command);
         self.installed
             .get(&runtime)
-            .filter(|probe| probe.command == command)
+            .filter(|probe| probe.matches(command, fingerprint.as_ref()))
             .and_then(|probe| probe.version.as_deref())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_in_flight_async(&self, runtime: Runtime) -> bool {
+        self.in_flight_async.contains_key(&runtime)
+    }
+
+    pub(crate) fn probed(&self, runtime: Runtime, command: &str) -> Option<Option<&str>> {
+        let fingerprint = executable_fingerprint(command);
+        self.installed
+            .get(&runtime)
+            .filter(|probe| probe.matches(command, fingerprint.as_ref()))
+            .map(|probe| probe.version.as_deref())
+    }
+
+    fn commit_probe(&mut self, runtime: Runtime, probe: Probe) -> bool {
+        let previous = self.installed.insert(runtime, probe.clone());
+        let changed = previous.as_ref() != Some(&probe);
+        if changed {
+            let binary_replaced = previous.as_ref().is_some_and(|prev| {
+                prev.command == probe.command && prev.fingerprint != probe.fingerprint
+            });
+            self.help_flags.retain(|key, _| {
+                key.command != probe.command || (!binary_replaced && key.version == probe.version)
+            });
+        }
+        changed
+    }
+
+    /// Records an already-validated override probe after persistence succeeds,
+    /// superseding any older in-flight probe so a stale result cannot win later.
+    pub(crate) fn record_override_probe(
+        &mut self,
+        runtime: Runtime,
+        command: String,
+        fingerprint: Option<ExecutableFingerprint>,
+        version: Option<String>,
+    ) -> bool {
+        self.next_probe += 1;
+        self.probing.remove(&runtime);
+        self.in_flight_async.remove(&runtime);
+        self.pending_async_notify.remove(&runtime);
+        self.commit_probe(
+            runtime,
+            Probe {
+                command,
+                fingerprint,
+                version,
+            },
+        )
+    }
+
+    fn begin_sync_probe(&mut self, runtime: Runtime, command: &str) -> Option<u64> {
+        if self.probed(runtime, command).is_some() {
+            return None;
+        }
+        let fingerprint = executable_fingerprint(command);
+        self.next_probe += 1;
+        let generation = self.next_probe;
+        self.probing.insert(
+            runtime,
+            ActiveProbe {
+                command: command.to_owned(),
+                fingerprint,
+                generation,
+            },
+        );
+        Some(generation)
+    }
+
+    fn finish_sync_probe(
+        &mut self,
+        runtime: Runtime,
+        generation: u64,
+        command: String,
+        version: Option<String>,
+        has_events: bool,
+    ) -> bool {
+        let Some(active) = self.probing.get(&runtime) else {
+            return false;
+        };
+        if active.generation != generation {
+            return false;
+        }
+        let fingerprint = active.fingerprint.clone();
+        self.probing.remove(&runtime);
+        let probe = Probe {
+            command,
+            fingerprint,
+            version,
+        };
+        let changed = self.commit_probe(runtime, probe.clone());
+        if has_events {
+            let pending = self.pending_async_notify.remove(&runtime).is_some();
+            return changed || pending;
+        }
+        if let Some(async_probe) = self
+            .in_flight_async
+            .get(&runtime)
+            .filter(|active| active.command == probe.command)
+        {
+            if changed {
+                self.pending_async_notify
+                    .insert(runtime, async_probe.generation);
+            }
+        }
+        false
     }
 
     /// The npm `latest` version when it is newer than `installed`.
@@ -100,33 +287,45 @@ impl VersionDiscovery {
     /// Either way the runtime is now on `command`, so a probe still running
     /// for another command is superseded and its result will be discarded.
     fn begin_probe(&mut self, runtime: Runtime, command: &str, force: bool) -> Option<u64> {
+        let fingerprint = executable_fingerprint(command);
         let running = self
-            .probing
+            .in_flight_async
             .get(&runtime)
-            .is_some_and(|(running, _)| running == command);
+            .is_some_and(|probe| probe.command == command && probe.fingerprint == fingerprint);
         let answered = self
             .installed
             .get(&runtime)
-            .is_some_and(|probe| probe.command == command);
+            .is_some_and(|probe| probe.matches(command, fingerprint.as_ref()));
         if !force && running {
             return None;
         }
         if !force && answered {
             self.probing.remove(&runtime);
+            self.in_flight_async.remove(&runtime);
             return None;
         }
         if force {
             self.help_flags.retain(|key, _| key.command != command);
         }
         self.next_probe += 1;
-        self.probing
-            .insert(runtime, (command.to_owned(), self.next_probe));
-        Some(self.next_probe)
+        let generation = self.next_probe;
+        let probe = ActiveProbe {
+            command: command.to_owned(),
+            fingerprint,
+            generation,
+        };
+        self.probing.insert(runtime, probe.clone());
+        self.in_flight_async.insert(runtime, probe);
+        if let Some(pending_gen) = self.pending_async_notify.get_mut(&runtime) {
+            *pending_gen = generation;
+        }
+        Some(generation)
     }
 
     /// Stores the result of the newest probe for `runtime` and reports
     /// whether the shown version changed. A superseded probe — an override
-    /// set while it ran, or a later forced probe — is discarded.
+    /// set while it ran, a later forced probe, or a newer sync probe — is
+    /// discarded without evicting the newer probe's state.
     fn finish_probe(
         &mut self,
         runtime: Runtime,
@@ -135,20 +334,68 @@ impl VersionDiscovery {
         version: Option<String>,
     ) -> bool {
         if self
-            .probing
+            .in_flight_async
             .get(&runtime)
-            .is_none_or(|(_, newest)| *newest != generation)
+            .is_some_and(|active| active.generation == generation)
         {
+            self.in_flight_async.remove(&runtime);
+        }
+        let Some(active) = self.probing.get(&runtime) else {
+            if self
+                .pending_async_notify
+                .get(&runtime)
+                .is_some_and(|pending| *pending == generation)
+            {
+                self.pending_async_notify.remove(&runtime);
+                return true;
+            }
+            return false;
+        };
+        if active.generation != generation {
+            if self
+                .pending_async_notify
+                .get(&runtime)
+                .is_some_and(|pending| *pending == generation)
+            {
+                self.pending_async_notify.remove(&runtime);
+                return true;
+            }
             return false;
         }
+        let fingerprint = active.fingerprint.clone();
         self.probing.remove(&runtime);
-        let probe = Probe { command, version };
-        let changed = self.installed.insert(runtime, probe.clone()) != Some(probe.clone());
-        if changed {
+        let pending = self.pending_async_notify.remove(&runtime).is_some();
+        let changed = self.commit_probe(
+            runtime,
+            Probe {
+                command,
+                fingerprint,
+                version,
+            },
+        );
+        changed || pending
+    }
+
+    pub(crate) fn clear_runtime_probe(&mut self, runtime: Runtime) -> bool {
+        self.next_probe += 1;
+        let removed = self.installed.remove(&runtime);
+        if let Some(probe) = &removed {
             self.help_flags
-                .retain(|key, _| key.command != probe.command || key.version == probe.version);
+                .retain(|key, _| key.command != probe.command);
         }
-        changed
+        self.probing.remove(&runtime);
+        self.in_flight_async.remove(&runtime);
+        self.pending_async_notify.remove(&runtime);
+        removed.is_some()
+    }
+
+    pub(super) fn clear_probes(&mut self) {
+        self.next_probe += 1;
+        self.installed.clear();
+        self.probing.clear();
+        self.in_flight_async.clear();
+        self.pending_async_notify.clear();
+        self.help_flags.clear();
     }
 
     pub(super) fn clear_help_flags(&mut self, command: Option<&str>) {
@@ -224,40 +471,12 @@ impl VersionDiscovery {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Version {
-    core: [u64; 3],
-    prerelease: bool,
-}
-
-fn parse_semver(token: &str) -> Option<Version> {
-    let token = token.strip_prefix('v').unwrap_or(token);
-    let token = token.split('+').next()?;
-    let (core, prerelease) = match token.split_once('-') {
-        Some((core, prerelease)) if !prerelease.is_empty() => (core, true),
-        Some(_) => return None,
-        None => (token, false),
-    };
-    let mut parts = core.split('.');
-    let mut numbers = [0; 3];
-    for number in &mut numbers {
-        let part = parts.next()?;
-        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        *number = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(Version {
-        core: numbers,
-        prerelease,
-    })
+fn parse_semver(token: &str) -> Option<()> {
+    runner_core::protocol::runtime_metadata::version_is_semver(token).then_some(())
 }
 
 pub(crate) fn below_minimum(installed: Option<&str>, minimum: Option<&str>) -> bool {
-    match (installed, minimum) {
-        (Some(installed), Some(minimum)) => is_newer(minimum, installed),
-        _ => false,
-    }
+    runner_core::protocol::runtime_metadata::version_below(installed, minimum)
 }
 
 /// The first semver-looking token in `--version` output: `2.1.266 (Claude
@@ -274,14 +493,7 @@ pub(crate) fn parse_version(output: &[u8]) -> Option<String> {
 /// Whether `latest` is a newer release than `installed`. A prerelease of the
 /// same version counts as older; two prereleases of it count as equal.
 pub(crate) fn is_newer(latest: &str, installed: &str) -> bool {
-    let (Some(latest), Some(installed)) = (parse_semver(latest), parse_semver(installed)) else {
-        return false;
-    };
-    match latest.core.cmp(&installed.core) {
-        Ordering::Greater => true,
-        Ordering::Less => false,
-        Ordering::Equal => installed.prerelease && !latest.prerelease,
-    }
+    runner_core::protocol::runtime_metadata::version_is_newer(latest, installed)
 }
 
 pub(crate) fn installed_command(
@@ -290,10 +502,56 @@ pub(crate) fn installed_command(
     shell_env: &SharedShellEnv,
     discovery: &SharedDiscoveryState,
 ) -> Option<String> {
-    effective_runtime_command(runtime, pool, shell_env, discovery)
+    candidate_runtime_command(runtime, pool, shell_env, discovery)
         .ok()
         .filter(|command| command.source != RuntimeCommandSource::Catalog)
         .map(|command| command.command)
+}
+
+pub(crate) fn probe_command_version(command: &str, env: &LoginShellEnv) -> Option<String> {
+    super::models::command_output(command, &["--version"], env, PROBE_TIMEOUT)
+        .and_then(|output| parse_version(&output))
+}
+
+pub(crate) fn ensure_probed(
+    runtime: Runtime,
+    command: &str,
+    shell_env: &SharedShellEnv,
+    discovery: &SharedDiscoveryState,
+    events: Option<&EventChannel>,
+) -> Option<String> {
+    let generation = {
+        let Ok(mut state) = discovery.write() else {
+            return None;
+        };
+        if let Some(cached) = state.versions.probed(runtime, command) {
+            return cached.map(str::to_owned);
+        }
+        state.versions.begin_sync_probe(runtime, command)
+    };
+    let env = shell_env.read().map(|env| env.clone()).unwrap_or_default();
+    let version = probe_command_version(command, &env);
+    log::info!(
+        "runtime version sync probe: runtime={runtime} version={}",
+        version.as_deref().unwrap_or("unknown")
+    );
+    let changed = generation.is_some_and(|generation| {
+        discovery.write().is_ok_and(|mut state| {
+            state.versions.finish_sync_probe(
+                runtime,
+                generation,
+                command.to_owned(),
+                version.clone(),
+                events.is_some(),
+            )
+        })
+    });
+    if changed {
+        if let Some(events) = events {
+            events.emit("runtime/changed", &());
+        }
+    }
+    version
 }
 
 /// Probes the installed version of each runtime that resolves to an
@@ -440,12 +698,13 @@ fn run_probe(
     version
 }
 
-/// Checks npm for a newer version of every installed runtime that has an
-/// updater, on background threads. Answers are cached for six hours per app
-/// run; `force` (Refresh) skips the cache. While discovery is still
-/// resolving executables the check waits for it, so a CLI that discovery is
-/// about to find is checked too. Installed versions are re-probed on every
-/// request, even while registry answers are cached.
+/// Checks the remote version source (npm registry or HTTPS release manifest)
+/// for a newer version of every installed runtime that supports update checks,
+/// on background threads. Answers are cached for six hours per app run; `force`
+/// (Refresh) skips the cache. While discovery is still resolving executables
+/// the check waits for it, so a CLI that discovery is about to find is checked
+/// too. Installed versions are re-probed on every request, even while remote
+/// answers are cached.
 pub(crate) fn request_latest(
     pool: &Arc<DbPool>,
     shell_env: &SharedShellEnv,
@@ -453,6 +712,10 @@ pub(crate) fn request_latest(
     events: &EventChannel,
     force: bool,
 ) {
+    #[cfg(test)]
+    if super::is_path_isolated(shell_env) {
+        return;
+    }
     request_latest_with(pool, shell_env, discovery, events, force, fetch_latest);
 }
 
@@ -466,13 +729,15 @@ pub(crate) fn run_deferred_latest(
     run_deferred_latest_with(pool, shell_env, discovery, events, fetch_latest);
 }
 
-fn run_deferred_latest_with(
+fn run_deferred_latest_with<F>(
     pool: &Arc<DbPool>,
     shell_env: &SharedShellEnv,
     discovery: &SharedDiscoveryState,
     events: &EventChannel,
-    fetch: fn(&LoginShellEnv, &str, &str) -> Option<String>,
-) {
+    fetch: F,
+) where
+    F: Fn(&LoginShellEnv, LatestSource) -> Option<String> + Clone + Send + 'static,
+{
     let deferred = discovery
         .write()
         .ok()
@@ -482,14 +747,34 @@ fn run_deferred_latest_with(
     }
 }
 
-fn request_latest_with(
+fn latest_source(runtime: Runtime, pool: &DbPool) -> Option<LatestSource> {
+    let adapter = crate::runtimes::adapter(runtime);
+    let definition = adapter.catalog()?;
+    if definition.update_args.is_empty() {
+        return None;
+    }
+    if let Some(package) = definition.npm_package {
+        let tag = if runtime == Runtime::ClaudeCode {
+            crate::runtimes::claude_code::accounts::sharing::main_channel(pool)
+                .unwrap_or_else(|| dist_tag(runtime))
+        } else {
+            dist_tag(runtime)
+        };
+        return Some(LatestSource::Npm { package, tag });
+    }
+    adapter.latest_manifest_url().map(LatestSource::ManifestUrl)
+}
+
+fn request_latest_with<F>(
     pool: &Arc<DbPool>,
     shell_env: &SharedShellEnv,
     discovery: &SharedDiscoveryState,
     events: &EventChannel,
     force: bool,
-    fetch: fn(&LoginShellEnv, &str, &str) -> Option<String>,
-) {
+    fetch: F,
+) where
+    F: Fn(&LoginShellEnv, LatestSource) -> Option<String> + Clone + Send + 'static,
+{
     let deferred = discovery.write().is_ok_and(|mut state| {
         if !state.checking {
             return false;
@@ -502,44 +787,38 @@ fn request_latest_with(
         return;
     }
     for definition in crate::runtimes::catalogs() {
-        let Some(package) = definition.npm_package else {
-            continue;
-        };
-        if definition.update_args.is_empty()
-            || installed_command(definition.name, pool, shell_env, discovery).is_none()
-        {
+        let runtime = definition.name;
+        if !updatable(runtime) || installed_command(runtime, pool, shell_env, discovery).is_none() {
             continue;
         }
-        let runtime = definition.name;
-        request_probes(pool, shell_env, discovery, events, &[runtime], true);
-        let tag = if runtime == Runtime::ClaudeCode {
-            crate::claude_accounts::sharing::main_channel(pool).unwrap_or_else(|| dist_tag(runtime))
-        } else {
-            dist_tag(runtime)
+        let Some(source) = latest_source(runtime, pool) else {
+            continue;
         };
+        request_probes(pool, shell_env, discovery, events, &[runtime], true);
         let shell_env = Arc::clone(shell_env);
         let discovery = Arc::clone(discovery);
         let events = events.clone();
+        let fetch = fetch.clone();
         std::thread::spawn(move || {
             let env = shell_env.read().map(|env| env.clone()).unwrap_or_default();
             check_latest(
                 &discovery,
                 &events,
                 runtime,
-                tag,
+                source.cache_key(),
                 force,
                 Instant::now(),
-                || fetch(&env, package, tag),
+                || fetch(&env, source),
             );
         });
     }
 }
 
-/// One cached npm check with the fetch passed in, so tests stub the network.
-/// Emits `runtime/changed` whenever the shown answer changes: at once when an
-/// answer from another tag is dropped, before any network I/O, and again when
-/// the new answer lands. Returns whether anything changed. A check superseded
-/// by a newer one, for another tag or forced, is discarded.
+/// One cached latest-version check with the fetch passed in, so tests stub the
+/// network. Emits `runtime/changed` whenever the shown answer changes: at once
+/// when an answer from another source/tag is dropped, before any network I/O,
+/// and again when the new answer lands. Returns whether anything changed. A
+/// check superseded by a newer one, for another source or forced, is discarded.
 fn check_latest(
     discovery: &SharedDiscoveryState,
     events: &EventChannel,
@@ -563,7 +842,7 @@ fn check_latest(
     };
     let version = fetch();
     if version.is_none() {
-        log::debug!("runtime latest check failed: runtime={runtime} tag={tag}");
+        log::debug!("runtime latest check failed: runtime={runtime} source={tag}");
     }
     let finished = discovery.write().is_ok_and(|mut state| {
         state
@@ -587,12 +866,12 @@ fn dist_tag(runtime: Runtime) -> &'static str {
 #[cfg(test)]
 use crate::runtimes::claude_code::claude_channel;
 
-fn fetch_latest(env: &LoginShellEnv, package: &str, tag: &str) -> Option<String> {
-    let response = crate::usage::http_client(env)
-        .ok()?
-        .get(format!("https://registry.npmjs.org/{package}/{tag}"))
-        .send()
-        .ok()?;
+fn fetch_latest(env: &LoginShellEnv, source: LatestSource) -> Option<String> {
+    fetch_latest_from_url(env, &source.url())
+}
+
+fn fetch_latest_from_url(env: &LoginShellEnv, url: &str) -> Option<String> {
+    let response = crate::usage::http_client(env).ok()?.get(url).send().ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -604,13 +883,14 @@ fn parse_latest(body: &serde_json::Value) -> Option<String> {
     parse_semver(version).map(|_| version.to_owned())
 }
 
-/// Whether the runtime has an update subcommand Runner can run.
+/// Whether the runtime has an update subcommand and a latest-version source
+/// Runner can check (an npm package or an HTTPS release manifest).
 pub(crate) fn updatable(runtime: Runtime) -> bool {
-    crate::runtimes::adapter(runtime)
-        .catalog()
-        .is_some_and(|definition| {
-            !definition.update_args.is_empty() && definition.npm_package.is_some()
-        })
+    let adapter = crate::runtimes::adapter(runtime);
+    adapter.catalog().is_some_and(|definition| {
+        !definition.update_args.is_empty()
+            && (definition.npm_package.is_some() || adapter.latest_manifest_url().is_some())
+    })
 }
 
 #[cfg(test)]
@@ -1154,18 +1434,10 @@ mod tests {
     }
 
     #[cfg(unix)]
-    static STUB_FETCHES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-
-    #[cfg(unix)]
-    fn stub_fetch(_: &LoginShellEnv, package: &str, _: &str) -> Option<String> {
-        STUB_FETCHES.lock().unwrap().push(package.to_owned());
-        Some("99.0.0".into())
-    }
-
-    #[cfg(unix)]
     #[test]
     fn a_check_requested_during_discovery_runs_once_it_completes() {
         use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
         let bin = tempfile::tempdir().unwrap();
         let codex = bin.path().join("codex");
         std::fs::write(&codex, "#!/bin/sh\n").unwrap();
@@ -1173,18 +1445,43 @@ mod tests {
         let pool = Arc::new(crate::db::open_in_memory().unwrap());
         let shell_env = Arc::new(RwLock::new(LoginShellEnv {
             path: Some(bin.path().display().to_string()),
-            vars: Default::default(),
+            vars: std::collections::BTreeMap::from([(
+                super::super::TEST_ISOLATE_PATH_ENV.into(),
+                "1".into(),
+            )]),
         }));
         let discovery = discovery();
         let events = EventChannel::new();
+        let fetches = Arc::new(Mutex::new(Vec::new()));
+        let stub_fetch = {
+            let fetches = Arc::clone(&fetches);
+            move |_: &LoginShellEnv, source: LatestSource| {
+                fetches.lock().unwrap().push(source);
+                Some("99.0.0".into())
+            }
+        };
 
-        request_latest_with(&pool, &shell_env, &discovery, &events, false, stub_fetch);
-        request_latest_with(&pool, &shell_env, &discovery, &events, true, stub_fetch);
+        request_latest_with(
+            &pool,
+            &shell_env,
+            &discovery,
+            &events,
+            false,
+            stub_fetch.clone(),
+        );
+        request_latest_with(
+            &pool,
+            &shell_env,
+            &discovery,
+            &events,
+            true,
+            stub_fetch.clone(),
+        );
         assert_eq!(
             discovery.read().unwrap().versions.deferred_latest,
             Some(true)
         );
-        assert!(STUB_FETCHES.lock().unwrap().is_empty());
+        assert!(fetches.lock().unwrap().is_empty());
 
         discovery.write().unwrap().checking = false;
         run_deferred_latest_with(&pool, &shell_env, &discovery, &events, stub_fetch);
@@ -1194,10 +1491,10 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(available(&discovery, "0.153.4").as_deref(), Some("99.0.0"));
-        assert!(STUB_FETCHES
-            .lock()
-            .unwrap()
-            .contains(&"@openai/codex".to_owned()));
+        assert!(fetches.lock().unwrap().contains(&LatestSource::Npm {
+            package: "@openai/codex",
+            tag: "latest",
+        }));
         assert_eq!(discovery.read().unwrap().versions.deferred_latest, None);
     }
 
@@ -1222,10 +1519,9 @@ mod tests {
         for runtime in crate::runtimes::catalogs() {
             crate::db::set_runtime_override(&pool, runtime.name.key(), Some(command)).unwrap();
         }
-        let shell_env = Arc::new(RwLock::new(LoginShellEnv {
-            path: Some(bin.path().display().to_string()),
-            vars: Default::default(),
-        }));
+        let shell_env = Arc::new(RwLock::new(crate::test_support::isolated_shell_env(Some(
+            bin.path(),
+        ))));
         let discovery = discovery();
         let events = EventChannel::new();
         {
@@ -1252,9 +1548,7 @@ mod tests {
         assert_eq!(available(&discovery, "0.153.4").as_deref(), Some("0.155.0"));
 
         let mut changes = events.subscribe();
-        request_latest_with(&pool, &shell_env, &discovery, &events, false, |_, _, _| {
-            None
-        });
+        request_latest_with(&pool, &shell_env, &discovery, &events, false, |_, _| None);
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if changes.try_recv().is_ok()
@@ -1293,7 +1587,7 @@ mod tests {
             std::fs::write(&command, script).unwrap();
             std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
         };
-        let shell_env = Arc::new(RwLock::new(LoginShellEnv::default()));
+        let shell_env = Arc::new(RwLock::new(crate::test_support::isolated_shell_env(None)));
         let discovery = discovery();
         let events = EventChannel::new();
         let command_path = command.display().to_string();
@@ -1328,13 +1622,477 @@ mod tests {
     }
 
     #[test]
-    fn only_runtimes_with_an_updater_and_a_package_can_update() {
+    fn older_async_probe_never_evicts_sync_probe_or_overwrites_newer_sync_result() {
+        let mut versions = VersionDiscovery::default();
+        let command = "/p/opencode";
+
+        // Async completes FIRST with None while newer sync is still active: sync stays active.
+        let async_gen = versions
+            .begin_probe(Runtime::OpenCode, command, false)
+            .unwrap();
+        let sync_gen = versions
+            .begin_sync_probe(Runtime::OpenCode, command)
+            .unwrap();
+        assert!(!versions.finish_probe(Runtime::OpenCode, async_gen, command.into(), None));
+        assert!(!versions.has_in_flight_async(Runtime::OpenCode));
+        assert!(versions.probed(Runtime::OpenCode, command).is_none());
+        assert!(!versions.probing.is_empty());
+
+        assert!(versions.finish_sync_probe(
+            Runtime::OpenCode,
+            sync_gen,
+            command.into(),
+            Some("1.19.5".into()),
+            true,
+        ));
+        assert_eq!(
+            versions.installed(Runtime::OpenCode, command),
+            Some("1.19.5")
+        );
+        assert!(versions.probing.is_empty());
+
+        // Reverse order: events=None sync finishes FIRST, then older async returns None.
+        let mut versions = VersionDiscovery::default();
+        let async_gen = versions
+            .begin_probe(Runtime::OpenCode, command, false)
+            .unwrap();
+        let sync_gen = versions
+            .begin_sync_probe(Runtime::OpenCode, command)
+            .unwrap();
+        assert!(!versions.finish_sync_probe(
+            Runtime::OpenCode,
+            sync_gen,
+            command.into(),
+            Some("1.19.5".into()),
+            false,
+        ));
+        assert_eq!(
+            versions.installed(Runtime::OpenCode, command),
+            Some("1.19.5")
+        );
+
+        // Older async flushes pending notification without overwriting newer sync result.
+        assert!(versions.finish_probe(Runtime::OpenCode, async_gen, command.into(), None));
+        assert_eq!(
+            versions.installed(Runtime::OpenCode, command),
+            Some("1.19.5")
+        );
+        assert!(versions.probing.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn executable_fingerprint_invalidates_cached_and_in_flight_same_path_probes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let command_path = dir.path().join("opencode");
+        let write_exec = |body: &str| {
+            let tmp = dir.path().join("opencode.tmp");
+            std::fs::write(&tmp, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::rename(&tmp, &command_path).unwrap();
+        };
+        let command = command_path.to_str().unwrap();
+
+        write_exec("echo '2.0.29'");
+        let mut versions = VersionDiscovery::default();
+        let g1 = versions
+            .begin_sync_probe(Runtime::OpenCode, command)
+            .unwrap();
+        assert!(versions.finish_sync_probe(
+            Runtime::OpenCode,
+            g1,
+            command.into(),
+            Some("2.0.29".into()),
+            true,
+        ));
+        assert_eq!(
+            versions.installed(Runtime::OpenCode, command),
+            Some("2.0.29")
+        );
+        assert_eq!(
+            versions.probed(Runtime::OpenCode, command),
+            Some(Some("2.0.29"))
+        );
+        assert_eq!(
+            versions.begin_probe(Runtime::OpenCode, command, false),
+            None
+        );
+
+        // Atomically replace the executable on disk with v1 without calling Refresh.
+        write_exec("echo '1.19.5' # replaced v1 binary");
+        assert_eq!(versions.installed(Runtime::OpenCode, command), None);
+        assert_eq!(versions.probed(Runtime::OpenCode, command), None);
+
+        // An in-flight async probe captured before a second swap is superseded when the binary changes again.
+        let async_v1 = versions
+            .begin_probe(Runtime::OpenCode, command, false)
+            .unwrap();
+        write_exec("echo '2.0.30' # second replacement binary");
+        let async_v2 = versions
+            .begin_probe(Runtime::OpenCode, command, false)
+            .expect("replaced binary must supersede in-flight probe");
+        assert!(!versions.finish_probe(
+            Runtime::OpenCode,
+            async_v1,
+            command.into(),
+            Some("1.19.5".into()),
+        ));
+        assert!(versions.finish_probe(
+            Runtime::OpenCode,
+            async_v2,
+            command.into(),
+            Some("2.0.30".into()),
+        ));
+        assert_eq!(
+            versions.installed(Runtime::OpenCode, command),
+            Some("2.0.30")
+        );
+
+        std::fs::remove_file(&command_path).unwrap();
+        assert_eq!(versions.installed(Runtime::OpenCode, command), None);
+        assert_eq!(versions.probed(Runtime::OpenCode, command), None);
+    }
+
+    #[test]
+    fn clear_probes_and_clear_runtime_probe_evict_cache_and_supersede_in_flight() {
+        let mut versions = VersionDiscovery::default();
+        let in_flight = versions
+            .begin_probe(Runtime::OpenCode, "/a/opencode", true)
+            .unwrap();
+        let other = versions
+            .begin_probe(Runtime::Codex, "/a/codex", true)
+            .unwrap();
+        assert!(versions.finish_probe(
+            Runtime::Codex,
+            other,
+            "/a/codex".into(),
+            Some("0.153.4".into()),
+        ));
+
+        assert!(!versions.clear_runtime_probe(Runtime::OpenCode));
+        assert!(!versions.has_in_flight_async(Runtime::OpenCode));
+        // Stale generation from before clear_runtime_probe cannot commit later.
+        assert!(!versions.finish_probe(
+            Runtime::OpenCode,
+            in_flight,
+            "/a/opencode".into(),
+            Some("2.0.29".into()),
+        ));
+        assert_eq!(versions.installed(Runtime::OpenCode, "/a/opencode"), None);
+        assert_eq!(
+            versions.installed(Runtime::Codex, "/a/codex"),
+            Some("0.153.4")
+        );
+
+        let g = versions
+            .begin_sync_probe(Runtime::OpenCode, "/a/opencode")
+            .unwrap();
+        assert!(versions.finish_sync_probe(
+            Runtime::OpenCode,
+            g,
+            "/a/opencode".into(),
+            Some("2.0.29".into()),
+            true,
+        ));
+        assert!(versions.clear_runtime_probe(Runtime::OpenCode));
+        assert_eq!(versions.installed(Runtime::OpenCode, "/a/opencode"), None);
+
+        versions.clear_probes();
+        assert_eq!(versions.installed(Runtime::Codex, "/a/codex"), None);
+        assert!(versions.probing.is_empty());
+        assert!(versions.in_flight_async.is_empty());
+        assert!(versions.pending_async_notify.is_empty());
+        assert!(versions.help_flags.is_empty());
+    }
+
+    #[test]
+    fn only_runtimes_with_an_updater_and_a_latest_source_can_update() {
         assert!(updatable(Runtime::Codex));
         assert!(updatable(Runtime::ClaudeCode));
+        assert!(updatable(Runtime::Antigravity));
         assert!(updatable(Runtime::Copilot));
         assert!(updatable(Runtime::Pi));
+        assert!(!updatable(Runtime::Grok));
+        assert!(!updatable(Runtime::OpenCode));
         assert!(!updatable(Runtime::Trae));
-        assert!(!updatable(Runtime::Antigravity));
+        assert!(!updatable(Runtime::Cursor));
+        assert!(!updatable(Runtime::Shell));
+    }
+
+    #[test]
+    fn antigravity_manifest_http_fetch_parses_version_and_degrades_on_errors() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        assert_eq!(
+            LatestSource::Npm {
+                package: "@openai/codex",
+                tag: "latest",
+            }
+            .url(),
+            "https://registry.npmjs.org/@openai/codex/latest"
+        );
+        let manifest_url = crate::runtimes::antigravity::current_manifest_url().unwrap();
+        assert_eq!(LatestSource::ManifestUrl(manifest_url).url(), manifest_url);
+
+        let responses: Vec<(&'static str, &'static str)> = vec![
+            (
+                "200 OK",
+                r#"{"version":"1.5.17","url":"https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.17/cli.tar.gz","sha512":"abc123"}"#,
+            ),
+            ("404 Not Found", r#"{"version":"1.5.17"}"#),
+            ("500 Internal Server Error", "oops"),
+            ("200 OK", "not valid json"),
+            ("200 OK", r#"{"url":"https://example.com/cli.tar.gz"}"#),
+            ("200 OK", r#"{"version":"nightly"}"#),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_responses = responses.clone();
+        let server = std::thread::spawn(move || {
+            for (status, body) in server_responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 4096];
+                let mut total = 0;
+                while total < buf.len() {
+                    let Ok(n) = stream.read(&mut buf[total..]) else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if buf[..total].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let env = LoginShellEnv::default();
+        let url = format!("http://{addr}/manifests/darwin_arm64.json");
+        assert_eq!(fetch_latest_from_url(&env, &url).as_deref(), Some("1.5.17"));
+        for _ in 1..responses.len() {
+            assert_eq!(fetch_latest_from_url(&env, &url), None);
+        }
+        server.join().unwrap();
+
+        // Listener has dropped, so a subsequent fetch fails cleanly with None.
+        assert_eq!(fetch_latest_from_url(&env, &url), None);
+    }
+
+    #[test]
+    fn antigravity_manifest_check_caches_refreshes_supersedes_and_degrades_silently() {
+        let discovery = discovery();
+        let start = Instant::now();
+        let source = crate::runtimes::antigravity::current_manifest_url().unwrap();
+        let available = |installed: &str| {
+            discovery
+                .read()
+                .unwrap()
+                .versions
+                .available(Runtime::Antigravity, Some(installed))
+                .map(str::to_owned)
+        };
+        {
+            let versions = &mut discovery.write().unwrap().versions;
+            let generation = versions
+                .begin_probe(Runtime::Antigravity, "/a/agy", false)
+                .unwrap();
+            versions.finish_probe(
+                Runtime::Antigravity,
+                generation,
+                "/a/agy".into(),
+                Some("1.5.8".into()),
+            );
+        }
+
+        let fetches = std::cell::Cell::new(0);
+        assert!(check_latest(
+            &discovery,
+            &EventChannel::new(),
+            Runtime::Antigravity,
+            source,
+            false,
+            start,
+            || {
+                fetches.set(fetches.get() + 1);
+                Some("1.5.17".into())
+            }
+        ));
+        assert_eq!(available("1.5.8").as_deref(), Some("1.5.17"));
+        assert_eq!(available("1.5.17"), None);
+
+        // Cached within 6 hours without force.
+        let later = start + Duration::from_secs(5 * 60 * 60);
+        assert!(!check_latest(
+            &discovery,
+            &EventChannel::new(),
+            Runtime::Antigravity,
+            source,
+            false,
+            later,
+            || {
+                fetches.set(fetches.get() + 1);
+                Some("1.5.18".into())
+            }
+        ));
+        assert_eq!(fetches.get(), 1);
+
+        // Forced Refresh bypasses the cache.
+        assert!(check_latest(
+            &discovery,
+            &EventChannel::new(),
+            Runtime::Antigravity,
+            source,
+            true,
+            later,
+            || {
+                fetches.set(fetches.get() + 1);
+                Some("1.5.18".into())
+            }
+        ));
+        assert_eq!(fetches.get(), 2);
+        assert_eq!(available("1.5.8").as_deref(), Some("1.5.18"));
+
+        // Failure degrades silently: clears available_version and keeps installed_version.
+        assert!(check_latest(
+            &discovery,
+            &EventChannel::new(),
+            Runtime::Antigravity,
+            source,
+            true,
+            later,
+            || None
+        ));
+        assert_eq!(available("1.5.8"), None);
+        assert_eq!(
+            discovery
+                .read()
+                .unwrap()
+                .versions
+                .installed(Runtime::Antigravity, "/a/agy"),
+            Some("1.5.8")
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn request_latest_fetches_antigravity_manifest_alongside_npm_runtimes() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Mutex;
+
+        let bin = tempfile::tempdir().unwrap();
+        for (name, version) in [
+            ("codex", "codex-cli 0.164.0"),
+            ("agy", "1.5.8"),
+            ("grok", "1.0.89"),
+            ("opencode", "2.1.0"),
+        ] {
+            let path = bin.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\necho '{version}'\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let pool = Arc::new(crate::db::open_in_memory().unwrap());
+        let shell_env = Arc::new(RwLock::new(LoginShellEnv {
+            path: Some(bin.path().display().to_string()),
+            vars: std::collections::BTreeMap::from([(
+                super::super::TEST_ISOLATE_PATH_ENV.into(),
+                "1".into(),
+            )]),
+        }));
+        let discovery = discovery();
+        discovery.write().unwrap().checking = false;
+        let events = EventChannel::new();
+
+        let expected_manifest = crate::runtimes::antigravity::current_manifest_url().unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let fetch = {
+            let recorded = Arc::clone(&recorded);
+            move |_: &LoginShellEnv, source: LatestSource| {
+                recorded.lock().unwrap().push(source);
+                match source {
+                    LatestSource::Npm {
+                        package: "@openai/codex",
+                        ..
+                    } => Some("0.165.0".into()),
+                    LatestSource::ManifestUrl(url) if url == expected_manifest => {
+                        Some("1.5.17".into())
+                    }
+                    _ => None,
+                }
+            }
+        };
+
+        request_latest_with(&pool, &shell_env, &discovery, &events, false, fetch);
+
+        let codex_path = bin.path().join("codex").display().to_string();
+        let agy_path = bin.path().join("agy").display().to_string();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let ready = {
+                let state = discovery.read().unwrap();
+                state.versions.installed(Runtime::Codex, &codex_path) == Some("0.164.0")
+                    && state.versions.installed(Runtime::Antigravity, &agy_path) == Some("1.5.8")
+                    && state.versions.available(Runtime::Codex, Some("0.164.0")) == Some("0.165.0")
+                    && state
+                        .versions
+                        .available(Runtime::Antigravity, Some("1.5.8"))
+                        == Some("1.5.17")
+            };
+            if ready {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for Codex and Antigravity latest checks"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let fetched = recorded.lock().unwrap().clone();
+        assert_eq!(fetched.len(), 2, "unexpected sources fetched: {fetched:?}");
+        assert!(fetched.contains(&LatestSource::Npm {
+            package: "@openai/codex",
+            tag: "latest",
+        }));
+        assert!(fetched.contains(&LatestSource::ManifestUrl(expected_manifest)));
+
+        let status = super::super::status_list(&pool, &shell_env, &discovery).unwrap();
+        let agy = status
+            .runtimes
+            .iter()
+            .find(|row| row.name == Runtime::Antigravity)
+            .unwrap();
+        assert_eq!(agy.installed_version.as_deref(), Some("1.5.8"));
+        assert_eq!(agy.available_version.as_deref(), Some("1.5.17"));
+        assert_eq!(agy.min_version.as_deref(), Some("1.5.8"));
+        assert!(!agy.below_minimum);
+
+        let codex = status
+            .runtimes
+            .iter()
+            .find(|row| row.name == Runtime::Codex)
+            .unwrap();
+        assert_eq!(codex.installed_version.as_deref(), Some("0.164.0"));
+        assert_eq!(codex.available_version.as_deref(), Some("0.165.0"));
+
+        for runtime in [Runtime::Grok, Runtime::OpenCode] {
+            let row = status
+                .runtimes
+                .iter()
+                .find(|row| row.name == runtime)
+                .unwrap();
+            assert_eq!(row.available_version, None, "{runtime:?}");
+        }
     }
 }
 
@@ -1354,7 +2112,19 @@ fn versions_catalog_golden() {
                 .unwrap();
             }
             for runtime in Runtime::ALL {
-                rows.push(serde_json::json!({"runtime":runtime,"channel":channel,"package":crate::runtimes::adapter(runtime).catalog().and_then(|catalog| catalog.npm_package),"dist_tag":dist_tag(runtime)}));
+                let adapter = crate::runtimes::adapter(runtime);
+                let manifest = adapter.latest_manifest_url().map(|url| {
+                    let (prefix, _) = url.rsplit_once('/').unwrap();
+                    format!("{prefix}/<platform>.json")
+                });
+                rows.push(serde_json::json!({
+                    "runtime": runtime,
+                    "channel": channel,
+                    "package": adapter.catalog().and_then(|catalog| catalog.npm_package),
+                    "dist_tag": dist_tag(runtime),
+                    "manifest": manifest,
+                    "updatable": updatable(runtime),
+                }));
             }
         }
     });

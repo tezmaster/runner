@@ -13,7 +13,8 @@ struct SavedPresentation {
     open_handles: Vec<String>,
     known_handles: Vec<String>,
     selected_handle: Option<String>,
-    rail: crate::surfaces::side_panel::OpenSurfaces,
+    rail: crate::surfaces::side_panel::PanelSelection,
+    rail_open: Option<bool>,
 }
 
 fn reconcile_handles(
@@ -59,6 +60,7 @@ pub(super) struct RemoteMission {
     pub(super) feed: Option<Entity<MissionFeed>>,
     pub(super) feed_subscription: Option<Subscription>,
     feed_ids: Vec<String>,
+    projected_asks: Option<Vec<runner_core::companion::Ask>>,
     pending: HashSet<String>,
     pub(super) shell_pending: bool,
     pub(super) shell_started: Arc<std::sync::Mutex<Option<String>>>,
@@ -121,6 +123,9 @@ impl MissionWorkspace {
         let target_changed = self.client.target != client.target;
         let host_changed = !same_host(&self.client.target, &client.target);
         if changed || target_changed {
+            self.drawer_was_focused = false;
+            self.drawer_close_focus_token = self.drawer_close_focus_token.wrapping_add(1);
+            self.drawer_close_focus_subscription = None;
             let had_dialog = self.rename_modal.is_some()
                 || self.stop_all_confirm
                 || self.restart_confirm.is_some()
@@ -145,7 +150,8 @@ impl MissionWorkspace {
                     open_handles: open_handles.clone(),
                     known_handles: known_handles.clone(),
                     selected_handle: None,
-                    rail: self.rail_surfaces.open.clone(),
+                    rail: self.rail_surfaces.selection,
+                    rail_open: self.rail_open,
                 },
             );
             if let Some(id) = mission_id.clone() {
@@ -153,7 +159,8 @@ impl MissionWorkspace {
                 if let Some(saved) = saved {
                     self.layout = saved.layout;
                     self.active_tab = saved.active;
-                    self.rail_surfaces.open = saved.rail;
+                    self.rail_surfaces.selection = saved.rail;
+                    self.rail_open = saved.rail_open;
                     self.presentation.set_selected_handle(saved.selected_handle);
                     open_handles = saved.open_handles;
                     known_handles = saved.known_handles;
@@ -163,6 +170,7 @@ impl MissionWorkspace {
                 self.generation += 1;
                 self.active = false;
                 self.mission_id = None;
+                self.remote_feed_history_loaded = false;
             }
         }
         if !self.presentation.is_remote() {
@@ -182,6 +190,32 @@ impl MissionWorkspace {
         self.active = mission_id.is_some();
         self.loading = false;
         let members = self.members();
+        let actions_available = mission_slot_actions_available(
+            self.mission_view().as_ref().map(|mission| mission.status),
+            self.archived(),
+            self.secondary,
+        );
+        if let Some(remove_id) = self.remove_confirm.as_ref() {
+            if !actions_available || !members.iter().any(|member| &member.session.id == remove_id) {
+                self.remove_confirm = None;
+                self.presentation.reset_dialog_focus(true);
+            }
+        }
+        if changed || !actions_available || mission_id.is_none() {
+            let shell = self.shell.clone();
+            let target = self.client.target.clone();
+            let active_running_mission =
+                actions_available.then(|| self.mission_id.clone()).flatten();
+            cx.defer(move |cx| {
+                let _ = shell.update(cx, |root, cx| {
+                    root.close_stale_remote_add_role_modal(
+                        &target,
+                        active_running_mission.as_deref(),
+                        cx,
+                    );
+                });
+            });
+        }
         self.open_tabs = if changed && !restored {
             members
                 .iter()
@@ -227,9 +261,16 @@ impl MissionWorkspace {
         self.presentation.set_selected_handle(selected_handle);
         self.presentation
             .sync_drawer(self.mission_id.as_deref(), &mut self.layout);
+        if !self.layout.drawer.open() {
+            self.drawer_was_focused = false;
+        }
         self.presentation.bind_feed(client, mission_id, clients, cx);
         self.sync_remote_feed(cx);
         cx.notify();
+    }
+
+    pub(crate) fn reset_remote_dialog_focus(&mut self) {
+        self.presentation.reset_dialog_focus(true);
     }
 
     pub(crate) fn restore_remote_dialog_focus(
@@ -294,6 +335,12 @@ impl MissionWorkspace {
     }
 
     fn sync_remote_feed(&mut self, cx: &mut Context<Self>) {
+        let prev_history_loaded = self.remote_feed_history_loaded;
+        self.remote_feed_history_loaded = self
+            .presentation
+            .feed()
+            .is_some_and(|feed| feed.read(cx).history_loaded);
+        let mut events_changed = false;
         if let Some((appended, events)) = self
             .presentation
             .feed_events(self.mission_id.as_deref(), cx)
@@ -302,8 +349,19 @@ impl MissionWorkspace {
                 self.handle_feed_append(&event);
             }
             self.events = events;
+            events_changed = true;
         }
-        self.rebuild_event_projection();
+        let asks_changed = self
+            .presentation
+            .update_projected_asks(self.mission_id.as_deref());
+        let item_count_changed = self.feed_item_count() != self.feed_list.item_count();
+        if events_changed
+            || asks_changed
+            || prev_history_loaded != self.remote_feed_history_loaded
+            || item_count_changed
+        {
+            self.rebuild_event_projection();
+        }
         cx.notify();
     }
 
@@ -362,7 +420,8 @@ impl MissionWorkspace {
         cx.defer(move |cx| {
             let _ = shell.update(cx, |shell, cx| {
                 shell.remote_client.attach_remote_panes(cx);
-                shell.remote_client.mark_remote_sessions_viewed(cx);
+                shell.remote_client.reconcile_auto_take(cx);
+                shell.mark_remote_sessions_viewed_if_unobstructed(cx);
                 cx.notify();
             });
         });
@@ -596,7 +655,10 @@ impl MissionPresentation {
                 MissionState::Running => MissionStatus::Running,
                 MissionState::Stopped | MissionState::Unrecognized(_) => MissionStatus::Completed,
             },
-            cwd: members.iter().find_map(|member| member.session.cwd.clone()),
+            cwd: mission
+                .cwd
+                .clone()
+                .or_else(|| members.iter().find_map(|member| member.session.cwd.clone())),
             project_id: mission.project.clone(),
             started_at: None,
             archived: false,
@@ -644,8 +706,16 @@ impl MissionPresentation {
                     },
                     handle: member.handle.clone(),
                     runtime: session
-                        .and_then(|session| session.runtime.clone())
+                        .map(|session| {
+                            if session.kind == runner_core::companion::SessionKind::Shell {
+                                "shell".into()
+                            } else {
+                                session.runtime.clone().unwrap_or_default()
+                            }
+                        })
                         .unwrap_or_default(),
+                    agent_model: session.and_then(|session| session.model.clone()),
+                    agent_effort: session.and_then(|session| session.effort.clone()),
                     live_title: session.map(|session| session.title.clone()),
                     agent_session_key: None,
                 }
@@ -785,7 +855,6 @@ impl MissionPresentation {
         let own = remote.settings.read(cx);
         global.sidebar_width = own.sidebar_width;
         global.mission_rail_width = own.mission_rail_width;
-        global.mission_rail_open = own.mission_rail_open;
         global
             .last_mission_terminal_ids
             .clone_from(&own.last_mission_terminal_ids);
@@ -817,6 +886,7 @@ impl MissionPresentation {
         remote.feed = None;
         remote.feed_subscription = None;
         remote.feed_ids.clear();
+        remote.projected_asks = None;
         remote.reset_actions();
         remote.selected_handle = None;
         next.and_then(|id| remote.presentations.get(id)).cloned()
@@ -841,6 +911,7 @@ impl MissionPresentation {
         };
         if changed {
             remote.reset_actions();
+            remote.projected_asks = None;
         }
         if let Some(overview) = overview.as_ref() {
             for (mission_id, saved) in &mut remote.presentations {
@@ -877,13 +948,41 @@ impl MissionPresentation {
         }
         let was_open = layout.drawer.open();
         let active = layout.drawer.active_shell().map(str::to_owned);
+        let active_index = active
+            .as_deref()
+            .and_then(|id| layout.drawer.shells().iter().position(|shell| shell == id));
+        let previous_shells = layout.drawer.shells().to_vec();
         let height = layout.drawer.height();
         let mut drawer = MissionLayout::default().drawer;
-        for shell in summary.shells {
-            drawer.add(shell);
+        for shell in &summary.shells {
+            drawer.add(shell.clone());
         }
         if let Some(active) = active {
-            drawer.activate(&active);
+            if !drawer.activate(&active) {
+                if let Some(index) = active_index {
+                    // Match `TerminalDrawer::remove`: prefer the nearest surviving predecessor
+                    // before the removed active index, then the first surviving shell after it.
+                    let successor = previous_shells[..index]
+                        .iter()
+                        .rev()
+                        .chain(previous_shells[index + 1..].iter())
+                        .find(|id| summary.shells.contains(*id))
+                        .cloned()
+                        .or_else(|| {
+                            drawer
+                                .shells()
+                                .get(
+                                    index
+                                        .saturating_sub(1)
+                                        .min(drawer.shells().len().saturating_sub(1)),
+                                )
+                                .cloned()
+                        });
+                    if let Some(successor) = successor {
+                        drawer.activate(&successor);
+                    }
+                }
+            }
         }
         drawer.set_height(height);
         drawer.set_open(was_open && !drawer.shells().is_empty());
@@ -1082,6 +1181,20 @@ impl MissionPresentation {
 }
 
 impl MissionPresentation {
+    fn update_projected_asks(&mut self, mission_id: Option<&str>) -> bool {
+        let current = self
+            .summary(mission_id)
+            .map(|mission| mission.asks.clone())
+            .unwrap_or_default();
+        let Some(remote) = self.remote_mut() else {
+            return false;
+        };
+        if remote.projected_asks.as_ref() == Some(&current) {
+            return false;
+        }
+        remote.projected_asks = Some(current);
+        true
+    }
     fn new_remote(settings: AppSettings, cx: &mut Context<MissionWorkspace>) -> Self {
         MissionPresentation::Remote(Box::new(RemoteMission {
             settings: cx.new(|_| settings),
@@ -1091,6 +1204,7 @@ impl MissionPresentation {
             feed: None,
             feed_subscription: None,
             feed_ids: Vec::new(),
+            projected_asks: None,
             pending: HashSet::new(),
             shell_pending: false,
             shell_started: Arc::new(std::sync::Mutex::new(None)),

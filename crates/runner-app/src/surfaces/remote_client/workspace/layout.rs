@@ -66,6 +66,69 @@ impl RemoteClient {
         remote.layouts.get_mut(id)
     }
 
+    pub(crate) fn active_chat_panel_target(&self) -> Option<(String, String)> {
+        let remote = self.workspace.as_ref()?;
+        let Item::Tab(id) = remote.active.as_ref()? else {
+            return None;
+        };
+        Some((remote.computer.id.clone(), id.clone()))
+    }
+
+    pub(crate) fn chat_panel_explicit_open(&self) -> Option<bool> {
+        let remote = self.workspace.as_ref()?;
+        let Item::Tab(id) = remote.active.as_ref()? else {
+            return None;
+        };
+        remote.chat_panel_open_by_tab.get(id).copied()
+    }
+
+    pub(crate) fn set_chat_panel_open(&mut self, open: bool) {
+        let Some(remote) = self.workspace.as_mut() else {
+            return;
+        };
+        let Some(Item::Tab(id)) = &remote.active else {
+            return;
+        };
+        remote.chat_panel_open_by_tab.insert(id.clone(), open);
+    }
+
+    pub(crate) fn chat_panel_selection(&self) -> crate::surfaces::side_panel::PanelSelection {
+        let Some(remote) = self.workspace.as_ref() else {
+            return Default::default();
+        };
+        let Some(Item::Tab(id)) = remote.active.as_ref() else {
+            return Default::default();
+        };
+        remote.chat_panel_modes.get(id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn select_chat_panel_mode(
+        &mut self,
+        mode: crate::surfaces::side_panel::PanelViewId,
+    ) {
+        let Some(remote) = self.workspace.as_mut() else {
+            return;
+        };
+        let Some(Item::Tab(id)) = &remote.active else {
+            return;
+        };
+        remote
+            .chat_panel_modes
+            .entry(id.clone())
+            .or_default()
+            .select(mode);
+    }
+
+    pub(crate) fn panel_chat_for(&self, tab: &str) -> Option<&String> {
+        self.workspace.as_ref()?.panel_chat_by_tab.get(tab)
+    }
+
+    pub(crate) fn remember_panel_chat(&mut self, tab: String, session: String) {
+        if let Some(remote) = self.workspace.as_mut() {
+            remote.panel_chat_by_tab.insert(tab, session);
+        }
+    }
+
     pub(crate) fn pane_bounds_mut(&mut self) -> Option<&mut HashMap<PaneKey, gpui::Size<Pixels>>> {
         self.workspace
             .as_mut()

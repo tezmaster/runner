@@ -12,6 +12,7 @@ pub(crate) fn core(
     runtime_discovery: Arc<RwLock<shell_path::DiscoveryState>>,
 ) -> AppCore {
     let events = events::EventChannel::new();
+    sessions.set_runtime_events(events.clone());
     AppCore {
         files: Arc::new(runner_daemon::files::FilesService::new(
             runtime_shell_env.clone(),
@@ -24,8 +25,10 @@ pub(crate) fn core(
         runtime_shell_env,
         runtime_discovery,
         usage: Arc::new(runner_daemon::usage::UsageService::without_fetch()),
+        telemetry: Arc::new(runner_daemon::telemetry::TelemetryService::without_network()),
         claude_accounts: Arc::new(
-            runner_daemon::claude_accounts::AccountService::without_authentication(),
+            runner_daemon::runtimes::claude_code::accounts::AccountService::without_authentication(
+            ),
         ),
         buses: event_bus::BusRegistry::new(),
         routers: router::RouterRegistry::new(),
@@ -36,6 +39,73 @@ pub(crate) fn core(
         session_event_observer: Default::default(),
         reports: Default::default(),
         app_version: "0.0.0-test".into(),
+    }
+}
+
+pub(crate) struct StagedReplyGate {
+    entered: Arc<std::sync::atomic::AtomicBool>,
+    release: futures::channel::oneshot::Receiver<()>,
+    applied: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub(crate) struct StagedReplyHandle {
+    entered: Arc<std::sync::atomic::AtomicBool>,
+    release: futures::channel::oneshot::Sender<()>,
+    applied: Arc<std::sync::atomic::AtomicBool>,
+}
+
+pub(crate) struct StagedAppliedMonitor(Arc<std::sync::atomic::AtomicBool>);
+
+impl StagedAppliedMonitor {
+    pub(crate) fn is_applied(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+pub(crate) struct AppliedAck(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for AppliedAck {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+impl StagedReplyGate {
+    pub(crate) fn pair() -> (Self, StagedReplyHandle) {
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let applied = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (release_tx, release_rx) = futures::channel::oneshot::channel();
+        (
+            Self {
+                entered: entered.clone(),
+                release: release_rx,
+                applied: applied.clone(),
+            },
+            StagedReplyHandle {
+                entered,
+                release: release_tx,
+                applied,
+            },
+        )
+    }
+
+    pub(crate) async fn wait(self) -> AppliedAck {
+        self.entered
+            .store(true, std::sync::atomic::Ordering::Release);
+        let _ = self.release.await;
+        AppliedAck(self.applied)
+    }
+}
+
+impl StagedReplyHandle {
+    pub(crate) fn is_entered(&self) -> bool {
+        self.entered.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) fn release(self) -> StagedAppliedMonitor {
+        let monitor = StagedAppliedMonitor(self.applied);
+        let _ = self.release.send(());
+        monitor
     }
 }
 

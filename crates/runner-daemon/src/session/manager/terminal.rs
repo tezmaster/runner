@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::sync::mpsc;
+use std::sync::atomic::AtomicUsize;
+use std::sync::{mpsc, OnceLock};
 
 use runner_core::protocol::terminal::{
     TerminalAttachment, TerminalFrame, TerminalMetadata, TerminalPalette, TerminalSubscription,
@@ -42,7 +43,30 @@ impl Controller {
 pub(super) struct ControlState {
     attachments: HashMap<(u64, String, u64), String>,
     groups: HashMap<String, Controller>,
+    sessions: HashMap<String, u64>,
     compositions: HashMap<String, u64>,
+}
+impl ControlState {
+    pub(super) fn set_session_controller(
+        &mut self,
+        session: &str,
+        state: &mut SessionState,
+        controller: Controller,
+    ) {
+        self.record_session_controller(session, &controller);
+        state.controller = controller;
+    }
+
+    pub(super) fn record_session_controller(&mut self, session: &str, controller: &Controller) {
+        match controller {
+            Controller::Browser { channel, .. } => {
+                self.sessions.insert(session.to_owned(), *channel);
+            }
+            Controller::Desktop | Controller::None => {
+                self.sessions.remove(session);
+            }
+        }
+    }
 }
 
 pub(super) enum ResizeControl {
@@ -70,7 +94,7 @@ impl ResizeControl {
                 viewport,
             } => {
                 let owns = matches!(controller, Controller::Browser { channel: owner, .. } if *owner == channel);
-                if take || owns && viewport || !viewport && *controller == Controller::None {
+                if take || owns || !viewport && *controller == Controller::None {
                     *controller = Controller::Browser { channel, name };
                     true
                 } else {
@@ -141,6 +165,32 @@ impl TerminalSubscription for Frames {
     }
 }
 
+/// Input waiting for a session's terminal input worker, bounded like the PTY input behind it.
+pub(super) struct TerminalInput {
+    tx: mpsc::Sender<Vec<u8>>,
+    queued: Arc<AtomicUsize>,
+}
+impl TerminalInput {
+    fn new(tx: mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            tx,
+            queued: Arc::default(),
+        }
+    }
+    /// Senders hold terminal control, so the check and the count cannot interleave.
+    fn send(&self, id: &str, bytes: &[u8]) -> Result<()> {
+        let queued = self.queued.load(Ordering::Acquire);
+        if queued > 0 && queued + bytes.len() > super::input_writer::INPUT_QUEUE_LIMIT {
+            return Err(Error::msg(format!("input queue of session {id} is full")));
+        }
+        self.queued.fetch_add(bytes.len(), Ordering::AcqRel);
+        self.tx.send(bytes.to_vec()).map_err(|_| {
+            self.queued.fetch_sub(bytes.len(), Ordering::AcqRel);
+            Error::msg(format!("terminal input worker stopped: {id}"))
+        })
+    }
+}
+
 pub struct CompanionTerminal {
     state: Weak<Mutex<SessionState>>,
     history: usize,
@@ -199,13 +249,204 @@ impl SessionState {
 
 pub(super) type TerminalStartedAt = Arc<Mutex<Option<String>>>;
 
+#[derive(Clone, Debug)]
+pub(crate) struct OscObservation {
+    pub(crate) title: String,
+    pub(crate) observed_at: DateTime<Utc>,
+    pub(crate) seq: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OscConversationSnapshot {
+    pub(crate) superseded: bool,
+    pub(crate) observation: Option<OscObservation>,
+}
+
+pub(crate) struct OscTitleTracker {
+    generation: String,
+    agy_log_path: Option<PathBuf>,
+    agy_log_tail: crate::runtimes::antigravity::agy_capture::LogTail,
+    log_seen_key: bool,
+    active_conversation_id: Option<String>,
+    seq: u64,
+    unbound: Option<OscObservation>,
+    by_conversation: HashMap<String, OscObservation>,
+}
+
+impl OscTitleTracker {
+    fn new(
+        generation: String,
+        initial_conversation_id: Option<String>,
+        agy_log_path: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            generation,
+            agy_log_path,
+            agy_log_tail: Default::default(),
+            log_seen_key: false,
+            active_conversation_id: initial_conversation_id,
+            seq: 0,
+            unbound: None,
+            by_conversation: HashMap::new(),
+        }
+    }
+
+    fn bind_unbound_observation(&mut self, conversation_id: &str) {
+        if let Some(unbound) = self.unbound.take() {
+            self.by_conversation
+                .entry(conversation_id.to_owned())
+                .and_modify(|existing| {
+                    if unbound.seq > existing.seq {
+                        existing.title = unbound.title.clone();
+                        existing.seq = unbound.seq;
+                    }
+                    existing.observed_at = existing.observed_at.max(unbound.observed_at);
+                })
+                .or_insert(unbound);
+        }
+    }
+
+    fn sync_from_log(&mut self) {
+        let Some(path) = self.agy_log_path.as_deref() else {
+            return;
+        };
+        for key in self.agy_log_tail.next_conversations(path) {
+            self.log_seen_key = true;
+            if self.active_conversation_id.is_none() {
+                self.bind_unbound_observation(&key);
+            }
+            self.active_conversation_id = Some(key);
+        }
+    }
+
+    pub(crate) fn note_conversation_key(&mut self, key: Option<&str>) {
+        self.sync_from_log();
+        if self.log_seen_key {
+            return;
+        }
+        match key {
+            Some(key) => {
+                if self.active_conversation_id.is_none() {
+                    self.bind_unbound_observation(key);
+                }
+                self.active_conversation_id = Some(key.to_owned());
+            }
+            None => {
+                self.active_conversation_id = None;
+            }
+        }
+    }
+
+    pub(crate) fn observe_osc_title(&mut self, title: &str, observed_at: DateTime<Utc>) {
+        self.sync_from_log();
+        self.seq = self.seq.saturating_add(1);
+        let seq = self.seq;
+        if let Some(conversation_id) = self.active_conversation_id.clone() {
+            match self.by_conversation.get_mut(&conversation_id) {
+                Some(existing) => {
+                    existing.title.clear();
+                    existing.title.push_str(title);
+                    existing.observed_at = existing.observed_at.max(observed_at);
+                    existing.seq = seq;
+                }
+                None => {
+                    self.by_conversation.insert(
+                        conversation_id,
+                        OscObservation {
+                            title: title.to_owned(),
+                            observed_at,
+                            seq,
+                        },
+                    );
+                }
+            }
+        } else {
+            let observed_at = self
+                .unbound
+                .as_ref()
+                .map_or(observed_at, |prev| prev.observed_at.max(observed_at));
+            self.unbound = Some(OscObservation {
+                title: title.to_owned(),
+                observed_at,
+                seq,
+            });
+        }
+    }
+
+    fn current_observation(&self, conversation_id: &str) -> Option<&OscObservation> {
+        self.by_conversation.get(conversation_id).or_else(|| {
+            self.active_conversation_id
+                .is_none()
+                .then_some(self.unbound.as_ref())
+                .flatten()
+        })
+    }
+
+    pub(crate) fn snapshot_for_generation(
+        &mut self,
+        expected_started_at: &str,
+        conversation_id: &str,
+    ) -> OscConversationSnapshot {
+        if self.generation != expected_started_at {
+            return OscConversationSnapshot::default();
+        }
+        self.sync_from_log();
+        let superseded = self
+            .active_conversation_id
+            .as_deref()
+            .is_some_and(|active| active != conversation_id);
+        let observation = self.current_observation(conversation_id).cloned();
+        OscConversationSnapshot {
+            superseded,
+            observation,
+        }
+    }
+
+    pub(crate) fn rejects_provider_title(
+        &mut self,
+        expected_started_at: &str,
+        conversation_id: &str,
+        source_modified_at: Option<DateTime<Utc>>,
+    ) -> bool {
+        let snapshot = self.snapshot_for_generation(expected_started_at, conversation_id);
+        if snapshot.superseded {
+            return true;
+        }
+        let Some(modified_at) = source_modified_at else {
+            return false;
+        };
+        snapshot
+            .observation
+            .is_some_and(|obs| modified_at < obs.observed_at)
+    }
+}
+
 pub(crate) struct ProviderTitleUpdate<'a> {
     pub(crate) session_id: &'a str,
     pub(crate) expected_started_at: &'a str,
+    pub(crate) conversation_id: &'a str,
     pub(crate) cleaned_title: &'a str,
+    pub(crate) source_modified_at: Option<DateTime<Utc>>,
+    pub(crate) osc_tracker: Option<&'a Arc<Mutex<OscTitleTracker>>>,
     pub(crate) mission_id: Option<&'a str>,
     pub(crate) pool: &'a DbPool,
     pub(crate) events: &'a Arc<dyn SessionEvents>,
+}
+
+fn rejects_provider_title(
+    tracker: Option<&Arc<Mutex<OscTitleTracker>>>,
+    expected_started_at: &str,
+    conversation_id: &str,
+    source_modified_at: Option<DateTime<Utc>>,
+) -> bool {
+    let Some(tracker) = tracker else {
+        return false;
+    };
+    tracker.lock().unwrap().rejects_provider_title(
+        expected_started_at,
+        conversation_id,
+        source_modified_at,
+    )
 }
 
 fn persist_live_title_for_generation(
@@ -239,26 +480,45 @@ struct Host {
     pool: DbPool,
     events: Arc<dyn SessionEvents>,
     agent: bool,
+    track_osc_floor: bool,
     started_at: TerminalStartedAt,
+    model: OnceLock<Weak<TerminalModel>>,
 }
 impl TerminalHost for Host {
+    // Only the session's input worker calls this, on its own thread.
     fn write_input(&self, id: &str, bytes: &[u8]) -> HostResult<()> {
         let manager = self
             .manager
             .upgrade()
             .ok_or_else(|| Error::msg("session manager stopped"))?;
-        Ok(manager.inject_direct_stdin(id, bytes, self.events.as_ref())?)
+        Ok(manager.inject_terminal_input(id, bytes, self.events.as_ref())?)
     }
     fn write_reply(&self, id: &str, bytes: &[u8]) -> HostResult<()> {
         let manager = self
             .manager
             .upgrade()
             .ok_or_else(|| Error::msg("session manager stopped"))?;
-        Ok(manager.inject_stdin(id, bytes)?)
+        let model = self
+            .model
+            .get()
+            .and_then(Weak::upgrade)
+            .ok_or_else(|| Error::msg("terminal released"))?;
+        Ok(manager.inject_reply(id, &model, bytes)?)
     }
     fn report_input_state(&self, id: &str, observation: InputObservation) {
         if let Some(manager) = self.manager.upgrade() {
             manager.report_input_state(id, observation);
+        }
+    }
+    fn observe_live_title(&self, id: &str, title: &str) {
+        if !self.track_osc_floor || title.is_empty() {
+            return;
+        }
+        let Some(generation) = self.started_at.lock().unwrap().clone() else {
+            return;
+        };
+        if let Some(manager) = self.manager.upgrade() {
+            manager.observe_osc_title(id, &generation, title, Utc::now());
         }
     }
     fn set_live_title(&self, id: &str, title: &str) -> HostResult<()> {
@@ -299,15 +559,16 @@ impl TerminalHost for Host {
     }
 }
 
-struct SessionTerminalBinding {
+pub(super) struct SessionTerminalBinding {
     runtime: Option<Runtime>,
     agent: bool,
     cwd: Option<String>,
     initial_title: String,
+    initial_conversation_id: Option<String>,
     started_at: Option<String>,
 }
 
-fn session_terminal_binding(
+pub(super) fn session_terminal_binding(
     conn: &rusqlite::Connection,
     id: &str,
 ) -> Result<SessionTerminalBinding> {
@@ -323,6 +584,7 @@ fn session_terminal_binding(
         .and_then(|row| row.live_title.as_deref())
         .and_then(|title| crate::session::title::provider_title(title, cwd.as_deref()))
         .unwrap_or_default();
+    let initial_conversation_id = row.as_ref().and_then(|row| row.agent_session_key.clone());
     let started_at = row
         .and_then(|row| row.started_at)
         .map(|time| time.to_rfc3339());
@@ -331,12 +593,14 @@ fn session_terminal_binding(
         agent,
         cwd,
         initial_title,
+        initial_conversation_id,
         started_at,
     })
 }
 
 impl SessionManager {
     pub fn discard_unlisted_terminal(&self, id: &str) {
+        self.terminal_control.lock().unwrap().sessions.remove(id);
         self.sessions.lock().unwrap().remove(id);
     }
     pub fn prepare_unlisted_terminal(
@@ -346,11 +610,31 @@ impl SessionManager {
         pool: &DbPool,
         events: &Arc<dyn SessionEvents>,
     ) -> Result<()> {
+        let mut rev = self.control_group_revision.load(Ordering::Acquire);
+        let (binding, mut control_group) = {
+            #[cfg(test)]
+            self.run_install_checkout_hook(id);
+            let conn = pool.get()?;
+            let binding = session_terminal_binding(&conn, id)?;
+            let group = Self::control_group_on_conn(&conn, id)?;
+            (binding, group)
+        };
+        #[cfg(test)]
+        self.run_after_install_snapshot_hook(id);
         let (model, started_at) =
-            self.create_terminal_with_started_at(id, size.0, size.1, pool, events)?;
+            self.create_terminal_from_binding(id, size.0, size.1, binding, pool, events)?;
         let (input, worker) = self.start_terminal_input(id, Arc::clone(&model), Arc::clone(events));
-        let mut control = self.terminal_control.lock().unwrap();
-        let controller = self.inherited_controller(id, pool, &mut control)?;
+        let mut control = loop {
+            let control = self.terminal_control.lock().unwrap();
+            if self.control_group_revision.load(Ordering::Acquire) == rev {
+                break control;
+            }
+            drop(control);
+            rev = self.control_group_revision.load(Ordering::Acquire);
+            let conn = pool.get()?;
+            control_group = Self::control_group_on_conn(&conn, id)?;
+        };
+        let controller = self.inherited_controller_for_group(id, control_group, &mut control);
         let state = self.session_state_or_insert(id);
         let mut state = state.lock().unwrap();
         state.finish_companion_terminals();
@@ -358,7 +642,7 @@ impl SessionManager {
             queue.close();
         }
         state.last_exit_was_killed = false;
-        state.controller = controller;
+        control.set_session_controller(id, &mut state, controller);
         state.terminal = Some(model);
         state.terminal_started_at = Some(started_at);
         state.terminal_input = Some(input);
@@ -377,6 +661,7 @@ impl SessionManager {
         self.create_terminal_with_started_at(id, cols, rows, pool, events)
             .map(|(model, _)| model)
     }
+    #[cfg(test)]
     pub(super) fn create_terminal_with_started_at(
         self: &Arc<Self>,
         id: &str,
@@ -385,48 +670,87 @@ impl SessionManager {
         pool: &DbPool,
         events: &Arc<dyn SessionEvents>,
     ) -> Result<(Arc<TerminalModel>, TerminalStartedAt)> {
-        let conn = pool.get()?;
-        let binding = session_terminal_binding(&conn, id)?;
-        drop(conn);
-        let started_at = Arc::new(Mutex::new(binding.started_at));
-        let program_status_authority = binding.runtime.is_some_and(|runtime| {
-            crate::runtimes::adapter(runtime)
-                .status_semantics()
-                .program_status_authority
-        });
-        self.session_state_or_insert(id)
-            .lock()
-            .unwrap()
-            .model
-            .set_program_status_authority(program_status_authority);
+        let binding = {
+            let conn = pool.get()?;
+            session_terminal_binding(&conn, id)?
+        };
+        self.create_terminal_from_binding(id, cols, rows, binding, pool, events)
+    }
+    pub(super) fn create_terminal_from_binding(
+        self: &Arc<Self>,
+        id: &str,
+        cols: u16,
+        rows: u16,
+        binding: SessionTerminalBinding,
+        pool: &DbPool,
+        events: &Arc<dyn SessionEvents>,
+    ) -> Result<(Arc<TerminalModel>, TerminalStartedAt)> {
+        let started_at = Arc::new(Mutex::new(binding.started_at.clone()));
+        if let Some(runtime) = binding.runtime {
+            let semantics = crate::runtimes::adapter(runtime).status_semantics();
+            let state = self.session_state_or_insert(id);
+            let mut state = state.lock().unwrap();
+            let status_hooks_enabled = state
+                .handle
+                .as_ref()
+                .and_then(|handle| handle.startup.as_ref())
+                .is_none_or(|startup| startup.status_hooks_enabled());
+            state.model.set_program_status_authority(
+                semantics.program_status_authoritative(status_hooks_enabled),
+            );
+            state
+                .model
+                .set_program_status_root_app(semantics.program_status_root_app);
+            state.model.set_program_status_transcript_outcomes(
+                semantics.program_status_transcript_outcomes,
+            );
+            state
+                .model
+                .set_program_status_cancel_interrupt(semantics.program_status_cancel_interrupt);
+            state
+                .model
+                .set_program_status_idle_completes(semantics.program_status_idle_completes);
+            state.model.set_program_status_suppress_child_tasks(
+                semantics.program_status_suppress_child_tasks,
+            );
+            state.model.set_native_attention(semantics.native_attention);
+        }
+        if binding.runtime == Some(Runtime::Antigravity) {
+            if let Some(generation) = binding.started_at.as_deref() {
+                self.osc_title_tracker_for_generation(
+                    id,
+                    generation,
+                    binding.initial_conversation_id.clone(),
+                    None,
+                );
+            }
+        }
         let host = Arc::new(Host {
             manager: Arc::downgrade(self),
             pool: pool.clone(),
             events: Arc::clone(events),
             agent: binding.agent,
+            track_osc_floor: binding.runtime == Some(Runtime::Antigravity),
             started_at: Arc::clone(&started_at),
+            model: OnceLock::new(),
         });
         let model = TerminalModel::new(
-            host,
+            Arc::clone(&host) as Arc<dyn TerminalHost>,
             id.to_owned(),
             cols,
             rows,
             ModelOptions {
-                codex_native_attention: binding.runtime.is_some_and(|runtime| {
-                    crate::runtimes::adapter(runtime)
-                        .status_semantics()
-                        .native_attention
-                }),
-                agent: binding.agent,
-                shell: binding.runtime.is_some_and(Runtime::is_shell),
+                runtime: binding.runtime,
                 initial_title: binding.initial_title,
                 cwd: binding.cwd,
             },
         )
         .map_err(|error| Error::msg(error.to_string()))?;
+        let _ = host.model.set(Arc::downgrade(&model));
         model.set_palette(*self.terminal_palette.lock().unwrap());
         Ok((model, started_at))
     }
+    #[cfg(test)]
     pub(super) fn rebind_terminal_session(
         &self,
         id: &str,
@@ -434,28 +758,136 @@ impl SessionManager {
         started_at: &TerminalStartedAt,
         pool: &DbPool,
     ) -> Result<()> {
-        let conn = pool.get()?;
-        let binding = session_terminal_binding(&conn, id)?;
-        drop(conn);
+        let binding = {
+            let conn = pool.get()?;
+            session_terminal_binding(&conn, id)?
+        };
+        self.rebind_terminal_session_from_binding(id, terminal, started_at, binding);
+        Ok(())
+    }
+    pub(super) fn rebind_terminal_session_from_binding(
+        &self,
+        id: &str,
+        terminal: &TerminalModel,
+        started_at: &TerminalStartedAt,
+        binding: SessionTerminalBinding,
+    ) {
+        if binding.runtime == Some(Runtime::Antigravity) {
+            if let Some(generation) = binding.started_at.as_deref() {
+                self.osc_title_tracker_for_generation(
+                    id,
+                    generation,
+                    binding.initial_conversation_id,
+                    None,
+                );
+            }
+        }
         let started_at = Arc::clone(started_at);
         let next_started_at = binding.started_at;
         terminal.sync_session_title(binding.initial_title, move || {
             *started_at.lock().unwrap() = next_started_at;
         });
-        Ok(())
     }
-    pub(crate) fn apply_provider_title(&self, update: ProviderTitleUpdate<'_>) -> Result<bool> {
-        let attached = self.session_state(update.session_id).and_then(|state| {
+    pub(crate) fn osc_title_tracker_for_generation(
+        &self,
+        session_id: &str,
+        generation: &str,
+        initial_conversation_id: Option<String>,
+        agy_log_path: Option<PathBuf>,
+    ) -> Arc<Mutex<OscTitleTracker>> {
+        let state = self
+            .sessions
+            .lock()
+            .unwrap()
+            .entry(session_id.to_owned())
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(SessionState {
+                    key_only: true,
+                    ..Default::default()
+                }))
+            })
+            .clone();
+        let (tracker, reused) = {
+            let mut state = state.lock().unwrap();
+            match &state.osc_title_tracker {
+                Some((existing_gen, tracker)) if existing_gen == generation => {
+                    (Arc::clone(tracker), true)
+                }
+                _ => {
+                    let tracker = Arc::new(Mutex::new(OscTitleTracker::new(
+                        generation.to_owned(),
+                        initial_conversation_id.clone(),
+                        agy_log_path.clone(),
+                    )));
+                    state.osc_title_tracker = Some((generation.to_owned(), Arc::clone(&tracker)));
+                    (tracker, false)
+                }
+            }
+        };
+        if reused {
+            let mut guard = tracker.lock().unwrap();
+            if guard.agy_log_path.is_none() && agy_log_path.is_some() {
+                guard.agy_log_path = agy_log_path;
+            }
+            if guard.active_conversation_id.is_none() {
+                if let Some(key) = initial_conversation_id {
+                    guard.bind_unbound_observation(&key);
+                    guard.active_conversation_id = Some(key);
+                }
+            }
+        }
+        tracker
+    }
+
+    pub(crate) fn observe_osc_title(
+        &self,
+        session_id: &str,
+        generation: &str,
+        title: &str,
+        observed_at: DateTime<Utc>,
+    ) {
+        let tracker = self.raw_session_state(session_id).and_then(|state| {
             let state = state.lock().unwrap();
             state
-                .terminal
-                .clone()
-                .zip(state.terminal_started_at.clone())
+                .osc_title_tracker
+                .as_ref()
+                .filter(|(existing_gen, _)| existing_gen == generation)
+                .map(|(_, tracker)| Arc::clone(tracker))
         });
+        if let Some(tracker) = tracker {
+            tracker
+                .lock()
+                .unwrap()
+                .observe_osc_title(title, observed_at);
+        }
+    }
+
+    pub(crate) fn apply_provider_title(&self, update: ProviderTitleUpdate<'_>) -> Result<bool> {
+        let state_arc = self.session_state(update.session_id);
+        let (attached, state_tracker) = match &state_arc {
+            Some(state) => {
+                let state = state.lock().unwrap();
+                let attached = state
+                    .terminal
+                    .clone()
+                    .zip(state.terminal_started_at.clone());
+                let tracker = state
+                    .osc_title_tracker
+                    .as_ref()
+                    .filter(|(generation, _)| generation == update.expected_started_at)
+                    .map(|(_, tracker)| Arc::clone(tracker));
+                (attached, tracker)
+            }
+            None => (None, None),
+        };
+        let tracker = update.osc_tracker.cloned().or(state_tracker);
         if let Some((terminal, terminal_started_at)) = attached {
             let (tx, rx) = mpsc::sync_channel(1);
             let session_id = update.session_id.to_owned();
             let expected = update.expected_started_at.to_owned();
+            let conversation_id = update.conversation_id.to_owned();
+            let source_modified_at = update.source_modified_at;
+            let closure_tracker = tracker.clone();
             let fallback_mission = update.mission_id.map(str::to_owned);
             let pool = update.pool.clone();
             let events = Arc::clone(update.events);
@@ -463,6 +895,15 @@ impl SessionManager {
                 update.cleaned_title.to_owned(),
                 move |cleaned, cache_changed| {
                     if terminal_started_at.lock().unwrap().as_deref() != Some(expected.as_str()) {
+                        let _ = tx.send(Ok(false));
+                        return None;
+                    }
+                    if rejects_provider_title(
+                        closure_tracker.as_ref(),
+                        &expected,
+                        &conversation_id,
+                        source_modified_at,
+                    ) {
                         let _ = tx.send(Ok(false));
                         return None;
                     }
@@ -496,6 +937,14 @@ impl SessionManager {
                     return outcome;
                 }
             }
+        }
+        if rejects_provider_title(
+            tracker.as_ref(),
+            update.expected_started_at,
+            update.conversation_id,
+            update.source_modified_at,
+        ) {
+            return Ok(false);
         }
         match persist_live_title_for_generation(
             update.pool,
@@ -606,7 +1055,7 @@ impl SessionManager {
             .unwrap()
             .lock()
             .unwrap()
-            .terminal_input = Some(tx);
+            .terminal_input = Some(TerminalInput::new(tx));
         rx
     }
 
@@ -721,16 +1170,17 @@ impl SessionManager {
             .terminal_input
             .as_ref()
             .ok_or_else(|| Error::msg(format!("terminal input unavailable: {id}")))?
-            .send(bytes.to_vec())
-            .map_err(|_| Error::msg(format!("terminal input worker stopped: {id}")))
+            .send(id, bytes)
     }
     pub(super) fn start_terminal_input(
         &self,
         id: &str,
         model: Arc<TerminalModel>,
         events: Arc<dyn SessionEvents>,
-    ) -> (mpsc::Sender<Vec<u8>>, thread::JoinHandle<()>) {
+    ) -> (TerminalInput, thread::JoinHandle<()>) {
         let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let input = TerminalInput::new(tx);
+        let queued = Arc::clone(&input.queued);
         let id = id.to_owned();
         let worker = thread::Builder::new()
             .name(format!("native-term-input-{id}"))
@@ -739,10 +1189,11 @@ impl SessionManager {
                     if let Err(error) = model.write_input(&bytes) {
                         events.input_error(&id, &error.to_string());
                     }
+                    queued.fetch_sub(bytes.len(), Ordering::AcqRel);
                 }
             })
             .expect("spawn terminal input thread");
-        (tx, worker)
+        (input, worker)
     }
     pub(super) fn push_frame(state: &mut SessionState, frame: TerminalFrame) {
         state
@@ -760,22 +1211,29 @@ impl SessionManager {
         // The sender also adopts the accepted size from the ordered frame stream.
         self.resize(id, cols, rows, pool)
     }
-    fn control_group(&self, id: &str, pool: &DbPool) -> Result<(String, Vec<String>)> {
-        let conn = pool.get()?;
-        let tab = crate::repo::node::find_for_session(&conn, id)?;
+    pub(super) fn control_group_on_conn(
+        conn: &rusqlite::Connection,
+        id: &str,
+    ) -> Result<(String, Vec<String>)> {
+        let tab = crate::repo::node::find_for_session(conn, id)?;
         Ok(match tab {
             Some(tab) => (tab.id.clone(), crate::repo::node::session_ids(&tab)),
             None => (format!("session:{id}"), vec![id.to_owned()]),
         })
     }
 
-    pub(super) fn inherited_controller(
+    fn control_group(&self, id: &str, pool: &DbPool) -> Result<(String, Vec<String>)> {
+        let conn = pool.get()?;
+        Self::control_group_on_conn(&conn, id)
+    }
+
+    pub(super) fn inherited_controller_for_group(
         &self,
         id: &str,
-        pool: &DbPool,
+        group_snapshot: (String, Vec<String>),
         control: &mut ControlState,
-    ) -> Result<Controller> {
-        let (group, ids) = self.control_group(id, pool)?;
+    ) -> Controller {
+        let (group, ids) = group_snapshot;
         let controller = control.groups.entry(group).or_insert_with(|| {
             ids.iter()
                 .filter(|other| other.as_str() != id)
@@ -789,11 +1247,17 @@ impl SessionManager {
                 })
                 .unwrap_or_default()
         });
-        Ok(controller.clone())
+        controller.clone()
+    }
+
+    pub(crate) fn note_control_layout_changed(&self) {
+        let _control = self.terminal_control.lock().unwrap();
+        self.control_group_revision.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn reconcile_tab_control(&self, tab_id: &str, pool: &DbPool) -> Result<()> {
         let mut control = self.terminal_control.lock().unwrap();
+        self.control_group_revision.fetch_add(1, Ordering::AcqRel);
         let conn = pool.get()?;
         let Some(tab) = crate::repo::node::get(&conn, tab_id)? else {
             return Ok(());
@@ -822,7 +1286,7 @@ impl SessionManager {
             if state.terminal_input.is_none() || state.controller == *controller {
                 continue;
             }
-            state.controller = controller.clone();
+            control.set_session_controller(id, &mut state, controller.clone());
             Self::push_controller(&mut state);
             drop(state);
             self.clear_composition(id, control);
@@ -874,6 +1338,19 @@ impl SessionManager {
     ) -> Result<()> {
         let mut attachments = self.terminal_control.lock().unwrap();
         let (group, _) = self.control_group(id, pool)?;
+        if subscriber != 0
+            && attachments
+                .attachments
+                .keys()
+                .any(|(owner, member, existing)| {
+                    *owner == channel && member == id && *existing > subscriber
+                })
+        {
+            return Ok(());
+        }
+        attachments.attachments.retain(|(owner, member, prev), _| {
+            !(*owner == channel && member == id && *prev < subscriber)
+        });
         attachments
             .attachments
             .insert((channel, id.to_owned(), subscriber), group);
@@ -917,7 +1394,7 @@ impl SessionManager {
                 .keys()
                 .any(|(owner, member, _)| *owner == channel && member == id)
         {
-            self.release_browser_locked(id, channel);
+            self.release_browser_locked(id, channel, &mut attachments);
         }
         if attachments
             .attachments
@@ -931,7 +1408,7 @@ impl SessionManager {
             attachments.groups.insert(group, Controller::None);
         }
         for id in ids {
-            self.release_browser_locked(&id, channel);
+            self.release_browser_locked(&id, channel, &mut attachments);
         }
         Ok(())
     }
@@ -947,7 +1424,7 @@ impl SessionManager {
         let (group, ids) = self.control_group(id, pool)?;
         control.groups.insert(group, Controller::Desktop);
         self.set_group_controller(&ids, id, &Controller::Desktop, &mut control);
-        self.resize_controlled(id, cols, rows, pool, ResizeControl::TakeBack)
+        self.resize_controlled(id, cols, rows, pool, ResizeControl::TakeBack, &mut control)
     }
     #[allow(clippy::too_many_arguments)]
     pub fn browser_resize(
@@ -970,7 +1447,12 @@ impl SessionManager {
                 .filter_map(|id| self.session_state(id))
                 .all(|state| {
                     let state = state.lock().unwrap();
-                    state.terminal_input.is_none() || state.controller == Controller::None
+                    state.terminal_input.is_none()
+                        || state.controller == Controller::None
+                        || matches!(
+                            state.controller,
+                            Controller::Browser { channel: owner, .. } if owner == channel
+                        )
                 });
             if !take
                 && !viewport
@@ -1012,37 +1494,47 @@ impl SessionManager {
                 take,
                 viewport,
             },
+            &mut control,
         )
     }
     #[cfg(test)]
     pub fn release_browser(&self, id: &str, channel: u64) {
-        let _control = self.terminal_control.lock().unwrap();
-        self.release_browser_locked(id, channel);
+        let mut control = self.terminal_control.lock().unwrap();
+        self.release_browser_locked(id, channel, &mut control);
     }
-    fn release_browser_locked(&self, id: &str, channel: u64) {
+    fn release_browser_locked(&self, id: &str, channel: u64, control: &mut ControlState) {
         if let Some(state) = self.session_state(id) {
             let mut state = state.lock().unwrap();
             if matches!(state.controller, Controller::Browser { channel: owner, .. } if owner == channel)
             {
-                state.controller = Controller::None;
+                control.set_session_controller(id, &mut state, Controller::None);
                 Self::push_controller(&mut state);
+            } else if control.sessions.get(id) == Some(&channel) {
+                control.sessions.remove(id);
             }
+        } else if control.sessions.get(id) == Some(&channel) {
+            control.sessions.remove(id);
         }
     }
     pub fn release_browser_channel(&self, channel: u64) {
-        let mut attachments = self.terminal_control.lock().unwrap();
-        attachments
+        let mut control = self.terminal_control.lock().unwrap();
+        control
             .attachments
             .retain(|(owner, _, _), _| *owner != channel);
-        for controller in attachments.groups.values_mut() {
+        for controller in control.groups.values_mut() {
             if matches!(controller, Controller::Browser { channel: owner, .. } if *owner == channel)
             {
                 *controller = Controller::None;
             }
         }
-        let ids: Vec<_> = self.sessions.lock().unwrap().keys().cloned().collect();
+        let ids: Vec<_> = control
+            .sessions
+            .iter()
+            .filter(|(_, owner)| **owner == channel)
+            .map(|(id, _)| id.clone())
+            .collect();
         for id in ids {
-            self.release_browser_locked(&id, channel);
+            self.release_browser_locked(&id, channel, &mut control);
         }
     }
     pub fn terminal_was_stopped(&self, id: &str) -> bool {

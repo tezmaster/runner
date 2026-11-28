@@ -46,6 +46,7 @@ fn update_spec_runs_the_update_in_home_without_runner_layers() {
         Some("xterm-256color")
     );
     for runner_layer in [
+        "AGY_CLI_DISABLE_AUTO_UPDATE",
         "DISABLE_INSTALLATION_CHECKS",
         "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY",
         "PI_SKIP_VERSION_CHECK",
@@ -69,11 +70,14 @@ fn runtime_update_spec_allows_live_sessions_without_stopping_or_restarting_them(
     }
     let command = executable.to_str().unwrap();
 
+    let mut saw_antigravity = false;
     for definition in crate::runtimes::catalogs()
         .iter()
         .filter(|definition| !definition.update_args.is_empty())
     {
+        saw_antigravity |= definition.name == Runtime::Antigravity;
         let mut state = crate::test_support::test_core();
+        crate::test_support::isolate_runtime_path(&state, None);
         let fake = fake_runtime();
         state.sessions = SessionManager::new(
             Arc::clone(&state.runtime_shell_env),
@@ -108,11 +112,21 @@ fn runtime_update_spec_allows_live_sessions_without_stopping_or_restarting_them(
             assert_eq!(spec.args, definition.update_args);
             assert_eq!(spec.cwd, runner_core::app_paths::home_dir());
             assert_eq!(spec.initial_size, Some((90, 28)));
+            assert!(!spec
+                .env
+                .keys()
+                .any(|key| key.eq_ignore_ascii_case("AGY_CLI_DISABLE_AUTO_UPDATE")));
+            if definition.name == Runtime::Antigravity {
+                assert_eq!(spec.env_remove, ["AGY_CLI_DISABLE_AUTO_UPDATE"]);
+            } else {
+                assert!(spec.env_remove.is_empty());
+            }
             assert_eq!(state.sessions.live_session_ids(), live);
             assert!(fake.stops.lock().unwrap().is_empty());
             assert_eq!(fake.spawn_count(), 0);
         }
     }
+    assert!(saw_antigravity);
 }
 
 #[test]
@@ -157,6 +171,114 @@ fn sessions_keep_the_quiet_flags_the_update_drops() {
         pi.get("PI_SKIP_VERSION_CHECK").map(String::as_str),
         Some("1")
     );
+    let antigravity = spawn::agent_env(
+        BTreeMap::new(),
+        &HashMap::new(),
+        BTreeMap::new(),
+        Runtime::Antigravity.key(),
+    );
+    assert_eq!(
+        antigravity
+            .get("AGY_CLI_DISABLE_AUTO_UPDATE")
+            .map(String::as_str),
+        cfg!(windows).then_some("true")
+    );
+}
+
+#[test]
+fn apply_launch_env_strips_case_insensitive_aliases_when_folding_case() {
+    let mut windows_env = BTreeMap::from([
+        ("agy_cli_disable_auto_update".into(), String::new()),
+        ("Agy_Cli_Disable_Auto_Update".into(), "false".into()),
+        ("OTHER".into(), "keep".into()),
+    ]);
+    spawn::apply_launch_env(
+        &mut windows_env,
+        &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
+        true,
+    );
+    let matches: Vec<_> = windows_env
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("AGY_CLI_DISABLE_AUTO_UPDATE"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(matches, [("AGY_CLI_DISABLE_AUTO_UPDATE", "true")]);
+    assert_eq!(windows_env.get("OTHER").map(String::as_str), Some("keep"));
+
+    let mut unix_env = BTreeMap::from([("agy_cli_disable_auto_update".into(), String::new())]);
+    spawn::apply_launch_env(
+        &mut unix_env,
+        &[("AGY_CLI_DISABLE_AUTO_UPDATE", "true")],
+        false,
+    );
+    assert_eq!(
+        unix_env
+            .get("AGY_CLI_DISABLE_AUTO_UPDATE")
+            .map(String::as_str),
+        Some("true")
+    );
+    assert_eq!(
+        unix_env
+            .get("agy_cli_disable_auto_update")
+            .map(String::as_str),
+        Some("")
+    );
+}
+
+#[test]
+fn spawn_spec_remove_env_strips_case_aliases_when_folding_case() {
+    let mut win_spec = SpawnSpec {
+        env: BTreeMap::from([
+            ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()),
+            ("agy_cli_disable_auto_update".into(), "true".into()),
+            ("Agy_Cli_Disable_Auto_Update".into(), "false".into()),
+            ("OTHER".into(), "keep".into()),
+        ]),
+        ..Default::default()
+    };
+    win_spec.remove_env("AGY_CLI_DISABLE_AUTO_UPDATE", true);
+    win_spec.remove_env("agy_cli_disable_auto_update", true);
+    assert!(!win_spec
+        .env
+        .keys()
+        .any(|k| k.eq_ignore_ascii_case("AGY_CLI_DISABLE_AUTO_UPDATE")));
+    assert_eq!(win_spec.env.get("OTHER").map(String::as_str), Some("keep"));
+    assert_eq!(win_spec.env_remove, ["AGY_CLI_DISABLE_AUTO_UPDATE"]);
+
+    let mut unix_spec = SpawnSpec {
+        env: BTreeMap::from([
+            ("AGY_CLI_DISABLE_AUTO_UPDATE".into(), "true".into()),
+            ("agy_cli_disable_auto_update".into(), "keep".into()),
+        ]),
+        ..Default::default()
+    };
+    unix_spec.remove_env("AGY_CLI_DISABLE_AUTO_UPDATE", false);
+    assert!(!unix_spec.env.contains_key("AGY_CLI_DISABLE_AUTO_UPDATE"));
+    assert_eq!(
+        unix_spec
+            .env
+            .get("agy_cli_disable_auto_update")
+            .map(String::as_str),
+        Some("keep")
+    );
+    assert_eq!(unix_spec.env_remove, ["AGY_CLI_DISABLE_AUTO_UPDATE"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_antigravity_agent_env_replaces_case_insensitive_auto_update_aliases() {
+    let env = spawn::agent_env(
+        BTreeMap::from([("Agy_Cli_Disable_Auto_Update".into(), "false".into())]),
+        &HashMap::from([("agy_cli_disable_auto_update".into(), String::new())]),
+        BTreeMap::new(),
+        Runtime::Antigravity.key(),
+    );
+    let matches: Vec<_> = env
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("AGY_CLI_DISABLE_AUTO_UPDATE"))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(matches, [("AGY_CLI_DISABLE_AUTO_UPDATE", "true")]);
 }
 
 #[test]

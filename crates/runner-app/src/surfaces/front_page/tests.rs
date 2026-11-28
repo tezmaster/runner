@@ -31,6 +31,12 @@ impl Transport for Fake {
                     "resumeMission" => {
                         json!({"mission":value["mission"],"sessions":["resumed-member"]})
                     }
+                    "addMissionRole" => {
+                        json!({"mission":value["mission"],"handle":value["handle"].as_str().unwrap_or("coder"),"session":"added-member"})
+                    }
+                    "removeMissionRole" => {
+                        json!({"mission":value["mission"],"handle":value["handle"],"session":"removed-member"})
+                    }
                     "layout" => json!({"target": value["target"]}),
                     "createProject" => json!({"project":"host-project"}),
                     "catalog" => {
@@ -63,6 +69,8 @@ impl Transport for Fake {
                         "deleteProject",
                         "stopMission",
                         "resumeMission",
+                        "addMissionRole",
+                        "removeMissionRole",
                         "linkMission",
                         "unlinkMission",
                     ]
@@ -151,11 +159,18 @@ fn typed_remote_requests_keep_computer_scope_dimensions_defaults_and_host_paths(
         speed: None,
         project: None,
         cwd: None,
+        worktree: None,
         size: (83, 29),
+        initial_prompt: None,
     };
     assert_eq!(a.start_chat(input).unwrap(), "same-id");
-    b.start_shell(Some("project".into()), Some("C:\\work".into()), (91, 31))
-        .unwrap();
+    b.start_shell(
+        Some("project".into()),
+        Some("C:\\work".into()),
+        None,
+        (91, 31),
+    )
+    .unwrap();
     a.stop("same-id").unwrap();
     b.resume("same-id", (84, 30)).unwrap();
     a.restart("same-id", (85, 31)).unwrap();
@@ -171,6 +186,28 @@ fn typed_remote_requests_keep_computer_scope_dimensions_defaults_and_host_paths(
         .unwrap()
         .is_none());
     assert!(b.unlink_mission("mission-1".into()).unwrap().is_none());
+    let added = a
+        .mission_add_role(
+            runner_core::protocol::mission::MissionAddRoleInput {
+                mission_id: "mission-1".into(),
+                role_id: "role-reviewer".into(),
+                handle: Some("reviewer".into()),
+                runtime: Some(runner_core::protocol::model::Runtime::Codex),
+                model: Some("gpt-5.4".into()),
+                effort: Some("high".into()),
+                speed: Some(runner_core::protocol::model::CodexSpeed::Fast),
+                task: Some("Review changes".into()),
+            },
+            Some((120, 40)),
+        )
+        .unwrap();
+    assert_eq!(added.mission_id, "mission-1");
+    assert_eq!(added.handle, "reviewer");
+    assert_eq!(added.session_id, "added-member");
+    let removed = b.mission_remove_role("mission-1", "reviewer").unwrap();
+    assert_eq!(removed.mission_id, "mission-1");
+    assert_eq!(removed.handle, "reviewer");
+    assert_eq!(removed.session_id, "removed-member");
     let requests = fake.requests.lock().unwrap();
     assert_eq!(
         requests[5],
@@ -210,7 +247,80 @@ fn typed_remote_requests_keep_computer_scope_dimensions_defaults_and_host_paths(
             json!({"type":"unlinkMission","id":0,"mission":"mission-1"})
         )
     );
+    assert_eq!(
+        requests[17],
+        (
+            "a".into(),
+            json!({
+                "type":"addMissionRole",
+                "id":0,
+                "mission":"mission-1",
+                "role":"role-reviewer",
+                "handle":"reviewer",
+                "runtime":"codex",
+                "model":"gpt-5.4",
+                "effort":"high",
+                "speed":"fast",
+                "task":"Review changes",
+                "cols":120,
+                "rows":40
+            })
+        )
+    );
+    assert_eq!(
+        requests[18],
+        (
+            "b".into(),
+            json!({
+                "type":"removeMissionRole",
+                "id":0,
+                "mission":"mission-1",
+                "handle":"reviewer"
+            })
+        )
+    );
     assert!(fake.local.lock().unwrap().is_empty());
+}
+
+#[test]
+fn remote_mission_role_actions_require_advertised_capabilities() {
+    let fake = Arc::new(Fake::default());
+    let (client, access) = remote(&fake, "a");
+    let input = runner_core::protocol::mission::MissionAddRoleInput {
+        mission_id: "mission-1".into(),
+        role_id: "role-reviewer".into(),
+        handle: None,
+        runtime: None,
+        model: None,
+        effort: None,
+        speed: None,
+        task: None,
+    };
+    assert!(client
+        .mission_add_role(input.clone(), Some((80, 24)))
+        .is_err());
+    assert!(client.mission_remove_role("mission-1", "reviewer").is_err());
+    access.set_features(vec!["catalog".into()]);
+    assert!(client
+        .mission_add_role(input.clone(), Some((80, 24)))
+        .is_err());
+    assert!(client.mission_remove_role("mission-1", "reviewer").is_err());
+    access.set_features(vec!["addMissionRole".into()]);
+    assert!(client
+        .mission_add_role(input.clone(), Some((80, 24)))
+        .is_err());
+    assert!(client.mission_remove_role("mission-1", "reviewer").is_err());
+    assert!(fake.requests.lock().unwrap().is_empty());
+    access.set_features(vec!["removeMissionRole".into()]);
+    assert!(client.mission_add_role(input, Some((80, 24))).is_err());
+    let removed = client.mission_remove_role("mission-1", "reviewer").unwrap();
+    assert_eq!(removed.mission_id, "mission-1");
+    assert_eq!(removed.handle, "reviewer");
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    assert_eq!(
+        fake.requests.lock().unwrap()[0].1["type"],
+        "removeMissionRole"
+    );
 }
 
 #[test]
@@ -453,7 +563,9 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
         speed: Some("fast".into()),
         project: Some("project".into()),
         cwd: Some("/work".into()),
+        worktree: None,
         size: (101, 37),
+        initial_prompt: None,
     };
     dispatch!(
         client.start_chat(input.clone()),
@@ -474,7 +586,7 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
             role: None,
             speed: None,
             project: None,
-            ..input
+            ..input.clone()
         }),
         Request::session_start_runtime_with_speed {
             runtime: "codex".into(),
@@ -488,12 +600,61 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
         }
     );
     dispatch!(
-        client.start_shell(Some("project".into()), Some("/work".into()), (99, 31)),
+        client.start_chat(ChatStart {
+            project: None,
+            initial_prompt: Some("Check workspace".into()),
+            ..input.clone()
+        }),
+        Request::session_start_chat {
+            args: runner_core::protocol::StartDirectSessionArgs {
+                role_id: Some("role".into()),
+                runtime: Some(runner_core::protocol::model::Runtime::Codex),
+                model: Some("model".into()),
+                effort: Some("low".into()),
+                speed: Some(CodexSpeed::Fast),
+                project_id: None,
+                cwd: Some("/work".into()),
+                worktree: None,
+                scope: Some(ProjectScope::Root),
+                cols: Some(101),
+                rows: Some(37),
+                initial_prompt: Some("Check workspace".into()),
+            },
+        }
+    );
+    dispatch!(
+        client.start_chat(ChatStart {
+            role: None,
+            speed: None,
+            project: None,
+            initial_prompt: Some("Check workspace".into()),
+            ..input
+        }),
+        Request::session_start_chat {
+            args: runner_core::protocol::StartDirectSessionArgs {
+                role_id: None,
+                runtime: Some(runner_core::protocol::model::Runtime::Codex),
+                model: Some("model".into()),
+                effort: Some("low".into()),
+                speed: None,
+                project_id: None,
+                cwd: Some("/work".into()),
+                worktree: None,
+                scope: Some(ProjectScope::Root),
+                cols: Some(101),
+                rows: Some(37),
+                initial_prompt: Some("Check workspace".into()),
+            },
+        }
+    );
+    dispatch!(
+        client.start_shell(Some("project".into()), Some("/work".into()), None, (99, 31)),
         Request::session_start_shell_in {
             scope: scope.clone(),
             cwd: Some("/work".into()),
             cols: Some(99),
             rows: Some(31),
+            worktree: None,
         }
     );
     dispatch!(
@@ -501,7 +662,8 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
         Request::session_resume {
             session_id: "chat".into(),
             cols: Some(83),
-            rows: Some(29)
+            rows: Some(29),
+            restore_in_main: None,
         }
     );
     dispatch!(
@@ -562,6 +724,7 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
             Some("Goal".into()),
             Some("project".into()),
             Some("/work".into()),
+            None,
             (91, 33)
         ),
         Request::mission_start_impl_with_size {
@@ -571,6 +734,7 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
                 title: "Mission".into(),
                 goal_override: Some("Goal".into()),
                 cwd: Some("/work".into()),
+                worktree: None,
                 started_by_session_id: None,
                 no_report: false,
             },
@@ -601,6 +765,29 @@ fn local_workspace_mutations_keep_daemon_requests_arguments_and_errors() {
         client.archive_mission_state("mission".into()),
         Request::mission_archive_impl {
             id: "mission".into()
+        }
+    );
+    let add_role_input = runner_core::protocol::mission::MissionAddRoleInput {
+        mission_id: "mission".into(),
+        role_id: "role".into(),
+        handle: Some("reviewer".into()),
+        runtime: Some(runner_core::protocol::model::Runtime::Codex),
+        model: Some("gpt-5.4".into()),
+        effort: Some("high".into()),
+        speed: Some(CodexSpeed::Fast),
+        task: Some("Review".into()),
+    };
+    dispatch!(
+        client.mission_add_role(add_role_input.clone(), Some((90, 30))),
+        Request::mission_add_role {
+            input: add_role_input
+        }
+    );
+    dispatch!(
+        client.mission_remove_role("mission", "reviewer"),
+        Request::mission_remove_role {
+            mission_id: "mission".into(),
+            handle: "reviewer".into()
         }
     );
     dispatch!(
@@ -804,6 +991,8 @@ fn local_mission_resume_preserves_concurrent_refresh_partial_failure_and_dimensi
         handle: id.into(),
         role_handle: "role".into(),
         runtime: "codex".into(),
+        agent_model: None,
+        agent_effort: None,
         lead: false,
         agent_session_key: None,
     };
@@ -814,6 +1003,7 @@ fn local_mission_resume_preserves_concurrent_refresh_partial_failure_and_dimensi
         session_id: id.into(),
         cols: Some(91),
         rows: Some(33),
+        restore_in_main: None,
     };
     let initial = vec![
         member("running", SessionStatus::Running),
@@ -920,8 +1110,9 @@ impl Transport for EntryTrace {
 
 #[test]
 fn chat_lifecycle_entry_points_dispatch_once_for_local_and_remote_targets() {
+    use crate::surfaces::chat::ForkConfirm;
     use crate::surfaces::remote_client::tests as remote_test;
-    use crate::{AppRoute, ForkConfirm};
+    use crate::AppRoute;
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     for remote in [false, true] {
         let temp = tempfile::tempdir().unwrap();
@@ -966,13 +1157,13 @@ fn chat_lifecycle_entry_points_dispatch_once_for_local_and_remote_targets() {
                     "stop" => root.stop_chat(session, window, cx),
                     "resume" => root.resume_chat("p1", session, window, cx),
                     "archive" => {
-                        let close = crate::PendingPaneClose {
+                        let close = crate::surfaces::panes::PendingPaneClose {
                             tab_id: root.front_page_layout().unwrap().id.clone(),
                             pane_id: "p1".into(),
                         };
-                        crate::TerminalCloseConfirm::open(
-                            &mut root.terminal_close_confirm,
-                            crate::TerminalCloseTarget::ArchiveChatPane {
+                        crate::surfaces::panes::TerminalCloseConfirm::open(
+                            &mut root.panes.close_confirm,
+                            crate::surfaces::panes::TerminalCloseTarget::ArchiveChatPane {
                                 session_id: session.into(),
                                 close,
                             },
@@ -982,7 +1173,7 @@ fn chat_lifecycle_entry_points_dispatch_once_for_local_and_remote_targets() {
                         root.confirm_terminal_close(window, cx);
                     }
                     _ => {
-                        root.fork_confirm = Some(ForkConfirm {
+                        root.chat_lifecycle.fork_confirm = Some(ForkConfirm {
                             session_id: session.into(),
                             pending: false,
                         });
@@ -1093,6 +1284,51 @@ fn new_terminal_entry_points_inherit_remote_sibling_cwd_when_focused_pane_is_emp
     }
 }
 
+#[test]
+fn new_terminal_action_opens_remote_tab_in_recents_at_host_home() {
+    use crate::surfaces::remote_client::tests as remote_test;
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = gpui::TestAppContext::single();
+    let (store, fake, _) = remote_test::fixture(&mut cx, temp.path());
+    remote_test::enable_front_page(&fake);
+    fake.set_overview(
+        serde_json::from_value(json!({
+            "projects":[{"id":"p", "name":"Project", "path":"/project/default"}],
+            "tabs":[{"id":"remote-tab", "project":"p", "name":"Shell tab", "pinned":false,
+                "panes":{"split":"column", "sizes":[0.5,0.5],
+                    "a":{"session":"s"}, "b":{"session":null}}, "shells":[]}],
+            "missions":[],
+            "sessions":{"s":{"kind":"shell", "title":"Active", "runtime":"shell",
+                "status":"running", "unread":false, "cwd":"/custom/sibling-folder"}}
+        }))
+        .unwrap(),
+    );
+    let window = remote_test::add_window(&mut cx, &store, temp.path(), "remote-home-shell");
+    window.update(&mut cx, remote_test::choose_host).unwrap();
+    cx.run_until_parked();
+    window
+        .update(&mut cx, |root, window, cx| {
+            let layout = root.front_page_layout_mut().unwrap();
+            let occupied = layout.root.leaves()[0].id.clone();
+            layout.focus_pane(&occupied);
+            assert_eq!(layout.focused_session_id(), Some("s"));
+            assert_eq!(root.active_project_id(cx).as_deref(), Some("p"));
+            root.new_terminal_action(&crate::NewTerminal, window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let calls = remote_test::action_trace(&fake, "startShell");
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0]["project"].is_null());
+    assert!(calls[0]["cwd"].is_null());
+    let layouts = remote_test::action_trace(&fake, "layout");
+    assert_eq!(layouts.len(), 1);
+    assert_ne!(layouts[0]["target"]["id"], "remote-tab");
+    assert!(layouts[0]["project"].is_null());
+    assert_eq!(layouts[0]["panes"]["session"], "started-session");
+}
+
 struct PendingActionTrace {
     base: Arc<crate::surfaces::remote_client::tests::Fake>,
     operation: &'static str,
@@ -1196,7 +1432,7 @@ fn remote_actions_publish_pending_and_clear_errors_before_held_requests_complete
                 } else {
                     root.archive_workspace_sessions(
                         vec!["s".into()],
-                        crate::ArchiveAllSource::Chat,
+                        crate::surfaces::panes::ArchiveAllSource::Chat,
                         None,
                         window,
                         cx,

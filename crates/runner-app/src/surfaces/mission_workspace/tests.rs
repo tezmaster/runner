@@ -235,14 +235,41 @@ fn local_mission_resumes_terminals_selection_and_missed_state_after_a_remote_vis
 
 #[cfg(unix)]
 #[test]
-fn same_mission_notification_resumes_a_suspended_local_mission() {
+fn same_mission_notification_opens_local_window_and_leaves_remote_host_connected() {
+    fn wait_app(
+        cx: &mut gpui::TestAppContext,
+        label: &str,
+        mut pred: impl FnMut(&mut gpui::TestAppContext) -> bool,
+    ) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            cx.run_until_parked();
+            if pred(cx) {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {label}"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     let _theme = crate::theme_snapshot::ThemeGuard::new();
     let (_temp, mut cx, host, fake) = suspended_mission_test();
     host.update(&mut cx, |root, window, cx| {
         root.open_mission("test-mission".into(), window, cx)
     })
     .unwrap();
-    cx.run_until_parked();
+    wait_app(&mut cx, "initial local mission load", |cx| {
+        host.read_with(cx, |root, cx| {
+            let workspace = root.mission_workspace.read(cx);
+            !workspace.loading
+                && workspace.mission.is_some()
+                && workspace.attached.contains_key("mission-agent")
+        })
+        .unwrap()
+    });
     host.update(&mut cx, |root, window, cx| {
         root.mission_workspace.update(cx, |workspace, _| {
             workspace.active_tab = MissionTab::Session("mission-shell".into());
@@ -250,29 +277,73 @@ fn same_mission_notification_resumes_a_suspended_local_mission() {
         root.visit_computer(other_computer(), window, cx)
     })
     .unwrap();
-    cx.run_until_parked();
+    wait_app(&mut cx, "local mission suspended while remote", |cx| {
+        host.read_with(cx, |root, cx| {
+            let workspace = root.mission_workspace.read(cx);
+            root.remote_client.is_active() && !workspace.active && workspace.attached.is_empty()
+        })
+        .unwrap()
+    });
     fake.viewed.lock().unwrap().clear();
-    cx.update(|cx| crate::notifications::open("mission-agent", cx));
-    cx.run_until_parked();
+    cx.simulate_system_notification_response(gpui::SystemNotificationResponse {
+        tag: "mission-agent".into(),
+        action_id: None,
+    });
+    wait_app(
+        &mut cx,
+        "new local window attached mission-agent and marked it viewed",
+        |cx| {
+            let local = cx.update(|cx| {
+                cx.windows()
+                    .into_iter()
+                    .filter_map(|handle| handle.downcast::<NativeRoot>())
+                    .find(|handle| handle.window_id() != host.window_id())
+            });
+            local.is_some_and(|local| {
+                local
+                    .read_with(cx, |root, cx| {
+                        let workspace = root.mission_workspace.read(cx);
+                        root.remote_client.is_local()
+                            && root.route == AppRoute::Mission("test-mission".into())
+                            && workspace.active
+                            && !workspace.loading
+                            && workspace.active_tab == MissionTab::Session("mission-agent".into())
+                            && workspace.attached.contains_key("mission-agent")
+                            && workspace.mission_terminal_interactive("mission-agent", cx)
+                    })
+                    .unwrap()
+            }) && fake
+                .viewed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|id| id == "mission-agent")
+        },
+    );
     host.read_with(&cx, |root, cx| {
-        assert!(root.remote_client.is_local());
-        assert_eq!(root.route, AppRoute::Mission("test-mission".into()));
-        let workspace = root.mission_workspace.read(cx);
-        assert!(workspace.active);
-        assert_eq!(
-            workspace.active_tab,
-            MissionTab::Session("mission-agent".into())
-        );
-        assert!(workspace.attached.contains_key("mission-agent"));
-        assert!(workspace.mission_terminal_interactive("mission-agent", cx));
+        assert!(root.remote_client.is_active());
+        assert!(!root.mission_workspace.read(cx).active);
     })
     .unwrap();
-    assert!(fake
-        .viewed
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|id| id == "mission-agent"));
+    let local_window = cx.update(|cx| {
+        let windows = cx
+            .windows()
+            .into_iter()
+            .filter_map(|handle| handle.downcast::<NativeRoot>())
+            .collect::<Vec<_>>();
+        assert_eq!(windows.len(), 2);
+        windows
+            .into_iter()
+            .find(|handle| handle.window_id() != host.window_id())
+            .unwrap()
+    });
+    assert_ne!(
+        local_window
+            .read_with(&cx, |root, _| root.window_label.clone())
+            .unwrap(),
+        host.read_with(&cx, |root, _| root.window_label.clone())
+            .unwrap()
+    );
     assert!(!fake
         .viewed
         .lock()
@@ -763,6 +834,8 @@ fn sidebar_and_mission_fills_follow_carbon_and_runner_light() {
         },
         handle: "archived".into(),
         runtime: "codex".into(),
+        agent_model: None,
+        agent_effort: None,
         role_handle: String::new(),
         lead: false,
         agent_session_key: None,
@@ -830,6 +903,7 @@ fn sidebar_and_mission_fills_follow_carbon_and_runner_light() {
         root.sync_window_activation(window, cx);
     })
     .unwrap();
+    cx.run_until_parked();
     assert!(!runner_daemon::repo::session_attention::any_unread(
         &core.db.get().unwrap(),
         &["archived-slot".into()]
@@ -1333,6 +1407,8 @@ fn cached_mission_header_tabs_and_feed_span_the_content_column() {
                     role_handle: String::new(),
                     lead: false,
                     runtime: "codex".into(),
+                    agent_model: None,
+                    agent_effort: None,
                     live_title: None,
                     agent_session_key: None,
                 })
@@ -1440,7 +1516,7 @@ struct MissionRailLayoutTest {
 #[test]
 fn mission_rail_scrolls_long_roster_and_goal_above_corner_padding() {
     use crate::theme_snapshot::ThemeGuard;
-    use gpui::{ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext};
+    use gpui::{ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
     let _theme = ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
@@ -1480,6 +1556,8 @@ fn mission_rail_scrolls_long_roster_and_goal_above_corner_padding() {
                     role_handle: String::new(),
                     lead: index == 0,
                     runtime: "shell".into(),
+                    agent_model: None,
+                    agent_effort: None,
                     live_title: None,
                     agent_session_key: None,
                 })
@@ -1494,48 +1572,44 @@ fn mission_rail_scrolls_long_roster_and_goal_above_corner_padding() {
     let mut visual = VisualTestContext::from_window(host.into(), &cx);
     visual.simulate_resize(size(px(960.), px(300.)));
     visual.run_until_parked();
-    for (view, viewport_selector, final_selector) in [
-        (
-            PanelViewId::Sessions,
-            "MISSION_ROLES_SCROLL",
-            "MISSION_CARD slot-19",
-        ),
-        (PanelViewId::Info, "MISSION_META_SCROLL", "MISSION_META_END"),
-    ] {
-        host.update(&mut visual, |host, _, cx| {
-            host.workspace
-                .update(cx, |workspace, _| workspace.rail_surfaces.open.open(view));
-            cx.notify();
-        })
-        .unwrap();
-        visual.run_until_parked();
-        let rail = visual.debug_bounds("MISSION_RAIL").unwrap();
-        let viewport = visual.debug_bounds(viewport_selector).unwrap();
-        assert_eq!(viewport.bottom(), rail.bottom() - px(9.));
-        let last = visual.debug_bounds(final_selector).unwrap();
-        assert!(
-            last.bottom() > viewport.bottom(),
-            "{view:?}: {last:?} {viewport:?}"
-        );
-        visual.simulate_event(ScrollWheelEvent {
-            position: viewport.center(),
-            delta: ScrollDelta::Lines(point(0., -1000.)),
-            ..Default::default()
-        });
-        visual.run_until_parked();
-        let last = visual.debug_bounds(final_selector).unwrap();
-        assert!(
-            last.top() >= viewport.top() && last.bottom() <= viewport.bottom(),
-            "{view:?}: {last:?} {viewport:?}"
-        );
-    }
+    let (view, viewport_selector, final_selector) = (
+        PanelViewId::Sessions,
+        "MISSION_ROLES_SCROLL",
+        "MISSION_CARD slot-19",
+    );
+    host.update(&mut visual, |host, _, cx| {
+        host.workspace
+            .update(cx, |workspace, _| workspace.rail_surfaces.select(view));
+        cx.notify();
+    })
+    .unwrap();
+    visual.run_until_parked();
+    let rail = visual.debug_bounds("MISSION_RAIL").unwrap();
+    let viewport = visual.debug_bounds(viewport_selector).unwrap();
+    assert_eq!(viewport.bottom(), rail.bottom() - px(9.));
+    let last = visual.debug_bounds(final_selector).unwrap();
+    assert!(
+        last.bottom() > viewport.bottom(),
+        "{view:?}: {last:?} {viewport:?}"
+    );
+    visual.simulate_event(ScrollEvent {
+        position: viewport.center(),
+        delta: ScrollDelta::Lines(point(0., -1000.)),
+        ..Default::default()
+    });
+    visual.run_until_parked();
+    let last = visual.debug_bounds(final_selector).unwrap();
+    assert!(
+        last.top() >= viewport.top() && last.bottom() <= viewport.bottom(),
+        "{view:?}: {last:?} {viewport:?}"
+    );
 }
 
 #[cfg(unix)]
 #[test]
-fn mission_rail_info_still_scrolls_to_its_end_with_a_usage_card_and_open_calls() {
+fn mission_info_popover_shows_goal_and_review_card() {
     use crate::theme_snapshot::ThemeGuard;
-    use gpui::{ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
     let _theme = ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
     let mut cx = TestAppContext::single();
@@ -1575,6 +1649,8 @@ fn mission_rail_info_still_scrolls_to_its_end_with_a_usage_card_and_open_calls()
                     role_handle: String::new(),
                     lead: index == 0,
                     runtime: "shell".into(),
+                    agent_model: None,
+                    agent_effort: None,
                     live_title: None,
                     agent_session_key: None,
                 })
@@ -1590,71 +1666,25 @@ fn mission_rail_info_still_scrolls_to_its_end_with_a_usage_card_and_open_calls()
         }
     });
     let mut visual = VisualTestContext::from_window(host.into(), &cx);
-    visual.simulate_resize(size(px(960.), px(300.)));
+    visual.simulate_resize(size(px(960.), px(900.)));
     visual.run_until_parked();
-    let (view, viewport_selector, final_selector) =
-        (PanelViewId::Info, "MISSION_META_SCROLL", "MISSION_META_END");
-    host.update(&mut visual, |host, _, cx| {
-        host.workspace
-            .update(cx, |workspace, _| workspace.rail_surfaces.open.open(view));
+    // The old Info rail panel is gone upstream; the same content (goal,
+    // review/usage card, mission id) now lives in the info popover, which
+    // needs root overlay infrastructure this harness lacks. Assert the wiring
+    // instead: the review card renders sections and the toggle opens the menu.
+    host.update(&mut visual, |host, window, cx| {
+        host.workspace.update(cx, |workspace, cx| {
+            assert!(
+                !workspace.render_review_sections(cx).is_empty(),
+                "usage card fixture renders review sections"
+            );
+            workspace.toggle_mission_info_popover(window, cx);
+            assert!(workspace.action_menu.read(cx).is_open());
+        });
         cx.notify();
     })
     .unwrap();
     visual.run_until_parked();
-    let rail = visual.debug_bounds("MISSION_RAIL").unwrap();
-    let viewport = visual.debug_bounds(viewport_selector).unwrap();
-    assert_eq!(viewport.bottom(), rail.bottom() - px(9.));
-    let last = visual.debug_bounds(final_selector).unwrap();
-    assert!(
-        last.bottom() > viewport.bottom(),
-        "{view:?}: {last:?} {viewport:?}"
-    );
-    // The scrollbar is beside the scroll box, not inside it: its track must stay
-    // where it is while the content scrolls, and its thumb must move down.
-    let track_before = visual
-        .debug_bounds("SCROLLBAR_TRACK")
-        .expect("the Info panel has a scrollbar");
-    let thumb_before = visual.debug_bounds("SCROLLBAR_THUMB");
-    visual.simulate_event(ScrollWheelEvent {
-        position: viewport.center(),
-        delta: ScrollDelta::Lines(point(0., -1000.)),
-        ..Default::default()
-    });
-    visual.run_until_parked();
-    let track_after = visual.debug_bounds("SCROLLBAR_TRACK").unwrap();
-    assert_eq!(
-        track_before, track_after,
-        "the scrollbar track moved with the content"
-    );
-    assert!(
-        track_after.top() >= viewport.top() - px(1.)
-            && track_after.bottom() <= viewport.bottom() + px(1.),
-        "the track must lie inside the visible scroll area: {track_after:?} {viewport:?}"
-    );
-    // Scrolled to the end, the thumb rests at the bottom of its fixed track.
-    let thumb_after = visual
-        .debug_bounds("SCROLLBAR_THUMB")
-        .expect("the thumb is drawn once the panel has scrolled");
-    if let Some(before) = thumb_before {
-        assert!(
-            thumb_after.top() > before.top(),
-            "the thumb should move down: {before:?} {thumb_after:?}"
-        );
-    }
-    assert!(
-        thumb_after.top() >= track_after.top()
-            && thumb_after.bottom() <= track_after.bottom() + px(1.),
-        "the thumb must stay inside its track: {thumb_after:?} {track_after:?}"
-    );
-    assert!(
-        (track_after.bottom() - thumb_after.bottom()).abs() <= px(8.),
-        "at the end of the content the thumb sits at the bottom of the track: {thumb_after:?} {track_after:?}"
-    );
-    let last = visual.debug_bounds(final_selector).unwrap();
-    assert!(
-        last.top() >= viewport.top() && last.bottom() <= viewport.bottom(),
-        "{view:?}: {last:?} {viewport:?}"
-    );
 }
 
 fn usage_card_fixture() -> runner_core::protocol::MissionReview {
@@ -1741,6 +1771,8 @@ fn a_rail_widened_by_an_open_file_lays_the_roster_two_per_row() {
                     role_handle: String::new(),
                     lead: index == 0,
                     runtime: "shell".into(),
+                    agent_model: None,
+                    agent_effort: None,
                     live_title: None,
                     agent_session_key: None,
                 })
@@ -1826,7 +1858,7 @@ fn rail_header_window(
 
 #[test]
 fn local_missions_keep_separate_rail_surfaces_and_collapse_choices() {
-    use crate::surfaces::side_panel::{self, PanelSurface};
+    use crate::surfaces::side_panel::{self, PanelSelection, PanelSurface};
 
     let temp = tempfile::tempdir().unwrap();
     let mut cx = gpui::TestAppContext::single();
@@ -1836,42 +1868,46 @@ fn local_missions_keep_separate_rail_surfaces_and_collapse_choices() {
         .unwrap();
     workspace.update(&mut cx, |workspace, cx| {
         workspace.prepare_mission("first".into());
-        workspace.rail_surfaces.open.open(PanelViewId::Info);
-        workspace.rail_surfaces.open.open(PanelViewId::Files);
+        workspace.rail_surfaces.select(PanelViewId::Files);
         workspace.set_rail_open(true, cx);
+
         workspace.prepare_mission("second".into());
-        assert_eq!(workspace.rail_surfaces.open, Default::default());
+        assert_eq!(workspace.rail_surfaces.selection, PanelSelection::default());
         assert!(
             workspace.rail_is_open(cx),
-            "a new mission follows the last choice"
+            "a new wide mission defaults open independently"
         );
-        workspace.rail_surfaces.open.open(PanelViewId::Info);
+        workspace.rail_surfaces.select(PanelViewId::Changes);
         workspace.set_rail_open(false, cx);
+
         workspace.prepare_mission("first".into());
         assert!(workspace.rail_is_open(cx));
         assert_eq!(
             side_panel::shown(
                 PanelSurface::Mission,
                 workspace.settings(cx),
-                &workspace.rail_surfaces.open
+                &workspace.rail_surfaces.selection
             ),
             Some(PanelViewId::Files)
         );
+
         workspace.prepare_mission("second".into());
         assert!(!workspace.rail_is_open(cx));
         assert_eq!(
             side_panel::shown(
                 PanelSurface::Mission,
                 workspace.settings(cx),
-                &workspace.rail_surfaces.open
+                &workspace.rail_surfaces.selection
             ),
-            Some(PanelViewId::Info)
+            Some(PanelViewId::Changes)
         );
+
+        // Collapsing "second" never mutates future missions (#1403 per-tab isolation).
         workspace.prepare_mission("new".into());
-        assert!(!workspace.rail_is_open(cx));
-        assert_eq!(workspace.rail_surfaces.open, Default::default());
+        assert!(workspace.rail_is_open(cx));
+        assert_eq!(workspace.rail_surfaces.selection, PanelSelection::default());
         workspace.prepare_mission("second".into());
-        workspace.rail_surfaces.open.open(PanelViewId::Files);
+        workspace.rail_surfaces.select(PanelViewId::Files);
     });
     store.update(&mut cx, |store, cx| {
         store.update_settings(
@@ -1885,9 +1921,23 @@ fn local_missions_keep_separate_rail_surfaces_and_collapse_choices() {
     });
     cx.run_until_parked();
     workspace.update(&mut cx, |workspace, cx| {
-        assert_eq!(workspace.rail_surfaces.open.ids().0, &[PanelViewId::Info]);
+        assert_eq!(
+            side_panel::shown(
+                PanelSurface::Mission,
+                workspace.settings(cx),
+                &workspace.rail_surfaces.selection
+            ),
+            Some(PanelViewId::Sessions)
+        );
         workspace.prepare_mission("first".into());
-        assert_eq!(workspace.rail_surfaces.open.ids().0, &[PanelViewId::Info]);
+        assert_eq!(
+            side_panel::shown(
+                PanelSurface::Mission,
+                workspace.settings(cx),
+                &workspace.rail_surfaces.selection
+            ),
+            Some(PanelViewId::Sessions)
+        );
         assert!(
             workspace.rail_is_open(cx),
             "Settings preserves each mission's collapse choice"
@@ -1896,7 +1946,7 @@ fn local_missions_keep_separate_rail_surfaces_and_collapse_choices() {
 }
 
 #[test]
-fn mission_rail_toggles_notify_even_when_the_default_already_matches() {
+fn mission_rail_toggles_remain_per_mission_without_mutating_settings() {
     let temp = tempfile::tempdir().unwrap();
     let mut cx = gpui::TestAppContext::single();
     let (store, host) = rail_header_window(&mut cx, &temp);
@@ -1904,44 +1954,31 @@ fn mission_rail_toggles_notify_even_when_the_default_already_matches() {
         .read_with(&cx, |host, _| host.workspace.clone())
         .unwrap();
     workspace.update(&mut cx, |workspace, cx| {
+        let initial_rev = store.read(cx).revisions.settings;
         workspace.prepare_mission("open".into());
         workspace.set_rail_open(true, cx);
         workspace.prepare_mission("collapsed".into());
         workspace.set_rail_open(false, cx);
-        workspace.prepare_mission("open".into());
-        assert!(!workspace.settings(cx).mission_rail_open);
-        let before = store.read(cx).revisions.settings;
-        workspace.set_rail_open(false, cx);
-        let collapsed = store.read(cx).revisions.settings;
-        assert_ne!(
-            before, collapsed,
-            "the grid hint observer needs the toggle notification"
-        );
-        workspace.set_rail_open(false, cx);
         assert_eq!(
             store.read(cx).revisions.settings,
-            collapsed,
-            "a no-op skips the save"
+            initial_rev,
+            "toggling one mission's rail never mutates global settings"
         );
 
-        workspace.prepare_mission("other".into());
-        workspace.set_rail_open(true, cx);
-        workspace.prepare_mission("collapsed".into());
-        assert!(workspace.settings(cx).mission_rail_open);
+        workspace.prepare_mission("open".into());
+        assert!(workspace.rail_is_open(cx));
+        workspace.set_rail_open(false, cx);
         assert!(!workspace.rail_is_open(cx));
-        let before = store.read(cx).revisions.settings;
-        workspace.set_rail_open(true, cx);
-        let opened = store.read(cx).revisions.settings;
-        assert_ne!(
-            before, opened,
-            "opening a collapsed rail needs the same notification"
+
+        workspace.prepare_mission("fresh".into());
+        assert!(
+            workspace.rail_is_open(cx),
+            "collapsing earlier missions leaves a new mission open"
         );
+        workspace.prepare_mission("collapsed".into());
+        assert!(!workspace.rail_is_open(cx));
         workspace.set_rail_open(true, cx);
-        assert_eq!(
-            store.read(cx).revisions.settings,
-            opened,
-            "a repeated open skips the save"
-        );
+        assert!(workspace.rail_is_open(cx));
     });
 }
 
@@ -1964,7 +2001,6 @@ fn mission_terminal_estimates_follow_the_shown_missions_rail() {
             assert!(open_drawer.0 < collapsed_drawer.0);
 
             workspace.prepare_mission("collapsed".into());
-            assert!(workspace.settings(cx).mission_rail_open);
             assert_eq!(
                 workspace.estimated_mission_terminal_size(window, cx),
                 collapsed
@@ -1975,7 +2011,6 @@ fn mission_terminal_estimates_follow_the_shown_missions_rail() {
             );
             workspace.set_rail_open(false, cx);
             workspace.prepare_mission("open".into());
-            assert!(!workspace.settings(cx).mission_rail_open);
             assert_eq!(workspace.estimated_mission_terminal_size(window, cx), open);
             assert_eq!(
                 workspace.estimated_mission_drawer_terminal_size(window, cx),
@@ -1987,14 +2022,34 @@ fn mission_terminal_estimates_follow_the_shown_missions_rail() {
 }
 
 #[test]
-fn mission_panel_header_keeps_sessions_first_and_adds_info_and_files_from_plus() {
+fn mission_panel_activity_bar_keeps_sessions_first_and_switches_files_and_changes() {
     use crate::surfaces::side_panel::{PanelContext, PanelSubject};
-    use crate::theme_snapshot::{assert_fill_color, assert_text, ThemeGuard};
+    use crate::theme_snapshot::{assert_fill_color, ThemeGuard};
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
     let _theme = ThemeGuard::new();
     let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    assert!(std::process::Command::new("git")
+        .args(["init", "-q", "-b", "main"])
+        .current_dir(&repo)
+        .status()
+        .unwrap()
+        .success());
     let mut cx = TestAppContext::single();
     let (store, host) = rail_header_window(&mut cx, &temp);
+    store.update(&mut cx, |store, _| {
+        store
+            .test_core
+            .db
+            .get()
+            .unwrap()
+            .execute(
+                "UPDATE missions SET files_root = ?1 WHERE id = 'test-mission'",
+                [repo.to_string_lossy().as_ref()],
+            )
+            .unwrap();
+    });
     let mut visual = VisualTestContext::from_window(host.into(), &cx);
     visual.simulate_resize(size(px(960.), px(600.)));
     visual.run_until_parked();
@@ -2005,19 +2060,23 @@ fn mission_panel_header_keeps_sessions_first_and_adds_info_and_files_from_plus()
         visual.simulate_click(bounds.center(), Modifiers::default());
         visual.run_until_parked();
     };
-    // Sessions alone, permanent: no × and not in `+`.
+    // Sessions first and active by default; Files and Changes icons beside it; no `+` or Info.
     let rail = visual.debug_bounds("MISSION_RAIL").unwrap();
-    let sessions = visual.debug_bounds("PANEL_TAB Sessions").unwrap();
-    let add = visual.debug_bounds("PANEL_ADD_SURFACE").unwrap();
+    assert!(visual
+        .debug_bounds("PANEL_ACTIVITY Sessions active")
+        .is_some());
+    let sessions = visual.debug_bounds("PANEL_ACTIVITY Sessions").unwrap();
+    let files = visual.debug_bounds("PANEL_ACTIVITY Files").unwrap();
+    let changes = visual.debug_bounds("PANEL_ACTIVITY Changes").unwrap();
     assert!(
-        sessions.left() - rail.left() <= px(12.),
+        sessions.left() - rail.left() <= px(16.),
         "{sessions:?} {rail:?}"
     );
-    assert_eq!(sessions.size.height, px(28.));
-    assert!(sessions.right() < add.left());
-    assert_eq!(add.size, gpui::size(px(24.), px(24.)));
-    assert_eq!(sessions.center().y, add.center().y);
-    assert!(visual.debug_bounds("PANEL_TAB_CLOSE Sessions").is_none());
+    assert_eq!(sessions.size, gpui::size(px(28.), px(28.)));
+    assert!(sessions.right() < files.left());
+    assert!(files.right() < changes.left());
+    assert!(visual.debug_bounds("PANEL_ACTIVITY_BAR Sessions").is_some());
+    assert!(visual.debug_bounds("PANEL_ADD_SURFACE").is_none());
     assert!(visual.debug_bounds("PANEL_TAB Info").is_none());
     assert!(visual.debug_bounds("MISSION_ROLES_SCROLL").is_some());
     for variant in [
@@ -2027,36 +2086,29 @@ fn mission_panel_header_keeps_sessions_first_and_adds_info_and_files_from_plus()
         theme::set_active_variant(variant);
         visual.refresh().unwrap();
         visual.run_until_parked();
-        assert_fill_color(&mut visual, "PANEL_TAB Sessions", Some(theme::raised()));
-        assert_text(&mut visual, "PANEL_TAB_INK Sessions", theme::text());
+        assert_fill_color(
+            &mut visual,
+            "PANEL_ACTIVITY Sessions",
+            Some(theme::raised()),
+        );
+        assert_fill_color(&mut visual, "PANEL_ACTIVITY Files", None);
     }
 
-    // `+` offers Info and Files, never Sessions, with nothing checked.
-    click(&mut visual, "PANEL_ADD_SURFACE");
-    assert!(visual.debug_bounds("PANEL_MENU_ROW Info").is_some());
-    assert!(visual.debug_bounds("PANEL_MENU_ROW Files").is_some());
-    assert!(visual.debug_bounds("PANEL_MENU_ROW Sessions").is_none());
-    assert!(visual.debug_bounds("PANEL_MENU_CHECK Info").is_none());
-    click(&mut visual, "PANEL_MENU_ROW Files");
-    assert!(
-        visual.debug_bounds("PANEL_MENU_ROW Files").is_none(),
-        "closed"
-    );
+    // One click switches to Files; one click switches to Changes; one click returns to Sessions.
+    click(&mut visual, "PANEL_ACTIVITY Files");
     let context = PanelContext {
         subject: PanelSubject::Mission("test-mission".into()),
         surface: crate::surfaces::side_panel::PanelSurface::Mission,
         cwd: Some("/tmp/panel-mission".into()),
         project: None,
         remote: false,
+        following: None,
     };
     assert!(visual
         .debug_bounds(format!("FILES_VIEW {context:?}").leak())
         .is_some());
     assert!(visual.debug_bounds("MISSION_ROLES_SCROLL").is_none());
-    let sessions = visual.debug_bounds("PANEL_TAB Sessions").unwrap();
-    let files = visual.debug_bounds("PANEL_TAB Files").unwrap();
-    assert!(sessions.right() < files.left());
-    assert!(visual.debug_bounds("PANEL_TAB_CLOSE Files").is_some());
+    assert!(visual.debug_bounds("PANEL_ACTIVITY_BAR Files").is_some());
     for variant in [
         theme::ThemeVariant::Carbon,
         theme::ThemeVariant::RunnerLight,
@@ -2064,77 +2116,60 @@ fn mission_panel_header_keeps_sessions_first_and_adds_info_and_files_from_plus()
         theme::set_active_variant(variant);
         visual.refresh().unwrap();
         visual.run_until_parked();
-        assert_fill_color(&mut visual, "PANEL_TAB Sessions", None);
-        assert_fill_color(&mut visual, "PANEL_TAB Files", Some(theme::raised()));
-        assert_text(&mut visual, "PANEL_TAB_INK Sessions", theme::muted());
+        assert_fill_color(&mut visual, "PANEL_ACTIVITY Sessions", None);
+        assert_fill_color(&mut visual, "PANEL_ACTIVITY Files", Some(theme::raised()));
     }
 
-    // Info opens after Files; Sessions switches back; closing returns to
-    // the tab before, and the first closable one to Sessions.
-    click(&mut visual, "PANEL_ADD_SURFACE");
-    assert!(visual.debug_bounds("PANEL_MENU_CHECK Files").is_some());
-    click(&mut visual, "PANEL_MENU_ROW Info");
-    assert!(visual.debug_bounds("MISSION_META_SCROLL").is_some());
-    let files = visual.debug_bounds("PANEL_TAB Files").unwrap();
-    let info = visual.debug_bounds("PANEL_TAB Info").unwrap();
-    assert!(
-        files.right() < info.left(),
-        "tabs keep the order they opened"
-    );
-    click(&mut visual, "PANEL_TAB Sessions");
-    assert!(visual.debug_bounds("MISSION_ROLES_SCROLL").is_some());
-    click(&mut visual, "PANEL_TAB Info");
-    click(&mut visual, "PANEL_TAB_CLOSE Info");
-    assert!(visual.debug_bounds("PANEL_TAB Info").is_none());
+    click(&mut visual, "PANEL_ACTIVITY Changes");
     assert!(visual
-        .debug_bounds(format!("FILES_VIEW {context:?}").leak())
+        .debug_bounds(format!("CHANGES_VIEW {context:?}").leak())
         .is_some());
-    click(&mut visual, "PANEL_TAB_CLOSE Files");
-    assert!(visual.debug_bounds("MISSION_ROLES_SCROLL").is_some());
-    assert!(visual.debug_bounds("PANEL_EMPTY").is_none(), "never empty");
+    assert!(visual.debug_bounds("PANEL_ACTIVITY_BAR Changes").is_some());
 
-    // Settings → Side panel turning Info and Files off leaves Sessions,
-    // with no `+`, and closes an open Files tab.
-    click(&mut visual, "PANEL_ADD_SURFACE");
-    click(&mut visual, "PANEL_MENU_ROW Files");
-    store.update(&mut visual, |store, cx| {
-        store.update_settings(
-            |settings| {
-                settings.info_view = false;
-                settings.files_view = false;
-                true
-            },
-            false,
-            cx,
-        );
-    });
-    visual.refresh().unwrap();
-    visual.run_until_parked();
-    assert!(visual.debug_bounds("PANEL_TAB Sessions").is_some());
-    assert!(visual.debug_bounds("PANEL_TAB Files").is_none());
-    assert!(visual.debug_bounds("PANEL_ADD_SURFACE").is_none());
-    store.update(&mut visual, |store, cx| {
-        store.update_settings(
-            |settings| {
-                settings.info_view = true;
-                settings.files_view = true;
-                true
-            },
-            false,
-            cx,
-        );
-    });
-    visual.refresh().unwrap();
-    visual.run_until_parked();
-    assert!(
-        visual.debug_bounds("PANEL_TAB Files").is_none(),
-        "turning Files back on does not reopen its tab"
-    );
+    click(&mut visual, "PANEL_ACTIVITY Sessions");
     assert!(visual.debug_bounds("MISSION_ROLES_SCROLL").is_some());
+
+    // Settings → Side panel turning Files and Changes off leaves Sessions alone.
+    click(&mut visual, "PANEL_ACTIVITY Files");
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.files_view = false;
+                settings.changes_view = false;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    assert!(visual
+        .debug_bounds("PANEL_ACTIVITY Sessions active")
+        .is_some());
+    assert!(visual.debug_bounds("PANEL_ACTIVITY Files").is_none());
+    assert!(visual.debug_bounds("PANEL_ACTIVITY Changes").is_none());
+    assert!(visual.debug_bounds("MISSION_ROLES_SCROLL").is_some());
+
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |settings| {
+                settings.files_view = true;
+                settings.changes_view = true;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    visual.refresh().unwrap();
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("PANEL_ACTIVITY Files").is_some());
+    assert!(visual.debug_bounds("PANEL_ACTIVITY Changes").is_some());
 }
 
 #[test]
-fn mission_panel_header_keeps_plus_and_collapse_in_a_narrow_rail_in_both_locales() {
+fn mission_panel_activity_bar_fits_in_a_narrow_rail_in_both_locales() {
     use crate::i18n::{testing::with_locale, Locale};
     use crate::surfaces::side_panel::PanelViewId;
     use gpui::{Modifiers, TestAppContext, VisualTestContext};
@@ -2148,8 +2183,7 @@ fn mission_panel_header_keeps_plus_and_collapse_in_a_narrow_rail_in_both_locales
             visual.simulate_resize(size(px(960.), px(600.)));
             host.update(&mut visual, |host, _, cx| {
                 host.workspace.update(cx, |workspace, _| {
-                    workspace.rail_surfaces.open.open(PanelViewId::Files);
-                    workspace.rail_surfaces.open.open(PanelViewId::Info);
+                    workspace.rail_surfaces.select(PanelViewId::Files);
                 });
                 cx.notify();
             })
@@ -2162,33 +2196,25 @@ fn mission_panel_header_keeps_plus_and_collapse_in_a_narrow_rail_in_both_locales
                 .unwrap();
                 visual.run_until_parked();
                 let rail = visual.debug_bounds("MISSION_RAIL").unwrap();
-                let close = visual.debug_bounds("PANEL_TAB_CLOSE Info").unwrap();
-                let add = visual.debug_bounds("PANEL_ADD_SURFACE").unwrap();
+                let sessions = visual.debug_bounds("PANEL_ACTIVITY Sessions").unwrap();
+                let files = visual.debug_bounds("PANEL_ACTIVITY Files active").unwrap();
+                let changes = visual.debug_bounds("PANEL_ACTIVITY Changes").unwrap();
                 let collapse = visual.debug_bounds("PANEL_COLLAPSE").unwrap();
-                assert!(
-                    close.right() <= add.left(),
-                    "{locale:?} {width}: the shown tab's × before `+`: {close:?} {add:?}"
-                );
-                assert!(add.right() <= collapse.left(), "{locale:?} {width}");
+                assert!(sessions.left() >= rail.left(), "{locale:?} {width}");
+                assert!(sessions.right() < files.left(), "{locale:?} {width}");
+                assert!(files.right() < changes.left(), "{locale:?} {width}");
+                assert!(changes.right() <= collapse.left(), "{locale:?} {width}");
                 assert!(
                     collapse.right() <= rail.right(),
                     "{locale:?} {width}: {collapse:?} {rail:?}"
                 );
-                assert_eq!(add.size.width, px(24.), "{locale:?} {width}");
-                // `+` still opens its menu, and Sessions still switches.
-                visual.simulate_click(add.center(), Modifiers::default());
-                visual.run_until_parked();
-                assert!(visual.debug_bounds("PANEL_MENU_ROW Files").is_some());
-                visual.simulate_keystrokes("escape");
-                let sessions = visual.debug_bounds("PANEL_TAB Sessions").unwrap();
-                assert!(sessions.left() >= rail.left(), "{locale:?} {width}");
                 visual.simulate_click(sessions.center(), Modifiers::default());
                 visual.run_until_parked();
                 assert!(visual.debug_bounds("MISSION_ROLES_SCROLL").is_some());
-                let info = visual.debug_bounds("PANEL_TAB Info").unwrap();
-                visual.simulate_click(info.center(), Modifiers::default());
+                let files = visual.debug_bounds("PANEL_ACTIVITY Files").unwrap();
+                visual.simulate_click(files.center(), Modifiers::default());
                 visual.run_until_parked();
-                assert!(visual.debug_bounds("MISSION_META_SCROLL").is_some());
+                assert!(visual.debug_bounds("PANEL_ACTIVITY Files active").is_some());
             }
         });
     }
@@ -2198,10 +2224,15 @@ impl gpui::Render for MissionRailLayoutTest {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let rail = self.workspace.update(cx, |workspace, cx| {
             let layout = match self.width {
-                Some(width) => (width, None),
+                Some(width) => crate::surfaces::side_panel::PanelLayout {
+                    width,
+                    widened: None,
+                    presentation: crate::surfaces::side_panel::PanelPresentation::Docked,
+                    reserved_docked_width: 0.,
+                },
                 None => workspace.rail_layout(cx),
             };
-            workspace.render_mission_rail(layout, 1., true, window, cx)
+            workspace.render_mission_rail(layout, layout.width, 1., true, window, cx)
         });
         let handle_text = |selector: &'static str, text: &'static str| {
             div()
@@ -2240,6 +2271,14 @@ impl gpui::Render for MissionRailLayoutTest {
                         .text_size(theme::text_caption())
                         .line_height(gpui::rems(14. / 16.))
                         .child("01a119c9\n-4714-70"),
+                )
+                .child(
+                    div()
+                        .debug_selector(|| "RAIL_FULL_RUNTIME".into())
+                        .flex_none()
+                        .text_size(theme::text_meta())
+                        .line_height(gpui::rems(14. / 16.))
+                        .child("Codex · a-very-long-model-name-that-must-truncate · Extra high"),
                 )
                 .child(
                     div()
@@ -2343,6 +2382,9 @@ fn mission_rail_long_values_truncate_without_overlapping_fixed_controls() {
                     role_handle: "role".into(),
                     lead,
                     runtime: "codex".into(),
+                    agent_model: (id != "short")
+                        .then(|| "a-very-long-model-name-that-must-truncate".into()),
+                    agent_effort: (id != "short").then(|| "xhigh".into()),
                     live_title: None,
                     agent_session_key: (id != "short").then(|| session_key.into()),
                 })
@@ -2369,21 +2411,46 @@ fn mission_rail_long_values_truncate_without_overlapping_fixed_controls() {
         cx.run_until_parked();
         let full = visual.debug_bounds("RAIL_FULL_HANDLE").unwrap();
         let prefix = visual.debug_bounds("RAIL_VISIBLE_PREFIX").unwrap();
-        for (card_selector, handle_selector, controls_selector) in [
+        let full_runtime = visual.debug_bounds("RAIL_FULL_RUNTIME").unwrap();
+        for (
+            card_selector,
+            handle_selector,
+            status_selector,
+            controls_selector,
+            runtime_selector,
+            runtime_mark_selector,
+            runtime_text_selector,
+            key_selector,
+        ) in [
             (
                 "MISSION_CARD lead",
                 "MISSION_CARD_HANDLE lead",
+                "MISSION_CARD_STATUS lead",
                 "MISSION_CARD_CONTROLS lead",
+                "MISSION_CARD_RUNTIME lead",
+                "MISSION_CARD_RUNTIME_MARK lead",
+                "MISSION_CARD_RUNTIME_TEXT lead",
+                "MISSION_CARD_KEY lead",
             ),
             (
                 "MISSION_CARD worker",
                 "MISSION_CARD_HANDLE worker",
+                "MISSION_CARD_STATUS worker",
                 "MISSION_CARD_CONTROLS worker",
+                "MISSION_CARD_RUNTIME worker",
+                "MISSION_CARD_RUNTIME_MARK worker",
+                "MISSION_CARD_RUNTIME_TEXT worker",
+                "MISSION_CARD_KEY worker",
             ),
         ] {
             let card = visual.debug_bounds(card_selector).unwrap();
             let handle = visual.debug_bounds(handle_selector).unwrap();
+            let status = visual.debug_bounds(status_selector).unwrap();
             let controls = visual.debug_bounds(controls_selector).unwrap();
+            let runtime = visual.debug_bounds(runtime_selector).unwrap();
+            let runtime_mark = visual.debug_bounds(runtime_mark_selector).unwrap();
+            let runtime_text = visual.debug_bounds(runtime_text_selector).unwrap();
+            let key = visual.debug_bounds(key_selector).unwrap();
             assert!(
                 handle.size.width >= prefix.size.width,
                 "handle cannot retain its first character at rail width {width}: {handle:?}, prefix {prefix:?}"
@@ -2397,6 +2464,14 @@ fn mission_rail_long_values_truncate_without_overlapping_fixed_controls() {
                 "handle overlaps controls at rail width {width}"
             );
             assert!(
+                status.top() >= handle.bottom(),
+                "status should sit below handle at rail width {width}: handle {handle:?}, status {status:?}"
+            );
+            assert!(
+                status.right() <= controls.left(),
+                "status overlaps controls at rail width {width}: status {status:?}, controls {controls:?}"
+            );
+            assert!(
                 controls.right() <= card.right(),
                 "controls overflow at rail width {width}"
             );
@@ -2404,6 +2479,35 @@ fn mission_rail_long_values_truncate_without_overlapping_fixed_controls() {
                 controls.size.width,
                 px(80.),
                 "controls shrank at rail width {width}"
+            );
+            assert!(
+                runtime.top() >= status.bottom(),
+                "runtime line should sit below header status at rail width {width}: status {status:?}, runtime {runtime:?}"
+            );
+            assert!(
+                runtime.bottom() <= key.top(),
+                "runtime line should sit above session_key at rail width {width}: runtime {runtime:?}, key {key:?}"
+            );
+            assert!(
+                runtime.right() <= card.right(),
+                "runtime line overflows card at rail width {width}: runtime {runtime:?}, card {card:?}"
+            );
+            assert_eq!(
+                runtime_mark.size,
+                size(px(12.), px(12.)),
+                "runtime mark should stay 12px at rail width {width}: {runtime_mark:?}"
+            );
+            assert!(
+                runtime_text.size.width < full_runtime.size.width,
+                "long runtime line did not truncate at rail width {width}: {runtime_text:?}"
+            );
+            assert_eq!(
+                runtime_text.size.height, full_runtime.size.height,
+                "runtime line wrapped to multiple lines at rail width {width}: {runtime_text:?}"
+            );
+            assert!(
+                runtime_text.right() <= card.right(),
+                "runtime text overflows card at rail width {width}: {runtime_text:?}, card {card:?}"
             );
             if handle_selector == "MISSION_CARD_HANDLE lead" {
                 let avatar = visual.debug_bounds("MISSION_CARD_AVATAR lead").unwrap();
@@ -2415,6 +2519,10 @@ fn mission_rail_long_values_truncate_without_overlapping_fixed_controls() {
                     avatar.size.width,
                     px(25.),
                     "avatar shrank at rail width {width}"
+                );
+                assert!(
+                    status.left() >= avatar.right(),
+                    "status should sit beside avatar at rail width {width}: avatar {avatar:?}, status {status:?}"
                 );
             }
         }
@@ -2479,6 +2587,15 @@ fn mission_rail_long_values_truncate_without_overlapping_fixed_controls() {
             px(14.),
             "NULL gained a line at rail width {width}"
         );
+        assert_eq!(
+            visual
+                .debug_bounds("MISSION_CARD short")
+                .unwrap()
+                .size
+                .height,
+            px(108.),
+            "single-line NULL key card should match the spec's 108 px height at rail width {width}"
+        );
         for status in [MissionStatus::Running, MissionStatus::Completed] {
             let (short_handle, reference) = if status == MissionStatus::Running && width < 239. {
                 ("a", "RAIL_SHORTEST_LEAD_HANDLE")
@@ -2517,28 +2634,6 @@ fn mission_rail_long_values_truncate_without_overlapping_fixed_controls() {
                 status == MissionStatus::Running
             );
         }
-        host.update(&mut visual, |host, _, cx| {
-            host.workspace.update(cx, |workspace, cx| {
-                let mission_id = "01M4CWJGAR56HCBK0RNRQS8DV0";
-                workspace.mission.as_mut().unwrap().id = mission_id.into();
-                workspace.mission_id_copy.update(cx, |copy, cx| {
-                    copy.set_value(Some(mission_id.into()), cx);
-                });
-                workspace.rail_surfaces.open.open(PanelViewId::Info);
-            });
-            cx.notify();
-        })
-        .unwrap();
-        cx.run_until_parked();
-        assert!(
-            visual.debug_bounds("MISSION_META_ID").unwrap().size.height
-                <= visual
-                    .debug_bounds("RAIL_TWO_LINE_MISSION_ID")
-                    .unwrap()
-                    .size
-                    .height,
-            "mission ID exceeds two lines at rail width {width}"
-        );
     }
 }
 
@@ -3173,13 +3268,19 @@ fn feed_appends_match_full_projection_and_deduplicate_sorted_insertion() {
 
 #[test]
 fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_selection() {
-    use crate::surfaces::mission_markdown::PARSE_COUNT;
+    use crate::ui::markdown::{Block, Position, HIGHLIGHT_COUNT, PARSE_COUNT};
     use gpui::{ListOffset, VisualTestContext};
     let (_temp, mut cx, host, workspace) = mission_workspace_test();
+    HIGHLIGHT_COUNT.set(0);
     workspace.update(&mut cx, |this, _| {
         this.events = long_feed_events();
         this.rebuild_event_projection();
     });
+    assert_eq!(
+        HIGHLIGHT_COUNT.get(),
+        0,
+        "initial projection of 2,000 short code blocks must do zero tree-sitter work"
+    );
     host.update(&mut cx, |host, _, cx| {
         host.show_feed = true;
         cx.notify();
@@ -3187,27 +3288,58 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
     .unwrap();
     let mut visual = VisualTestContext::from_window(host.into(), &cx);
     visual.run_until_parked();
+    let initial_highlights = HIGHLIGHT_COUNT.get();
+    assert!(
+        initial_highlights > 0 && initial_highlights < 50,
+        "first draw highlights only visible code blocks, got {initial_highlights}"
+    );
     workspace.read_with(&visual, |this, _| {
         assert_feed_projection(this);
         assert!(this.feed_list.is_following_tail());
-        assert!(this.feed_list.bounds_for_item(1999).is_some());
+        assert!(this
+            .feed_list
+            .bounds_for_item(this.feed_rows.len() - 1)
+            .is_some());
         assert!(this.feed_block_builds.get() > 0);
         assert!(this.feed_block_builds.get() < 100);
+        let feed_md = this.feed_markdown.borrow();
+        let last_md = &feed_md[&this.events[1999].id];
+        let Block::Code(last_code) = last_md.page().blocks.last().unwrap() else {
+            panic!("last message code block");
+        };
+        assert!(
+            last_code.highlights().is_some(),
+            "visible bottom message code block is highlighted"
+        );
+        let first_md = &feed_md[&this.events[0].id];
+        let Block::Code(first_code) = first_md.page().blocks.last().unwrap() else {
+            panic!("first message code block");
+        };
+        assert!(
+            first_code.highlights().is_none(),
+            "off-screen first message stays unhighlighted until scrolled into view"
+        );
     });
     PARSE_COUNT.set(0);
+    HIGHLIGHT_COUNT.set(0);
     workspace.update(&mut visual, |this, cx| {
         this.feed_block_builds.set(0);
         cx.notify();
     });
     visual.run_until_parked();
     assert_eq!(PARSE_COUNT.get(), 0);
+    assert_eq!(HIGHLIGHT_COUNT.get(), 0);
     visual.simulate_input("typing in a long feed");
     visual.run_until_parked();
     workspace.read_with(&visual, |this, _| {
-        assert!(this.feed_block_builds.get() < 100);
+        // Each 5-row message spans two 4-row feed chunks, so ~6 visible chunks
+        // build per frame across typing renders instead of the 4,000 total rows.
+        let builds = this.feed_block_builds.get();
+        assert!(builds < 200, "feed_block_builds={builds}");
         assert_eq!(this.composer.draft, "typing in a long feed");
     });
     assert_eq!(PARSE_COUNT.get(), 0);
+    assert_eq!(HIGHLIGHT_COUNT.get(), 0);
     workspace.update(&mut visual, |this, cx| {
         let mut event = this.events.last().unwrap().clone();
         event.id = "2000".into();
@@ -3216,6 +3348,7 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
     });
     visual.run_until_parked();
     assert!(PARSE_COUNT.get() <= 1);
+    HIGHLIGHT_COUNT.set(0);
     workspace.update(&mut visual, |this, cx| {
         assert!(this.feed_list.is_following_tail());
         this.feed_list.scroll_by(px(-40.));
@@ -3230,12 +3363,17 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
         });
         this.feed_selection = Some(FeedSelection {
             event_id: this.events[1900].id.clone(),
-            anchor: (0, 0),
-            head: (0, 3),
+            anchor: Position { row: 0, offset: 0 },
+            head: Position { row: 0, offset: 3 },
         });
         cx.notify();
     });
     visual.run_until_parked();
+    let scrolled_highlights = HIGHLIGHT_COUNT.get();
+    assert!(
+        scrolled_highlights > 0 && scrolled_highlights < 50,
+        "scrolling highlights only newly visible code blocks, got {scrolled_highlights}"
+    );
     let top = workspace.read_with(&visual, |this, _| this.feed_list.logical_scroll_top());
     workspace.update(&mut visual, |this, cx| {
         assert!(!this.feed_is_near_bottom());
@@ -3280,7 +3418,7 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
     visual.run_until_parked();
     workspace.update(&mut visual, |this, cx| {
         this.feed_list.scroll_to(ListOffset {
-            item_ix: this.feed_blocks.len() - 1,
+            item_ix: this.feed_rows.len() - 1,
             offset_in_item: px(0.),
         });
         cx.notify();
@@ -3288,7 +3426,7 @@ fn long_feed_builds_visible_blocks_caches_markdown_and_preserves_scroll_and_sele
     visual.run_until_parked();
     let viewport = workspace.read_with(&visual, |this, _| this.feed_list.viewport_bounds());
     for _ in 0..8 {
-        visual.simulate_event(gpui::ScrollWheelEvent {
+        visual.simulate_event(gpui::ScrollEvent {
             position: viewport.center(),
             delta: gpui::ScrollDelta::Lines(point(0., -100000.)),
             ..Default::default()
@@ -3508,7 +3646,7 @@ fn feed_wheel_reaches_unmeasured_history_and_preserves_horizontal_padding() {
     assert_eq!(group.left(), viewport.left());
     assert_eq!(group.size.width, viewport.size.width);
     for _ in 0..60 {
-        visual.simulate_event(gpui::ScrollWheelEvent {
+        visual.simulate_event(gpui::ScrollEvent {
             position: viewport.center(),
             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(100.))),
             ..Default::default()
@@ -3521,10 +3659,8 @@ fn feed_wheel_reaches_unmeasured_history_and_preserves_horizontal_padding() {
             top + 10 < initial_top,
             "wheel scrolling stuck at {top} after starting at {initial_top}"
         );
-        assert!(this
-            .feed_markdown
-            .borrow()
-            .contains_key(&this.events[top].id));
+        let (event_id, _) = this.feed_row_key(top).unwrap();
+        assert!(this.feed_markdown.borrow().contains_key(event_id));
     });
     host.update(&mut visual, |_, window, _| window.remove_window())
         .unwrap();
@@ -3602,7 +3738,7 @@ fn feed_near_bottom_boundary_includes_vertical_padding_and_zoom() {
 
 #[test]
 fn long_feed_same_author_group_builds_only_visible_messages() {
-    use crate::surfaces::mission_markdown::{PARSE_COUNT, RENDER_COUNT};
+    use crate::ui::markdown::{PARSE_COUNT, RENDER_COUNT};
     use gpui::{ListOffset, VisualTestContext};
     let (_temp, mut cx, host, workspace) = mission_workspace_test();
     workspace.update(&mut cx, |this, _| {
@@ -3615,7 +3751,7 @@ fn long_feed_same_author_group_builds_only_visible_messages() {
             .collect();
         this.rebuild_event_projection();
         assert_eq!(this.feed_blocks.len(), 1);
-        assert_eq!(this.feed_rows.len(), 2000);
+        assert_eq!(this.feed_rows.len(), 4000);
     });
     host.update(&mut cx, |host, _, cx| {
         host.show_feed = true;
@@ -3654,7 +3790,7 @@ fn long_feed_same_author_group_builds_only_visible_messages() {
         event.id = format!("{:026}", 2000);
         this.append_event(event);
         assert_eq!(this.feed_blocks.len(), 1);
-        assert_eq!(this.feed_rows.len(), 2001);
+        assert_eq!(this.feed_rows.len(), 4002);
         assert_eq!(this.feed_list.logical_scroll_top().item_ix, top.item_ix);
         assert_eq!(
             this.feed_list.logical_scroll_top().offset_in_item,
@@ -3671,7 +3807,7 @@ fn long_feed_same_author_group_builds_only_visible_messages() {
 
 #[test]
 fn long_feed_single_post_builds_visible_sections_and_keeps_selection_offsets() {
-    use crate::surfaces::mission_markdown::{PARSE_COUNT, RENDER_COUNT};
+    use crate::ui::markdown::{Position, PARSE_COUNT, RENDER_COUNT};
     use gpui::{ListOffset, VisualTestContext};
     let (_temp, mut cx, host, workspace) = mission_workspace_test();
     workspace.update(&mut cx, |this, _| {
@@ -3705,8 +3841,14 @@ fn long_feed_single_post_builds_visible_sections_and_keeps_selection_offsets() {
     workspace.update(&mut visual, |this, cx| {
         this.feed_selection = Some(FeedSelection {
             event_id: this.events[0].id.clone(),
-            anchor: (1996, 0),
-            head: (1997, 15),
+            anchor: Position {
+                row: 1996,
+                offset: 0,
+            },
+            head: Position {
+                row: 1997,
+                offset: 15,
+            },
         });
         this.feed_list.scroll_to(ListOffset::default());
         cx.notify();
@@ -3790,7 +3932,7 @@ fn feed_message_and_section_continuations_align_at_non_default_zoom() {
 
 #[test]
 fn long_feed_multiline_paragraph_and_table_build_only_visible_lines_and_cells() {
-    use crate::surfaces::mission_markdown::{LINE_COUNT, PARSE_COUNT};
+    use crate::ui::markdown::{Position, LINE_COUNT, PARSE_COUNT};
     use gpui::{ListOffset, VisualTestContext};
     for table in [false, true] {
         let (_temp, mut cx, host, workspace) = mission_workspace_test();
@@ -3834,8 +3976,28 @@ fn long_feed_multiline_paragraph_and_table_build_only_visible_lines_and_cells() 
         workspace.update(&mut visual, |this, cx| {
             this.feed_selection = Some(FeedSelection {
                 event_id: this.events[0].id.clone(),
-                anchor: if table { (4000, 0) } else { (1998, 0) },
-                head: if table { (4001, 5) } else { (1999, 10) },
+                anchor: if table {
+                    Position {
+                        row: 2000,
+                        offset: 0,
+                    }
+                } else {
+                    Position {
+                        row: 1998,
+                        offset: 0,
+                    }
+                },
+                head: if table {
+                    Position {
+                        row: 2000,
+                        offset: 11,
+                    }
+                } else {
+                    Position {
+                        row: 1999,
+                        offset: 10,
+                    }
+                },
             });
             this.feed_list.scroll_to(ListOffset::default());
             cx.notify();
@@ -3851,14 +4013,16 @@ fn long_feed_multiline_paragraph_and_table_build_only_visible_lines_and_cells() 
             focus.focus(window, cx);
         })
         .unwrap();
+        PARSE_COUNT.set(0);
         visual.dispatch_action(Copy);
+        assert_eq!(PARSE_COUNT.get(), 0, "copy reads cached FeedMarkdown");
         assert_eq!(
             visual
                 .read_from_clipboard()
                 .and_then(|item| item.text())
                 .as_deref(),
             Some(if table {
-                "L1999\nR1999"
+                "L1999\tR1999"
             } else {
                 "Line 1998.\nLine 1999."
             })
@@ -3870,50 +4034,14 @@ fn long_feed_multiline_paragraph_and_table_build_only_visible_lines_and_cells() 
             })
             .unwrap();
             visual.run_until_parked();
+            let viewport = workspace.read_with(&visual, |this, _| this.feed_list.viewport_bounds());
             let last = visual
-                .debug_bounds("MISSION_TABLE_ROW 00000000000000000000000000 0 2000")
-                .unwrap();
-            visual.simulate_event(gpui::ScrollWheelEvent {
-                position: point(last.left() + px(20.), last.center().y),
-                delta: gpui::ScrollDelta::Pixels(point(px(-60.), px(0.))),
-                ..Default::default()
-            });
-            visual.run_until_parked();
-            let next = visual
-                .debug_bounds("MISSION_TABLE_ROW 00000000000000000000000000 0 2000")
-                .unwrap();
-            let previous = visual
-                .debug_bounds("MISSION_TABLE_ROW 00000000000000000000000000 0 1999")
+                .debug_bounds("COMPACT_MD_TABLE_ROW 00000000000000000000000000 2000")
                 .unwrap();
             assert!(
-                next.left() < last.left(),
-                "table gutter wheel did not scroll horizontally"
+                last.right() <= viewport.right(),
+                "narrow table stays inside viewport instead of overflowing: {last:?} vs {viewport:?}"
             );
-            assert_eq!(next.left(), previous.left());
-            workspace.update(&mut visual, |this, cx| {
-                this.feed_list.scroll_to(ListOffset::default());
-                cx.notify();
-            });
-            visual.run_until_parked();
-            workspace.update(&mut visual, |this, cx| {
-                this.scroll_feed_to_bottom();
-                cx.notify();
-            });
-            visual.run_until_parked();
-            let restored = visual
-                .debug_bounds("MISSION_TABLE_ROW 00000000000000000000000000 0 2000")
-                .unwrap();
-            assert_eq!(restored.left(), next.left());
-            host.update(&mut visual, |host, _, cx| {
-                host.width = 800.;
-                cx.notify();
-            })
-            .unwrap();
-            visual.run_until_parked();
-            let widened = visual
-                .debug_bounds("MISSION_TABLE_ROW 00000000000000000000000000 0 2000")
-                .unwrap();
-            assert_eq!(widened.left(), last.left());
         }
         let ask_row = workspace.update(&mut visual, |this, cx| {
             let row = this.feed_rows.len();
@@ -3939,6 +4067,281 @@ fn long_feed_multiline_paragraph_and_table_build_only_visible_lines_and_cells() 
         host.update(&mut visual, |_, window, _| window.remove_window())
             .unwrap();
     }
+}
+
+#[test]
+fn long_feed_code_block_builds_only_visible_lines() {
+    use crate::ui::markdown::{Position, LINE_COUNT, PARSE_COUNT, RENDER_COUNT};
+    use gpui::{ListOffset, VisualTestContext};
+    let (_temp, mut cx, host, workspace) = mission_workspace_test();
+    workspace.update(&mut cx, |this, _| {
+        let mut event = long_feed_events().remove(0);
+        event.payload["text"] = format!(
+            "```rust\n{}```\n",
+            (0..2000)
+                .map(|i| format!("let line_{i} = {i};\n"))
+                .collect::<String>()
+        )
+        .into();
+        this.events = vec![event];
+        this.rebuild_event_projection();
+        assert_eq!(this.feed_blocks.len(), 1);
+        assert_eq!(this.feed_rows.len(), 501);
+    });
+    host.update(&mut cx, |host, _, cx| {
+        host.show_feed = true;
+        cx.notify();
+    })
+    .unwrap();
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.run_until_parked();
+    PARSE_COUNT.set(0);
+    RENDER_COUNT.set(0);
+    LINE_COUNT.set(0);
+    visual.simulate_input("x");
+    visual.run_until_parked();
+    assert_eq!(PARSE_COUNT.get(), 0);
+    assert!(
+        RENDER_COUNT.get() > 0 && RENDER_COUNT.get() < 100,
+        "built {} code rows",
+        RENDER_COUNT.get()
+    );
+    assert!(
+        LINE_COUNT.get() > 0 && LINE_COUNT.get() < 200,
+        "built {} code lines",
+        LINE_COUNT.get()
+    );
+    workspace.update(&mut visual, |this, cx| {
+        this.feed_selection = Some(FeedSelection {
+            event_id: this.events[0].id.clone(),
+            anchor: Position {
+                row: 1999,
+                offset: 0,
+            },
+            head: Position {
+                row: 2000,
+                offset: 19,
+            },
+        });
+        this.feed_list.scroll_to(ListOffset::default());
+        cx.notify();
+    });
+    visual.run_until_parked();
+    workspace.update(&mut visual, |this, cx| {
+        this.scroll_feed_to_bottom();
+        cx.notify();
+    });
+    visual.run_until_parked();
+    host.update(&mut visual, |_, window, cx| {
+        let focus = workspace.read(cx).root_focus.clone();
+        focus.focus(window, cx);
+    })
+    .unwrap();
+    PARSE_COUNT.set(0);
+    visual.dispatch_action(Copy);
+    assert_eq!(PARSE_COUNT.get(), 0);
+    assert_eq!(
+        visual
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("let line_1998 = 1998;\nlet line_1999 = 199")
+    );
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn feed_selection_across_paragraph_table_code_scroll_escape_and_link_drag() {
+    use crate::ui::markdown::{Position, PARSE_COUNT};
+    use gpui::{ListOffset, Modifiers, MouseButton, VisualTestContext};
+    let (_temp, mut cx, host, workspace) = mission_workspace_test();
+    let long_code = "z".repeat(540);
+    workspace.update(&mut cx, |this, _| {
+        let mut events: Vec<Event> = (0..40)
+            .map(|index| Event {
+                id: format!("{index:026}"),
+                ts: chrono::DateTime::from_timestamp(1_700_000_000 + index, 0).unwrap(),
+                crew_id: Some("crew".into()),
+                mission_id: "mission".into(),
+                kind: EventKind::Message,
+                from: if index % 2 == 0 { "coder" } else { "reviewer" }.into(),
+                to: Default::default(),
+                signal_type: None,
+                payload: serde_json::json!({"text": format!("Filler message {index}")}),
+            })
+            .collect();
+        events.push(Event {
+            id: format!("{:026}", 40),
+            ts: chrono::DateTime::from_timestamp(1_700_000_040, 0).unwrap(),
+            crew_id: Some("crew".into()),
+            mission_id: "mission".into(),
+            kind: EventKind::Message,
+            from: "coder".into(),
+            to: Default::default(),
+            signal_type: None,
+            payload: serde_json::json!({
+                "text": format!(
+                    "Check [the docs](https://example.com) and [local](file:///etc/hosts)\n\n| ColA | ColB |\n| --- | --- |\n| one | two |\n\n```\n{long_code}\nend\n```\n"
+                )
+            }),
+        });
+        let mut question = signal(
+            "human_question",
+            serde_json::json!({
+                "prompt": "Approve **plan**?\nSecond line",
+                "choices": ["yes", "no"]
+            }),
+        );
+        question.id = format!("{:026}", 41);
+        events.push(question);
+        this.events = events;
+        this.rebuild_event_projection();
+    });
+    host.update(&mut cx, |host, _, cx| {
+        host.show_feed = true;
+        cx.notify();
+    })
+    .unwrap();
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.run_until_parked();
+
+    let message_id = format!("{:026}", 40);
+    let question_id = format!("{:026}", 41);
+
+    // Select across paragraph (row 0), table header & row (rows 1..=2), code header (row 3), and code lines (rows 4..=6).
+    workspace.update(&mut visual, |this, cx| {
+        this.feed_selection = Some(FeedSelection {
+            event_id: message_id.clone(),
+            anchor: Position { row: 0, offset: 0 },
+            head: Position { row: 6, offset: 3 },
+        });
+        this.feed_list.scroll_to(ListOffset::default());
+        cx.notify();
+    });
+    visual.run_until_parked();
+    workspace.update(&mut visual, |this, cx| {
+        this.scroll_feed_to_bottom();
+        cx.notify();
+    });
+    visual.run_until_parked();
+    host.update(&mut visual, |_, window, cx| {
+        let focus = workspace.read(cx).root_focus.clone();
+        focus.focus(window, cx);
+    })
+    .unwrap();
+    PARSE_COUNT.set(0);
+    visual.dispatch_action(Copy);
+    assert_eq!(PARSE_COUNT.get(), 0, "copy must not re-parse");
+    assert_eq!(
+        visual
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some(format!("Check the docs and local\nColA\tColB\none\ttwo\n{long_code}\nend").as_str())
+    );
+
+    // Escape clears the selection.
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+    workspace.read_with(&visual, |this, _| {
+        assert!(this.feed_selection.is_none());
+    });
+
+    // Question card prompt renders and copies from the cache without re-parsing.
+    workspace.update(&mut visual, |this, cx| {
+        this.feed_selection = Some(FeedSelection {
+            event_id: question_id.clone(),
+            anchor: Position { row: 0, offset: 0 },
+            head: Position { row: 1, offset: 6 },
+        });
+        cx.notify();
+    });
+    visual.run_until_parked();
+    PARSE_COUNT.set(0);
+    visual.dispatch_action(Copy);
+    assert_eq!(PARSE_COUNT.get(), 0);
+    assert_eq!(
+        visual
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("Approve plan?\nSecond")
+    );
+    visual.simulate_keystrokes("escape");
+    visual.run_until_parked();
+
+    // Drag ending on a link opens nothing; a plain click opens https: only.
+    let link_row = visual
+        .debug_bounds("COMPACT_MD_TEXT 00000000000000000000000040 0")
+        .unwrap();
+    let start = point(link_row.left() + px(2.), link_row.center().y);
+    let on_link = point(link_row.left() + px(65.), link_row.center().y);
+    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(on_link, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(on_link, MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(visual.cx.opened_url(), None);
+
+    // Drag across paragraph -> table row -> code line and copy from cache.
+    let table_row = visual
+        .debug_bounds("COMPACT_MD_TABLE_ROW 00000000000000000000000040 2")
+        .unwrap();
+    let code_row = visual
+        .debug_bounds("COMPACT_MD_TEXT 00000000000000000000000040 6")
+        .unwrap();
+    let drag_end = point(code_row.left() + px(30.), code_row.center().y);
+    visual.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(
+        table_row.center(),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    visual.simulate_mouse_move(drag_end, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(drag_end, MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+    PARSE_COUNT.set(0);
+    visual.dispatch_action(Copy);
+    assert_eq!(PARSE_COUNT.get(), 0);
+    let dragged_copy = visual
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("dragged selection copied");
+    assert!(
+        dragged_copy.contains("ColA\tColB\none\ttwo\n") && dragged_copy.contains(&long_code),
+        "unexpected dragged copy: {dragged_copy:?}"
+    );
+    assert_eq!(visual.cx.opened_url(), None);
+
+    // Dragging starting and ending inside the https: link opens nothing;
+    // clicking the file: link opens nothing; clicking the https: link opens it.
+    let link_start = point(link_row.left() + px(48.), link_row.center().y);
+    let link_end = point(link_row.left() + px(82.), link_row.center().y);
+    visual.simulate_mouse_down(link_start, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(link_end, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(link_end, MouseButton::Left, Modifiers::default());
+    visual.run_until_parked();
+    assert_eq!(visual.cx.opened_url(), None);
+
+    visual.simulate_click(
+        point(link_row.left() + px(140.), link_row.center().y),
+        Modifiers::default(),
+    );
+    visual.run_until_parked();
+    assert_eq!(visual.cx.opened_url(), None);
+
+    visual.simulate_click(
+        point(link_row.left() + px(60.), link_row.center().y),
+        Modifiers::default(),
+    );
+    visual.run_until_parked();
+    assert_eq!(
+        visual.cx.opened_url().as_deref(),
+        Some("https://example.com")
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
 }
 
 #[test]
@@ -4100,8 +4503,10 @@ fn feed_scrollbar_track_drag_and_wheel_reach_unmeasured_history() {
     visual.run_until_parked();
     let top = workspace.read_with(&visual, |this, _| {
         let top = this.feed_list.logical_scroll_top();
+        let mid_low = this.feed_rows.len() * 4 / 10;
+        let mid_high = this.feed_rows.len() * 6 / 10;
         assert!(
-            (800..1200).contains(&top.item_ix),
+            (mid_low..mid_high).contains(&top.item_ix),
             "track click reached {:?}",
             top
         );
@@ -4109,7 +4514,7 @@ fn feed_scrollbar_track_drag_and_wheel_reach_unmeasured_history() {
         assert!(!this.feed_list.is_scrollbar_dragging());
         top
     });
-    visual.simulate_event(gpui::ScrollWheelEvent {
+    visual.simulate_event(gpui::ScrollEvent {
         position: gutter.center(),
         delta: gpui::ScrollDelta::Pixels(point(px(0.), px(100.))),
         ..Default::default()
@@ -4129,8 +4534,8 @@ fn feed_scrollbar_track_drag_and_wheel_reach_unmeasured_history() {
         assert_eq!(this.feed_list.logical_scroll_top().item_ix, 0);
         this.feed_selection = Some(FeedSelection {
             event_id: this.events[0].id.clone(),
-            anchor: (0, 0),
-            head: (0, 3),
+            anchor: crate::ui::markdown::Position { row: 0, offset: 0 },
+            head: crate::ui::markdown::Position { row: 0, offset: 3 },
         });
     });
     let grab = point(gutter.center().x, gutter.top() + px(10.));
@@ -4153,7 +4558,12 @@ fn feed_scrollbar_track_drag_and_wheel_reach_unmeasured_history() {
     workspace.read_with(&visual, |this, _| {
         assert!((this.measure_feed_scrollbar().content - content).abs() < 1.);
         assert!(this.feed_list.logical_scroll_top().item_ix > 100);
-        assert!(this.feed_block_builds.get() < 200);
+        // Each 5-row message spans two 4-row chunks plus one coalesced
+        // background highlight repaint per newly visited region across the
+        // initial draw, two resizes, track clicks, wheel and drag (~215 vs
+        // 4,000 total rows).
+        let builds = this.feed_block_builds.get();
+        assert!(builds < 300, "feed_block_builds={builds}");
     });
     let bottom = point(gutter.center().x, gutter.bottom() - px(10.));
     visual.simulate_mouse_move(bottom, Some(MouseButton::Left), Modifiers::default());
@@ -4846,6 +5256,8 @@ fn osc52_visibility_follows_the_mission_terminals_a_window_draws() {
                 role_handle: String::new(),
                 lead: true,
                 runtime: "shell".into(),
+                agent_model: None,
+                agent_effort: None,
                 live_title: None,
                 agent_session_key: None,
             }];
@@ -4919,9 +5331,15 @@ fn a_file_link_in_a_mission_terminal_opens_the_rails_preview() {
     std::fs::write(root.join("lib.rs"), "one\ntwo\nthree\n").unwrap();
     let outside = temp.path().join("outside.txt");
     std::fs::write(&outside, "x\n").unwrap();
+    let outside_tab =
+        runner_core::app_paths::normalize_checkout_path(&outside.canonicalize().unwrap())
+            .to_string_lossy()
+            .into_owned();
+    let outside_pdf = temp.path().join("spec.pdf");
+    std::fs::write(&outside_pdf, "%PDF-1.4\n").unwrap();
     let mut cx = TestAppContext::single();
     let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
-    store.update(&mut cx, |store, cx| {
+    store.update(&mut cx, |store, _| {
         crate::app_store::seed_mixed_working_sessions(store);
         store
             .test_core
@@ -4933,14 +5351,6 @@ fn a_file_link_in_a_mission_terminal_opens_the_rails_preview() {
                 [root.to_string_lossy()],
             )
             .unwrap();
-        store.update_settings(
-            |settings| {
-                settings.mission_rail_open = false;
-                true
-            },
-            false,
-            cx,
-        );
     });
     let mission = store.read_with(&cx, |store, _| {
         runner_daemon::ops::mission::mission_get(&store.test_core, "test-mission").unwrap()
@@ -4993,63 +5403,95 @@ fn a_file_link_in_a_mission_terminal_opens_the_rails_preview() {
     let launched = || LAUNCHED.with(|launched| launched.borrow().len());
 
     // The member terminals and the drawer's shell share the rail's route.
-    click(&mut visual, outside.clone());
+    // A known binary launches externally without opening the rail.
+    click(&mut visual, outside_pdf.clone());
     wait(&mut visual, &|_| launched() == 1);
     assert!(!workspace.read_with(&visual, |workspace, cx| workspace.rail_is_open(cx)));
 
-    click(&mut visual, root.join("lib.rs"));
+    // A local text file outside the root opens the rail on Files as an outside tab.
     let subject = PanelSubject::Mission("test-mission".into());
+    click(&mut visual, outside.clone());
     wait(&mut visual, &|visual| {
         workspace.read_with(visual, |workspace, cx| {
             workspace
                 .rail_files
                 .view(&subject)
-                .and_then(|view| view.read(cx).active_tab())
+                .and_then(|view| view.read(cx).active_tab(cx))
+                == Some(outside_tab.clone())
+        })
+    });
+    assert_eq!(launched(), 0);
+    assert!(workspace.read_with(&visual, |workspace, cx| workspace.rail_is_open(cx)));
+
+    workspace.update(&mut visual, |workspace, cx| {
+        workspace.set_rail_open(false, cx)
+    });
+    click(&mut visual, root.join("lib.rs"));
+    wait(&mut visual, &|visual| {
+        workspace.read_with(visual, |workspace, cx| {
+            workspace
+                .rail_files
+                .view(&subject)
+                .and_then(|view| view.read(cx).active_tab(cx))
                 == Some("lib.rs".into())
         })
     });
     assert_eq!(launched(), 0);
     assert!(workspace.read_with(&visual, |workspace, cx| workspace.rail_is_open(cx)));
     assert_eq!(
-        workspace.read_with(&visual, |workspace, _| workspace.rail_surfaces.open.clone()),
-        {
-            let mut files = crate::surfaces::side_panel::OpenSurfaces::default();
-            files.open(PanelViewId::Files);
-            files
-        },
-        "the closed Files tab opens"
+        workspace.read_with(&visual, |workspace, _| workspace.rail_surfaces.selection),
+        crate::surfaces::side_panel::PanelSelection::new(PanelViewId::Files),
+        "opening a file link selects Files"
     );
 
-    // A file left open keeps the rail wide behind Sessions; closing Files, or
-    // re-entering the mission, gives the width back and keeps the file's tab.
+    // #1421: Opening a file widens the panel once; switching the right rail to
+    // Sessions keeps the unified viewer open and widened (0 px width jump).
     let widened = |visual: &mut gpui::VisualTestContext| {
         workspace.read_with(visual, |workspace, cx| {
-            workspace.rail_layout(cx).1.is_some()
+            workspace.rail_layout(cx).widened.is_some()
         })
     };
+    let layout_width = |visual: &mut gpui::VisualTestContext| {
+        workspace.read_with(visual, |workspace, cx| workspace.rail_layout(cx).width)
+    };
     assert!(widened(&mut visual));
+    let opened_width = layout_width(&mut visual);
     workspace.update(&mut visual, |workspace, _| {
-        workspace.rail_surfaces.open.select(PanelViewId::Sessions)
+        workspace.rail_surfaces.select(PanelViewId::Sessions)
     });
-    assert!(widened(&mut visual), "another surface showing");
+    assert!(
+        widened(&mut visual),
+        "Sessions keeps unified viewer open and widened"
+    );
+    assert_eq!(
+        layout_width(&mut visual),
+        opened_width,
+        "switching Files -> Sessions must produce 0 px width jump"
+    );
     workspace.update(&mut visual, |workspace, _| {
-        workspace.rail_surfaces.open.close(PanelViewId::Files, true)
+        workspace.rail_surfaces.select(PanelViewId::Files);
     });
-    assert!(!widened(&mut visual), "Files closed");
+    assert!(
+        widened(&mut visual),
+        "returning to Files keeps unified viewer widened"
+    );
+    assert_eq!(layout_width(&mut visual), opened_width);
     workspace.update(&mut visual, |workspace, _| {
-        workspace.rail_surfaces.open.open(PanelViewId::Files);
         workspace.rail_surfaces.reset(Default::default());
     });
-    assert!(!widened(&mut visual), "the surface list reset");
+    assert!(
+        widened(&mut visual),
+        "reset to Sessions keeps open viewer widened"
+    );
     assert!(workspace.read_with(&visual, |workspace, cx| {
         workspace
             .rail_files
             .view(&subject)
-            .and_then(|view| view.read(cx).active_tab())
+            .and_then(|view| view.read(cx).active_tab(cx))
             == Some("lib.rs".into())
     }));
     workspace.update(&mut visual, |workspace, _| {
-        workspace.rail_surfaces.open.open(PanelViewId::Files)
+        workspace.rail_surfaces.select(PanelViewId::Files)
     });
     assert!(widened(&mut visual), "Files reopened, with its file");
 
@@ -5196,4 +5638,3328 @@ fn remote_mission_refusals_keep_resume_and_restart_distinct_through_update() {
             );
         }
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn maximized_mission_rail_hides_center_toggles_on_shortcut_and_restores_when_selecting_session() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (_temp, mut cx, host, _fake) = suspended_mission_test();
+    host.update(&mut cx, |root, window, cx| {
+        root.open_mission("test-mission".into(), window, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.run_until_parked();
+
+    // Compact 300 px Sessions hides Maximize until widened or maximized via ⇧⌘↩.
+    assert!(visual.debug_bounds("SIDE_PANEL_MAXIMIZE").is_none());
+    host.update(&mut visual, |root, window, cx| {
+        let focus = root.mission_workspace.read(cx).rail_focus.clone();
+        focus.focus(window, cx);
+    })
+    .unwrap();
+    visual.dispatch_action(crate::ToggleMaximizePane);
+    visual.run_until_parked();
+
+    host.read_with(&visual, |root, cx| {
+        let ws = root.mission_workspace.read(cx);
+        assert!(ws.rail_maximized);
+        assert!(ws.shown_terminals("test-mission", cx).is_empty());
+    })
+    .unwrap();
+    assert!(
+        visual.debug_bounds("SIDE_PANEL_MAXIMIZE active").is_some(),
+        "Restore chat button stays active while rail is maximized"
+    );
+
+    // Clicking a session card in maximized Sessions exits rail maximize, reveals center,
+    // selects that session tab, and focuses its visible terminal.
+    let card = visual
+        .debug_bounds("MISSION_CARD mission-agent")
+        .expect("session card in maximized Sessions");
+    visual.simulate_click(card.center(), Default::default());
+    visual.run_until_parked();
+
+    host.update(&mut visual, |root, window, cx| {
+        let ws = root.mission_workspace.read(cx);
+        assert!(!ws.rail_maximized);
+        assert_eq!(ws.active_tab, MissionTab::Session("mission-agent".into()));
+        assert_eq!(ws.shown_terminals("test-mission", cx), ["mission-agent"]);
+        let terminal_focus = &ws
+            .attached
+            .get("mission-agent")
+            .expect("attached mission-agent")
+            .terminal_focus;
+        assert!(terminal_focus.is_focused(window));
+    })
+    .unwrap();
+
+    // Focusing the mission rail and dispatching ToggleMaximizePane (⇧⌘↩) maximizes again,
+    // and pressing Enter on a session card also restores the center and focuses its terminal.
+    host.update(&mut visual, |root, window, cx| {
+        let focus = root.mission_workspace.read(cx).rail_focus.clone();
+        focus.focus(window, cx);
+    })
+    .unwrap();
+    visual.dispatch_action(crate::ToggleMaximizePane);
+    visual.run_until_parked();
+    host.read_with(&visual, |root, cx| {
+        assert!(root.mission_workspace.read(cx).rail_maximized);
+    })
+    .unwrap();
+
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace.update(cx, |ws, cx| {
+            ws.select_mission_session("mission-shell", window, cx);
+        });
+        let ws = root.mission_workspace.read(cx);
+        assert!(!ws.rail_maximized);
+        assert_eq!(ws.active_tab, MissionTab::Session("mission-shell".into()));
+        assert!(ws
+            .attached
+            .get("mission-shell")
+            .expect("attached mission-shell")
+            .terminal_focus
+            .is_focused(window));
+    })
+    .unwrap();
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn mission_rail_progressively_widens_on_file_or_diff_and_shrinks_back_to_300px() {
+    use std::process::Command;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, mut cx, host, _fake) = suspended_mission_test();
+    let repo = temp.path().join("mission-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "core.autocrlf", "false"][..],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(repo.join("lib.rs"), "pub fn mission() {}\n").unwrap();
+    std::fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=Runner",
+            "-c",
+            "user.email=runner@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap()
+            .success());
+    }
+    // Modify lib.rs so Changes has an uncommitted diff to open.
+    std::fs::write(
+        repo.join("lib.rs"),
+        "pub fn mission() { println!(\"ok\"); }\n",
+    )
+    .unwrap();
+    let canonical = repo.canonicalize().unwrap();
+    host.update(&mut cx, |root, window, cx| {
+        root.app_store.update(cx, |store, cx| {
+            store
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE missions SET cwd = ?1, files_root = ?1 WHERE id = 'test-mission'",
+                    [canonical.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    let rail_width = |visual: &mut gpui::VisualTestContext| -> f32 {
+        f32::from(visual.debug_bounds("MISSION_RAIL").unwrap().size.width)
+    };
+    let click = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
+        let bounds = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+    };
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                ready: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready(visual) {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::yield_now();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        }
+    };
+    // The rail's square fills stay inside its 1 px border and clear of its 11 px bottom curves,
+    // and a column at the right edge meets the border without a gap (#1440).
+    let assert_inside_card =
+        |visual: &mut gpui::VisualTestContext, column: &'static str, at_right_edge: bool| {
+            let rail = visual.debug_bounds("MISSION_RAIL").unwrap();
+            let bounds = visual.debug_bounds(column).unwrap();
+            assert!(
+                bounds.right() <= rail.right() - px(0.5),
+                "{column} {bounds:?} crosses the rail's right border {rail:?}"
+            );
+            assert!(
+                bounds.bottom() <= rail.bottom() - px(8.5),
+                "{column} {bounds:?} reaches the rail's bottom corners {rail:?}"
+            );
+            assert!(
+                !at_right_edge || bounds.right() >= rail.right() - px(1.01),
+                "{column} {bounds:?} leaves a gap before the rail's right border {rail:?}"
+            );
+        };
+
+    // Fresh mission rail starts compact at 300 px on Sessions (single-column session cards).
+    assert!((rail_width(&mut visual) - 300.).abs() <= 1.);
+    // Mission activity bar is 40 px tall, and a fresh mission opened on Sessions probes the git
+    // checkout directly so PANEL_CHANGES_DIRTY_DOT appears without ever opening Files/Changes.
+    let rail_header = visual.debug_bounds("MISSION_RAIL_HEADER").unwrap();
+    assert!(
+        (f32::from(rail_header.size.height) - 40.).abs() <= 1.,
+        "mission activity bar height must be 40 px: {rail_header:?}"
+    );
+    wait(&mut visual, "fresh mission dirty dot on Sessions", &|v| {
+        v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_some()
+    });
+    let card_agent = visual.debug_bounds("MISSION_CARD mission-agent").unwrap();
+    let card_shell = visual.debug_bounds("MISSION_CARD mission-shell").unwrap();
+    assert!(card_agent.top() < card_shell.top());
+
+    // Clicking Changes stays compact at 300 px (list-only) until a changed file is clicked,
+    // which widens smoothly once to the unified 700 px (460 viewer + 240 right rail).
+    click(&mut visual, "PANEL_ACTIVITY Changes");
+    wait(&mut visual, "Changes list loaded", &|v| {
+        v.debug_bounds("CHANGES_ROW lib.rs").is_some()
+    });
+    assert!((rail_width(&mut visual) - 300.).abs() <= 1.);
+    click(&mut visual, "CHANGES_ROW lib.rs");
+    wait(&mut visual, "Changes diff widens rail to 700 px", &|v| {
+        v.debug_bounds("FILE_TAB_CLOSE lib.rs").is_some()
+            && v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+            && (rail_width(v) - 700.).abs() <= 1.
+    });
+    assert_inside_card(&mut visual, "CHANGES_LIST_COLUMN", true);
+    assert_inside_card(&mut visual, "CHANGES_DIFF_CODE", false);
+    // Switching right rail to Sessions and Files while the diff is open produces 0 px jump!
+    click(&mut visual, "PANEL_ACTIVITY Sessions");
+    assert!(
+        (rail_width(&mut visual) - 700.).abs() <= 1.,
+        "switching Changes -> Sessions with viewer open must keep 700 px width"
+    );
+    assert!(visual.debug_bounds("CHANGES_DIFF_CODE").is_some());
+    // Sessions cards stay cleanly single-column in the 240 px rail beside the viewer.
+    let card_agent_beside = visual.debug_bounds("MISSION_CARD mission-agent").unwrap();
+    let card_shell_beside = visual.debug_bounds("MISSION_CARD mission-shell").unwrap();
+    assert!(card_agent_beside.top() < card_shell_beside.top());
+
+    click(&mut visual, "PANEL_ACTIVITY Files");
+    wait(&mut visual, "Files tree loaded beside open diff", &|v| {
+        v.debug_bounds("FILES_ROW lib.rs").is_some()
+    });
+    assert!(
+        (rail_width(&mut visual) - 700.).abs() <= 1.,
+        "switching Sessions -> Files with viewer open must keep 700 px width"
+    );
+    click(&mut visual, "FILE_TAB_CLOSE lib.rs");
+    wait(
+        &mut visual,
+        "Closing last tab shrinks back to 300 px",
+        &|v| {
+            v.debug_bounds("FILE_TAB_CLOSE lib.rs").is_none() && (rail_width(v) - 300.).abs() <= 1.
+        },
+    );
+
+    // Opening lib.rs from Files widens smoothly to 700 px (460 + 240);
+    // hiding rail narrows to 460 px; dragging the rail gutter saves unified file_viewer_width;
+    // closing the last file tab shrinks back to 300 px.
+    click(&mut visual, "FILES_ROW lib.rs");
+    wait(
+        &mut visual,
+        "lib.rs opens and widens rail to 700 px",
+        &|v| v.debug_bounds("FILE_CODE").is_some() && (rail_width(v) - 700.).abs() <= 1.,
+    );
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    wait(&mut visual, "hiding rail narrows rail to 460 px", &|v| {
+        (rail_width(v) - 460.).abs() <= 1.
+    });
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    wait(&mut visual, "showing tree widens rail to 700 px", &|v| {
+        (rail_width(v) - 700.).abs() <= 0.5
+            && host
+                .read_with(v, |r, cx| {
+                    r.mission_workspace
+                        .read(cx)
+                        .rail_width_anim
+                        .started_at
+                        .is_none()
+                })
+                .unwrap()
+    });
+    for scale in [2., 1.5] {
+        visual.simulate_scale_factor_change(scale);
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        assert_inside_card(&mut visual, "FILES_TREE_COLUMN", true);
+        assert_inside_card(&mut visual, "FILE_CODE", false);
+    }
+    visual.simulate_scale_factor_change(2.);
+    visual.run_until_parked();
+
+    let start = visual.debug_bounds("MISSION_RAIL_GUTTER").unwrap().center();
+    visual.simulate_mouse_down(start, gpui::MouseButton::Left, gpui::Modifiers::default());
+    for _ in 0..3 {
+        visual.simulate_mouse_move(
+            start + gpui::point(px(-40.), px(0.)),
+            Some(gpui::MouseButton::Left),
+            gpui::Modifiers::default(),
+        );
+        visual.run_until_parked();
+    }
+    visual.simulate_mouse_up(
+        start + gpui::point(px(-40.), px(0.)),
+        gpui::MouseButton::Left,
+        gpui::Modifiers::default(),
+    );
+    visual.run_until_parked();
+    assert!((rail_width(&mut visual) - 740.).abs() <= 1.);
+
+    // Narrowing the window preserves MAIN_MIN_WIDTH = 420 px for the mission column.
+    visual.simulate_resize(gpui::size(px(1260.), px(900.)));
+    wait(
+        &mut visual,
+        "mission column preserves MAIN_MIN_WIDTH",
+        &|v| {
+            v.debug_bounds("MISSION_COLUMN")
+                .is_some_and(|c| f32::from(c.size.width) >= 419.5)
+        },
+    );
+    assert!(rail_width(&mut visual) > 528.);
+
+    // Closing the last file tab shrinks smoothly back to 300 px.
+    click(&mut visual, "FILE_TAB_CLOSE lib.rs");
+    wait(&mut visual, "closing file shrinks rail to 300 px", &|v| {
+        (rail_width(v) - 300.).abs() <= 1.
+    });
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn mission_unified_viewer_keeps_aligned_header_promotes_preview_from_files_and_maintains_single_watch(
+) {
+    use std::process::Command;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, mut cx, host, _fake) = suspended_mission_test();
+    let repo = temp.path().join("mission-unified-1421");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "core.autocrlf", "false"][..],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(repo.join("lib.rs"), "pub fn mission() {}\n").unwrap();
+    std::fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=Runner",
+            "-c",
+            "user.email=runner@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(
+        repo.join("lib.rs"),
+        "pub fn mission() { println!(\"changed\"); }\n",
+    )
+    .unwrap();
+    let canonical = if cfg!(windows) {
+        repo.clone()
+    } else {
+        repo.canonicalize().unwrap()
+    };
+    let store = host
+        .read_with(&cx, |root, _| root.app_store.clone())
+        .unwrap();
+    host.update(&mut cx, |root, window, cx| {
+        root.app_store.update(cx, |store, cx| {
+            store
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE missions SET cwd = ?1, files_root = ?1 WHERE id = 'test-mission'",
+                    [canonical.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    let rail_width = |visual: &mut gpui::VisualTestContext| -> f32 {
+        f32::from(visual.debug_bounds("MISSION_RAIL").unwrap().size.width)
+    };
+    let click = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
+        let bounds = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+    };
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                ready: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready(visual) {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::yield_now();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        }
+    };
+    let watch_count = |visual: &mut gpui::VisualTestContext| -> usize {
+        store.read_with(visual, |s, _| s.test_core.files.watched_roots().len())
+    };
+    let subject = crate::surfaces::side_panel::PanelSubject::Mission("test-mission".into());
+    let files_watching = |visual: &mut gpui::VisualTestContext| -> bool {
+        host.read_with(visual, |r, cx| {
+            r.mission_workspace
+                .read(cx)
+                .rail_files
+                .view(&subject)
+                .is_some_and(|v| v.read(cx).watched().is_some())
+        })
+        .unwrap()
+    };
+    let changes_watching = |visual: &mut gpui::VisualTestContext| -> bool {
+        host.read_with(visual, |r, cx| {
+            r.mission_workspace
+                .read(cx)
+                .rail_files
+                .changes_view(&subject)
+                .is_some_and(|v| v.read(cx).watched().is_some())
+        })
+        .unwrap()
+    };
+    let viewer_watching = |visual: &mut gpui::VisualTestContext| -> bool {
+        host.read_with(visual, |r, cx| {
+            r.mission_workspace
+                .read(cx)
+                .rail_files
+                .viewer(&subject)
+                .is_some_and(|v| v.read(cx).watched().is_some())
+        })
+        .unwrap()
+    };
+    let watcher_owners = |visual: &mut gpui::VisualTestContext| -> (bool, bool, bool) {
+        (
+            files_watching(visual),
+            changes_watching(visual),
+            viewer_watching(visual),
+        )
+    };
+    #[cfg(unix)]
+    let dirty_active = |visual: &mut gpui::VisualTestContext| -> bool {
+        host.read_with(visual, |r, cx| {
+            r.mission_workspace
+                .read(cx)
+                .rail_files
+                .dirty_tracker_active(cx)
+        })
+        .unwrap()
+    };
+    let rail_focused = |visual: &mut gpui::VisualTestContext| -> bool {
+        host.update(visual, |r, window, cx| {
+            r.mission_workspace.read(cx).rail_focus.is_focused(window)
+        })
+        .unwrap()
+    };
+
+    // 1. Sessions rail starts at 300 px with DirtyTracker exclusively owning the single watch.
+    wait(
+        &mut visual,
+        "initial dirty dot and single watch on Sessions",
+        &|v| {
+            v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_some()
+                && watch_count(v) == 1
+                && watcher_owners(v) == (false, false, false)
+        },
+    );
+    #[cfg(unix)]
+    assert!(dirty_active(&mut visual));
+
+    // 2. Opening a diff from Changes widens to 700 px with aligned 40 px viewer + rail headers
+    // and ChangesView exclusively owning the single watch.
+    click(&mut visual, "PANEL_ACTIVITY Changes");
+    wait(&mut visual, "Changes list loaded with single watch", &|v| {
+        v.debug_bounds("CHANGES_ROW lib.rs").is_some()
+            && watch_count(v) == 1
+            && watcher_owners(v) == (false, true, false)
+    });
+    #[cfg(unix)]
+    assert!(!dirty_active(&mut visual));
+    click(&mut visual, "CHANGES_ROW lib.rs");
+    wait(&mut visual, "lib.rs preview diff opens at 700 px", &|v| {
+        v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+            && v.debug_bounds("FILE_TAB_PREVIEW lib.rs").is_some()
+            && (rail_width(v) - 700.).abs() <= 1.
+            && watch_count(v) == 1
+            && watcher_owners(v) == (false, true, false)
+    });
+    let viewer_hdr = visual.debug_bounds("FILE_TAB_STRIP").unwrap();
+    let rail_hdr = visual.debug_bounds("MISSION_RAIL_HEADER").unwrap();
+    assert!(
+        (f32::from(viewer_hdr.size.height) - 40.).abs() <= 1.
+            && (f32::from(rail_hdr.size.height) - 40.).abs() <= 1.
+            && (f32::from(viewer_hdr.origin.y) - f32::from(rail_hdr.origin.y)).abs() <= 0.5,
+        "viewer header and rail activity bar must form one aligned 40 px row: {viewer_hdr:?} vs {rail_hdr:?}"
+    );
+
+    // 3. Switching to Sessions keeps 700 px (0 px jump), hands the single watch exclusively to
+    // UnifiedViewer, keeps DirtyTracker inactive, and routes Escape from the focused viewer back
+    // to the Sessions rail focus handle.
+    click(&mut visual, "PANEL_ACTIVITY Sessions");
+    wait(
+        &mut visual,
+        "UnifiedViewer owns single watch on Sessions",
+        &|v| watcher_owners(v) == (false, false, true) && watch_count(v) == 1,
+    );
+    assert!((rail_width(&mut visual) - 700.).abs() <= 1.);
+    assert!(visual.debug_bounds("CHANGES_DIFF_CODE").is_some());
+    #[cfg(unix)]
+    assert!(
+        !dirty_active(&mut visual),
+        "DirtyTracker must stay inactive while UnifiedViewer owns the watch"
+    );
+    host.update(&mut visual, |r, window, cx| {
+        let viewer = r
+            .mission_workspace
+            .read(cx)
+            .rail_files
+            .viewer(&subject)
+            .unwrap();
+        viewer.update(cx, |v, cx| v.focus_active(window, cx));
+    })
+    .unwrap();
+    visual.run_until_parked();
+    assert!(
+        !rail_focused(&mut visual),
+        "viewer must hold focus before Escape"
+    );
+    visual.simulate_keystrokes("escape");
+    wait(
+        &mut visual,
+        "Escape from viewer focuses Sessions rail",
+        &|v| rail_focused(v),
+    );
+
+    // 4. Switching to Files keeps 700 px (0 px jump), hands watch exclusively to FilesView, and
+    // opening the same file from Files promotes the Changes italic preview tab to pinned Code mode.
+    click(&mut visual, "PANEL_ACTIVITY Files");
+    wait(
+        &mut visual,
+        "Files rail owns single watch beside open diff",
+        &|v| {
+            watcher_owners(v) == (true, false, false)
+                && watch_count(v) == 1
+                && v.debug_bounds("FILES_ROW lib.rs").is_some()
+        },
+    );
+    #[cfg(unix)]
+    assert!(!dirty_active(&mut visual));
+    assert!((rail_width(&mut visual) - 700.).abs() <= 1.);
+    click(&mut visual, "FILES_ROW lib.rs");
+    wait(
+        &mut visual,
+        "Files open promotes preview tab to pinned Code mode",
+        &|v| {
+            v.debug_bounds("FILE_CODE").is_some()
+                && v.debug_bounds("FILE_TAB_PINNED lib.rs").is_some()
+                && v.debug_bounds("FILE_TAB_PREVIEW lib.rs").is_none()
+        },
+    );
+
+    // 5. Hiding rail narrows to 460 px, keeps PANEL_COLLAPSE reachable, and UnifiedViewer
+    // exclusively owns the single watch without duplicates.
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    wait(
+        &mut visual,
+        "hidden rail transfers single watch to viewer",
+        &|v| {
+            (rail_width(v) - 460.).abs() <= 1.
+                && v.debug_bounds("PANEL_COLLAPSE").is_some()
+                && watcher_owners(v) == (false, false, true)
+                && watch_count(v) == 1
+        },
+    );
+    #[cfg(unix)]
+    assert!(!dirty_active(&mut visual));
+
+    // 6. Restoring rail, switching to Sessions, closing last tab shrinks to 300 px and
+    // hands the single watch back to DirtyTracker; collapsing releases all watches (0).
+    click(&mut visual, "FILE_TREE_TOGGLE");
+    wait(&mut visual, "rail restored at 700 px", &|v| {
+        (rail_width(v) - 700.).abs() <= 1.
+            && v.debug_bounds("PANEL_ACTIVITY Sessions").is_some()
+            && watcher_owners(v) == (true, false, false)
+            && watch_count(v) == 1
+    });
+    click(&mut visual, "PANEL_ACTIVITY Sessions");
+    click(&mut visual, "FILE_TAB_CLOSE lib.rs");
+    wait(
+        &mut visual,
+        "closing last tab shrinks to 300 px and keeps dirty dot",
+        &|v| {
+            (rail_width(v) - 300.).abs() <= 1.
+                && v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_some()
+                && watcher_owners(v) == (false, false, false)
+                && watch_count(v) == 1
+        },
+    );
+    #[cfg(unix)]
+    assert!(dirty_active(&mut visual));
+    click(&mut visual, "PANEL_COLLAPSE");
+    wait(
+        &mut visual,
+        "collapsing rail releases every daemon watch",
+        &|v| watch_count(v) == 0 && watcher_owners(v) == (false, false, false),
+    );
+    #[cfg(unix)]
+    assert!(!dirty_active(&mut visual));
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn mission_sessions_rail_refreshes_pinned_branch_diff_when_comparison_ref_moves() {
+    use runner_core::protocol::files::{
+        FilesChanged, FilesStatusChanged, FILES_CHANGED_EVENT, FILES_STATUS_EVENT,
+    };
+    use std::process::Command;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, mut cx, host, _fake) = suspended_mission_test();
+    let repo = temp.path().join("mission-branch-ref-move");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Runner",
+                "-c",
+                "user.email=runner@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn base() {}\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+    // Local comparison branch `cmp-base` starts at `main`, while feature branch `feat/live`
+    // has 2 commits ahead modifying `lib.rs` and adding `extra.rs`.
+    run_git(&["branch", "cmp-base", "main"]);
+    run_git(&["checkout", "-q", "-b", "feat/live"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn updated() -> i32 { 42 }\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "feat: update lib"]);
+    std::fs::write(repo.join("extra.rs"), "pub fn extra() {}\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "feat: add extra"]);
+
+    let canonical = if cfg!(windows) {
+        repo.clone()
+    } else {
+        repo.canonicalize().unwrap()
+    };
+    let store = host
+        .read_with(&cx, |root, _| root.app_store.clone())
+        .unwrap();
+    let events = store.read_with(&cx, |s, _| s.test_core.events.clone());
+    let mut sent = events.subscribe();
+
+    host.update(&mut cx, |root, window, cx| {
+        root.app_store.update(cx, |store, cx| {
+            store
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE missions SET cwd = ?1, files_root = ?1 WHERE id = 'test-mission'",
+                    [canonical.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    let click = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
+        let bounds = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+    };
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                ready: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready(visual) {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::yield_now();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        }
+    };
+    let subject = crate::surfaces::side_panel::PanelSubject::Mission("test-mission".into());
+    let viewer_watching = |visual: &mut gpui::VisualTestContext| -> bool {
+        host.read_with(visual, |r, cx| {
+            r.mission_workspace
+                .read(cx)
+                .rail_files
+                .viewer(&subject)
+                .is_some_and(|v| v.read(cx).watched().is_some())
+        })
+        .unwrap()
+    };
+
+    // 1. Open Changes, choose `cmp-base` as Base, open & pin `lib.rs` on All changes.
+    click(&mut visual, "PANEL_ACTIVITY Changes");
+    wait(&mut visual, "Changes ready with main base", &|v| {
+        v.debug_bounds("CHANGES_BASE_CHIP Auto · main").is_some()
+            && v.debug_bounds("CHANGES_ROW lib.rs").is_some()
+    });
+    click(&mut visual, "CHANGES_BASE_CHIP Auto · main");
+    wait(&mut visual, "base picker lists cmp-base", &|v| {
+        v.debug_bounds("CHANGES_BASE_PICKER_ITEM 1 cmp-base")
+            .is_some()
+    });
+    click(&mut visual, "CHANGES_BASE_PICKER_ITEM 1 cmp-base");
+    wait(&mut visual, "cmp-base active with lib.rs listed", &|v| {
+        v.debug_bounds("CHANGES_BASE_CHIP cmp-base").is_some()
+            && v.debug_bounds("CHANGES_ROW lib.rs").is_some()
+    });
+    click(&mut visual, "CHANGES_ROW lib.rs");
+    wait(&mut visual, "lib.rs diff opened", &|v| {
+        v.debug_bounds("CHANGES_DIFF_CODE").is_some() && v.debug_bounds("VIEWER_PIN_TAB").is_some()
+    });
+    click(&mut visual, "VIEWER_PIN_TAB");
+    wait(&mut visual, "lib.rs pinned", &|v| {
+        v.debug_bounds("FILE_TAB_PINNED lib.rs").is_some()
+    });
+
+    // 2. Switch to Sessions so Changes is hidden and UnifiedViewer owns the watch, then prove
+    // real OS watcher delivery via an independent sentinel before moving the Git ref.
+    click(&mut visual, "PANEL_ACTIVITY Sessions");
+    wait(&mut visual, "UnifiedViewer owns watch on Sessions", &|v| {
+        viewer_watching(v) && v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+    });
+    while matches!(
+        sent.try_recv(),
+        Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ) {}
+    let sentinel = canonical.join(".watch-ready");
+    let mut probe = 0u32;
+    let mut last_probe = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    let mut saw_changed = false;
+    let mut saw_status = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline && !(saw_changed && saw_status) {
+        if last_probe.elapsed() >= std::time::Duration::from_secs(1) {
+            probe += 1;
+            std::fs::write(&sentinel, format!("ready-{probe}\n")).unwrap();
+            last_probe = std::time::Instant::now();
+        }
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        loop {
+            match sent.try_recv() {
+                Ok(event) if event.name == FILES_CHANGED_EVENT => {
+                    if serde_json::from_value::<FilesChanged>(event.payload).is_ok_and(|c| {
+                        runner_core::app_paths::same_checkout_path(&c.root, &canonical)
+                            && (c.paths.iter().any(|p| p == ".watch-ready")
+                                || (c.paths.is_empty() && c.folders == [""]))
+                    }) {
+                        saw_changed = true;
+                    }
+                }
+                Ok(event) if event.name == FILES_STATUS_EVENT => {
+                    if serde_json::from_value::<FilesStatusChanged>(event.payload).is_ok_and(|u| {
+                        runner_core::app_paths::same_checkout_path(&u.root, &canonical)
+                            && u.status.entries.iter().any(|e| e.path == ".watch-ready")
+                    }) {
+                        saw_status = true;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        if !(saw_changed && saw_status) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(
+        saw_changed && saw_status,
+        "timed out waiting for viewer watch readiness on Sessions"
+    );
+    std::fs::remove_file(&sentinel).unwrap();
+    wait(&mut visual, "sentinel cleaned and dirty dot clear", &|v| {
+        v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_none()
+            && v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+    });
+
+    // 3. Move ONLY `cmp-base` to HEAD while staying on Sessions: pinned All changes diff must
+    // settle to `FILE_DIFF_NO_CHANGES` without switching rails.
+    run_git(&["branch", "-f", "cmp-base", "HEAD"]);
+    wait(
+        &mut visual,
+        "moving cmp-base to HEAD settles pinned Branch diff to NoChanges on Sessions",
+        &|v| {
+            v.debug_bounds("FILE_DIFF_NO_CHANGES").is_some()
+                && v.debug_bounds("CHANGES_DIFF_CODE").is_none()
+                && v.debug_bounds("PANEL_ACTIVITY Sessions active").is_some()
+        },
+    );
+
+    // 4. Move `cmp-base` back to `main` while STILL on Sessions: settled NoChanges tab must
+    // reload its diff automatically without switching rails.
+    run_git(&["branch", "-f", "cmp-base", "main"]);
+    wait(
+        &mut visual,
+        "moving cmp-base back to main reloads settled NoChanges Branch diff on Sessions",
+        &|v| {
+            v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+                && v.debug_bounds("FILE_DIFF_NO_CHANGES").is_none()
+                && v.debug_bounds("PANEL_ACTIVITY Sessions active").is_some()
+        },
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn mission_sessions_rail_commit_viewed_does_not_amber_uncommitted_and_clear_clears_amber() {
+    use runner_core::protocol::changes::ChangesTarget;
+    use runner_core::protocol::files::{
+        FilesChanged, FilesStatusChanged, FILES_CHANGED_EVENT, FILES_STATUS_EVENT,
+    };
+    use std::process::Command;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, mut cx, host, _fake) = suspended_mission_test();
+    let repo = temp.path().join("mission-commit-vs-wt-viewed");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Runner",
+                "-c",
+                "user.email=runner@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn base() {}\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+    run_git(&["checkout", "-q", "-b", "feat/viewed"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn commit_v() {}\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "feat: commit edit"]);
+    let commit_short = run_git(&["rev-parse", "--short=7", "HEAD"]);
+    // Also leave an uncommitted working-tree edit on the same file.
+    std::fs::write(repo.join("lib.rs"), "pub fn wt_v1() {}\n").unwrap();
+
+    let canonical = if cfg!(windows) {
+        repo.clone()
+    } else {
+        repo.canonicalize().unwrap()
+    };
+    let store = host
+        .read_with(&cx, |root, _| root.app_store.clone())
+        .unwrap();
+    let events = store.read_with(&cx, |s, _| s.test_core.events.clone());
+    let mut sent = events.subscribe();
+
+    host.update(&mut cx, |root, window, cx| {
+        root.app_store.update(cx, |store, cx| {
+            store
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE missions SET cwd = ?1, files_root = ?1 WHERE id = 'test-mission'",
+                    [canonical.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    let click = |visual: &mut gpui::VisualTestContext, selector: &str| {
+        let sel: &'static str = Box::leak(selector.to_owned().into_boxed_str());
+        let bounds = visual
+            .debug_bounds(sel)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+    };
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                ready: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready(visual) {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::yield_now();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        }
+    };
+    let subject = crate::surfaces::side_panel::PanelSubject::Mission("test-mission".into());
+    let viewer = |visual: &mut gpui::VisualTestContext| {
+        host.read_with(visual, |r, cx| {
+            r.mission_workspace.read(cx).rail_files.viewer(&subject)
+        })
+        .unwrap()
+    };
+
+    // 1. Open and pin BOTH Uncommitted `lib.rs` (tab 0) and historical Commit `lib.rs` (tab 1).
+    click(&mut visual, "PANEL_ACTIVITY Changes");
+    wait(&mut visual, "Uncommitted lib.rs listed", &|v| {
+        v.debug_bounds("CHANGES_ROW lib.rs").is_some()
+    });
+    click(&mut visual, "CHANGES_ROW lib.rs");
+    wait(&mut visual, "Uncommitted lib.rs diff loaded", &|v| {
+        v.debug_bounds("CHANGES_DIFF_CODE").is_some() && v.debug_bounds("VIEWER_PIN_TAB").is_some()
+    });
+    click(&mut visual, "VIEWER_PIN_TAB");
+    let v1_blobs = viewer(&mut visual)
+        .unwrap()
+        .read_with(&visual, |v, _| {
+            v.loaded_diff_meta()
+                .map(|(_, _, _, o, n)| (o.map(str::to_owned), n.map(str::to_owned)))
+        })
+        .unwrap();
+
+    let commit_sel: &'static str =
+        Box::leak(format!("CHANGES_COMMIT {commit_short}").into_boxed_str());
+    wait(&mut visual, "commit row listed", &|v| {
+        v.debug_bounds(commit_sel).is_some()
+    });
+    click(&mut visual, commit_sel);
+    wait(&mut visual, "commit lib.rs listed", &|v| {
+        v.debug_bounds("CHANGES_ROW lib.rs").is_some()
+    });
+    click(&mut visual, "CHANGES_ROW lib.rs");
+    wait(&mut visual, "commit lib.rs preview diff opened", &|v| {
+        v.debug_bounds("CHANGES_DIFF_CODE").is_some() && v.debug_bounds("VIEWER_PIN_TAB").is_some()
+    });
+    click(&mut visual, "VIEWER_PIN_TAB");
+    wait(&mut visual, "both tabs pinned", &|v| {
+        viewer(v)
+            .unwrap()
+            .read_with(v, |viewer, _| viewer.open_tabs().len() == 2)
+    });
+
+    // 2. Switch to Sessions (Changes hidden) and mark the historical commit tab viewed.
+    click(&mut visual, "PANEL_ACTIVITY Sessions");
+    wait(&mut visual, "Sessions active with viewer watch", &|v| {
+        viewer(v)
+            .unwrap()
+            .read_with(v, |viewer, _| viewer.watched().is_some())
+            && v.debug_bounds("CHANGES_HEADER_VIEWED").is_some()
+    });
+    click(&mut visual, "CHANGES_HEADER_VIEWED");
+    wait(&mut visual, "commit tab marked viewed", &|v| {
+        viewer(v).unwrap().read_with(v, |viewer, _| {
+            viewer.active_diff_viewed() == Some((true, false))
+        })
+    });
+
+    // Switch to tab 0 (Uncommitted `lib.rs`): historical commit mark must NEVER turn it amber!
+    let v_ent = viewer(&mut visual).unwrap();
+    v_ent.update(&mut visual, |v, cx| v.activate_tab(0, cx));
+    visual.run_until_parked();
+    wait(
+        &mut visual,
+        "Uncommitted diff stays unviewed and NOT amber after commit-only viewed mark",
+        &|v| {
+            v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+                && v_ent.read_with(v, |viewer, _| {
+                    viewer.loaded_diff_meta().is_some_and(|(t, ..)| {
+                        *t == crate::surfaces::changes::model::SelectedTarget::Uncommitted
+                    }) && viewer.active_diff_viewed() == Some((false, false))
+                })
+        },
+    );
+
+    // 3. Prove watcher readiness on Sessions, mark Uncommitted v1 viewed, edit to v2 (becomes
+    // amber `(false, true)`), then clear v1's tracked mark in daemon: amber must clear to
+    // `(false, false)` while staying on Sessions.
+    while matches!(
+        sent.try_recv(),
+        Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ) {}
+    let sentinel = canonical.join(".watch-ready");
+    let mut probe = 0u32;
+    let mut last_probe = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    let mut saw_changed = false;
+    let mut saw_status = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline && !(saw_changed && saw_status) {
+        if last_probe.elapsed() >= std::time::Duration::from_secs(1) {
+            probe += 1;
+            std::fs::write(&sentinel, format!("ready-{probe}\n")).unwrap();
+            last_probe = std::time::Instant::now();
+        }
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        loop {
+            match sent.try_recv() {
+                Ok(event) if event.name == FILES_CHANGED_EVENT => {
+                    if serde_json::from_value::<FilesChanged>(event.payload).is_ok_and(|c| {
+                        runner_core::app_paths::same_checkout_path(&c.root, &canonical)
+                            && (c.paths.iter().any(|p| p == ".watch-ready")
+                                || (c.paths.is_empty() && c.folders == [""]))
+                    }) {
+                        saw_changed = true;
+                    }
+                }
+                Ok(event) if event.name == FILES_STATUS_EVENT => {
+                    if serde_json::from_value::<FilesStatusChanged>(event.payload).is_ok_and(|u| {
+                        runner_core::app_paths::same_checkout_path(&u.root, &canonical)
+                            && u.status.entries.iter().any(|e| e.path == ".watch-ready")
+                    }) {
+                        saw_status = true;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        if !(saw_changed && saw_status) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(saw_changed && saw_status, "sentinel watch readiness");
+    std::fs::remove_file(&sentinel).unwrap();
+
+    // Mark v1 viewed, wait for daemon write, then edit to v2.
+    while matches!(
+        sent.try_recv(),
+        Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ) {}
+    click(&mut visual, "CHANGES_HEADER_VIEWED");
+    let mut saw_viewed = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !(saw_viewed
+        && v_ent.read_with(&visual, |viewer, _| {
+            viewer.active_diff_viewed() == Some((true, false))
+        }))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for v1 viewed persisted"
+        );
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        while let Ok(ev) = sent.try_recv() {
+            if ev.name == runner_core::protocol::changes::CHANGES_VIEWED_EVENT {
+                saw_viewed = true;
+            }
+        }
+        std::thread::yield_now();
+    }
+
+    std::fs::write(repo.join("lib.rs"), "pub fn wt_v2() {}\n").unwrap();
+    wait(
+        &mut visual,
+        "v2 diff loads with amber changed_since_viewed",
+        &|v| {
+            v_ent.read_with(v, |viewer, _| {
+                viewer
+                    .loaded_diff_meta()
+                    .and_then(|(_, _, _, _, new_blob)| new_blob)
+                    .is_some_and(|blob| Some(blob) != v1_blobs.1.as_deref())
+                    && viewer.active_diff_viewed() == Some((false, true))
+            })
+        },
+    );
+
+    // Mark v2 viewed (`(true, false)`), then uncheck v2 while staying on Sessions: daemon still
+    // holds v1's tracked mark, so unchecked v2 must return to amber `(false, true)`.
+    click(&mut visual, "CHANGES_HEADER_VIEWED");
+    wait(&mut visual, "v2 marked viewed", &|v| {
+        v.debug_bounds("CHANGES_HEADER_VIEWED checked").is_some()
+            && v_ent.read_with(v, |viewer, _| {
+                viewer.active_diff_viewed() == Some((true, false))
+            })
+    });
+    click(&mut visual, "CHANGES_HEADER_VIEWED checked");
+    wait(
+        &mut visual,
+        "unchecking v2 restores amber (false, true) because v1 is still tracked",
+        &|v| {
+            v_ent.read_with(v, |viewer, _| {
+                viewer.active_diff_viewed() == Some((false, true))
+            })
+        },
+    );
+
+    // Clear the tracked v1 mark on daemon while staying on Sessions: amber on v2 must clear!
+    store.read_with(&visual, |s, _| {
+        s.client
+            .changes_set_viewed(
+                &canonical,
+                &ChangesTarget::Uncommitted,
+                "lib.rs",
+                v1_blobs.0.as_deref(),
+                v1_blobs.1.as_deref(),
+                false,
+            )
+            .unwrap();
+    });
+    wait(
+        &mut visual,
+        "clearing tracked v1 mark clears amber on v2 while staying on Sessions",
+        &|v| {
+            v_ent.read_with(v, |viewer, _| {
+                viewer.active_diff_viewed() == Some((false, false))
+            })
+        },
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn mission_sessions_rail_updates_pinned_branch_scope_and_base_on_branch_checkout() {
+    use runner_core::protocol::files::{
+        FilesChanged, FilesStatusChanged, FILES_CHANGED_EVENT, FILES_STATUS_EVENT,
+    };
+    use std::process::Command;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, mut cx, host, _fake) = suspended_mission_test();
+    let repo = temp.path().join("mission-branch-checkout-scope");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Runner",
+                "-c",
+                "user.email=runner@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn main_base() {}\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    // `branch-a` has 3 commits ahead of `main`; `base-b` sits at commit 1 (modifying `lib.rs` to
+    // v1), and `branch-b` points at the EXACT SAME HEAD as `branch-a` (commit 3, `lib.rs` at v2).
+    run_git(&["checkout", "-q", "-b", "branch-a"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn base_b_v1() {}\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "feat: v1"]);
+    run_git(&["branch", "base-b", "HEAD"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn tip_v2() {}\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "feat: v2"]);
+    std::fs::write(repo.join("extra.rs"), "pub fn extra() {}\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "feat: extra"]);
+    run_git(&["branch", "branch-b", "HEAD"]);
+
+    let canonical = if cfg!(windows) {
+        repo.clone()
+    } else {
+        repo.canonicalize().unwrap()
+    };
+    let store = host
+        .read_with(&cx, |root, _| root.app_store.clone())
+        .unwrap();
+    let events = store.read_with(&cx, |s, _| s.test_core.events.clone());
+    let mut sent = events.subscribe();
+
+    host.update(&mut cx, |root, window, cx| {
+        root.app_store.update(cx, |store, cx| {
+            store
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE missions SET cwd = ?1, files_root = ?1 WHERE id = 'test-mission'",
+                    [canonical.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            // Save a distinct comparison base (`refs/heads/base-b`) for `branch-b`.
+            store.update_settings(
+                |settings| {
+                    settings.set_changes_base(
+                        &canonical,
+                        Some("branch-b"),
+                        Some("refs/heads/base-b"),
+                    )
+                },
+                false,
+                cx,
+            );
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    let click = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
+        let bounds = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+    };
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                ready: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready(visual) {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::yield_now();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        }
+    };
+    let subject = crate::surfaces::side_panel::PanelSubject::Mission("test-mission".into());
+    let viewer = |visual: &mut gpui::VisualTestContext| {
+        host.read_with(visual, |r, cx| {
+            r.mission_workspace.read(cx).rail_files.viewer(&subject)
+        })
+        .unwrap()
+    };
+
+    // 1. Open and pin `lib.rs` on `All changes` while on `branch-a` (Auto -> `main`).
+    click(&mut visual, "PANEL_ACTIVITY Changes");
+    wait(&mut visual, "Changes ready on branch-a", &|v| {
+        v.debug_bounds("CHANGES_BASE_CHIP Auto · main").is_some()
+            && v.debug_bounds("CHANGES_ROW lib.rs").is_some()
+    });
+    click(&mut visual, "CHANGES_ROW lib.rs");
+    wait(&mut visual, "lib.rs diff opened on branch-a", &|v| {
+        v.debug_bounds("CHANGES_DIFF_CODE").is_some() && v.debug_bounds("VIEWER_PIN_TAB").is_some()
+    });
+    click(&mut visual, "VIEWER_PIN_TAB");
+    let v_ent = viewer(&mut visual).unwrap();
+    let main_old_blob = v_ent
+        .read_with(&visual, |v, _| {
+            v.loaded_diff_meta()
+                .and_then(|(_, _, _, old_blob, _)| old_blob.map(str::to_owned))
+        })
+        .expect("main old blob");
+    let scope_a = v_ent
+        .read_with(&visual, |v, _| v.active_diff_scope_label())
+        .unwrap();
+    assert!(
+        scope_a.contains("branch-a") && scope_a.contains("main"),
+        "expected branch-a vs main scope pill, got {scope_a:?}"
+    );
+
+    // 2. Switch to Sessions (Changes hidden) and prove real watcher readiness via sentinel.
+    click(&mut visual, "PANEL_ACTIVITY Sessions");
+    wait(&mut visual, "UnifiedViewer owns watch on Sessions", &|v| {
+        v_ent.read_with(v, |viewer, _| viewer.watched().is_some())
+            && v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+    });
+    while matches!(
+        sent.try_recv(),
+        Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ) {}
+    let sentinel = canonical.join(".watch-ready");
+    let mut probe = 0u32;
+    let mut last_probe = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    let mut saw_changed = false;
+    let mut saw_status = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline && !(saw_changed && saw_status) {
+        if last_probe.elapsed() >= std::time::Duration::from_secs(1) {
+            probe += 1;
+            std::fs::write(&sentinel, format!("ready-{probe}\n")).unwrap();
+            last_probe = std::time::Instant::now();
+        }
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        loop {
+            match sent.try_recv() {
+                Ok(event) if event.name == FILES_CHANGED_EVENT => {
+                    if serde_json::from_value::<FilesChanged>(event.payload).is_ok_and(|c| {
+                        runner_core::app_paths::same_checkout_path(&c.root, &canonical)
+                            && (c.paths.iter().any(|p| p == ".watch-ready")
+                                || (c.paths.is_empty() && c.folders == [""]))
+                    }) {
+                        saw_changed = true;
+                    }
+                }
+                Ok(event) if event.name == FILES_STATUS_EVENT => {
+                    if serde_json::from_value::<FilesStatusChanged>(event.payload).is_ok_and(|u| {
+                        runner_core::app_paths::same_checkout_path(&u.root, &canonical)
+                            && u.status.entries.iter().any(|e| e.path == ".watch-ready")
+                    }) {
+                        saw_status = true;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        if !(saw_changed && saw_status) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(saw_changed && saw_status, "sentinel watch readiness");
+    std::fs::remove_file(&sentinel).unwrap();
+    wait(&mut visual, "sentinel cleaned", &|v| {
+        v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_none()
+    });
+
+    // 3. Check out `branch-b` at the exact same HEAD while staying on Sessions: both the scope
+    // pill AND the displayed diff comparison must switch from `(branch-a, main)` to
+    // `(branch-b, refs/heads/base-b)` without reopening Changes!
+    run_git(&["checkout", "-q", "branch-b"]);
+    wait(
+        &mut visual,
+        "checking out branch-b at same HEAD updates scope pill and reloads against base-b on Sessions",
+        &|v| {
+            v.debug_bounds("PANEL_ACTIVITY Sessions active").is_some()
+                && v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+                && v_ent.read_with(v, |viewer, _| {
+                    let scope_ok = viewer
+                        .active_diff_scope_label()
+                        .is_some_and(|s| s.contains("branch-b") && s.contains("base-b"));
+                    let diff_ok = viewer.loaded_diff_meta().is_some_and(|(_, base, _, old, _)| {
+                        base == Some("refs/heads/base-b")
+                            && old.is_some()
+                            && old != Some(main_old_blob.as_str())
+                    });
+                    scope_ok && diff_ok
+                })
+        },
+    );
+
+    // 4. Detach HEAD while STILL on Sessions: scope pill must drop `branch-b` and must NOT fall
+    // back to the original checkout branch name `branch-a`.
+    run_git(&["checkout", "-q", "--detach", "HEAD"]);
+    wait(
+        &mut visual,
+        "detached HEAD drops stale branch name from scope pill on Sessions",
+        &|v| {
+            v.debug_bounds("PANEL_ACTIVITY Sessions active").is_some()
+                && v_ent.read_with(v, |viewer, _| {
+                    viewer
+                        .active_diff_scope_label()
+                        .is_some_and(|s| !s.contains("branch-a") && !s.contains("branch-b"))
+                })
+        },
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn mission_sessions_clean_preview_clears_tab_badge_and_preserves_open_tab_and_width_on_changes_switch(
+) {
+    use runner_core::protocol::files::{
+        FilesChanged, FilesStatusChanged, FILES_CHANGED_EVENT, FILES_STATUS_EVENT,
+    };
+    use std::process::Command;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, mut cx, host, _fake) = suspended_mission_test();
+    let repo = temp.path().join("mission-clean-preview-switch");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Runner",
+                "-c",
+                "user.email=runner@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+    let original = "line_1 = \"original 1\"\nline_2 = \"original 2\"\n";
+    std::fs::write(repo.join("alpha.py"), original).unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+    std::fs::write(
+        repo.join("alpha.py"),
+        "line_1 = \"edited 1\"\nline_2 = \"original 2\"\n",
+    )
+    .unwrap();
+
+    let canonical = if cfg!(windows) {
+        repo.clone()
+    } else {
+        repo.canonicalize().unwrap()
+    };
+    let store = host
+        .read_with(&cx, |root, _| root.app_store.clone())
+        .unwrap();
+    let events = store.read_with(&cx, |s, _| s.test_core.events.clone());
+    let mut sent = events.subscribe();
+
+    host.update(&mut cx, |root, window, cx| {
+        root.app_store.update(cx, |store, cx| {
+            store
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE missions SET cwd = ?1, files_root = ?1 WHERE id = 'test-mission'",
+                    [canonical.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    let click = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
+        let bounds = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+    };
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                ready: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready(visual) {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::yield_now();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        }
+    };
+    let panel_width = |visual: &mut gpui::VisualTestContext| {
+        visual
+            .debug_bounds("MISSION_RAIL")
+            .map(|b| f32::from(b.size.width))
+    };
+    let subject = crate::surfaces::side_panel::PanelSubject::Mission("test-mission".into());
+    let viewer = |visual: &mut gpui::VisualTestContext| {
+        host.read_with(visual, |r, cx| {
+            r.mission_workspace.read(cx).rail_files.viewer(&subject)
+        })
+        .unwrap()
+    };
+    let changes_entity = |visual: &mut gpui::VisualTestContext| {
+        host.read_with(visual, |r, cx| {
+            r.mission_workspace
+                .read(cx)
+                .rail_files
+                .changes_view(&subject)
+        })
+        .unwrap()
+    };
+
+    // 1. In mission Changes, open uncommitted `alpha.py` as the italic preview tab.
+    click(&mut visual, "PANEL_ACTIVITY Changes");
+    wait(&mut visual, "Changes lists alpha.py", &|v| {
+        v.debug_bounds("CHANGES_ROW alpha.py").is_some()
+    });
+    click(&mut visual, "CHANGES_ROW alpha.py");
+    wait(
+        &mut visual,
+        "alpha.py preview diff opened at 700 px",
+        &|v| {
+            v.debug_bounds("FILE_TAB_PREVIEW alpha.py").is_some()
+                && v.debug_bounds("FILE_TAB_LETTER alpha.py M").is_some()
+                && v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+                && panel_width(v).is_some_and(|w| (w - 700.).abs() < 2.)
+        },
+    );
+    let widened_w = panel_width(&mut visual).unwrap();
+    let v_ent = viewer(&mut visual).unwrap();
+    let c_ent = changes_entity(&mut visual).unwrap();
+
+    // 2. Switch to Sessions and prove live watcher readiness.
+    click(&mut visual, "PANEL_ACTIVITY Sessions");
+    wait(
+        &mut visual,
+        "Sessions rail active with viewer watching",
+        &|v| {
+            v.debug_bounds("PANEL_ACTIVITY Sessions active").is_some()
+                && v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+                && v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_some()
+                && v_ent.read_with(v, |viewer, _| viewer.watched().is_some())
+                && panel_width(v).is_some_and(|w| (w - widened_w).abs() < 0.5)
+        },
+    );
+    while matches!(
+        sent.try_recv(),
+        Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ) {}
+    let sentinel = canonical.join(".watch-ready");
+    let mut probe = 0u32;
+    let mut last_probe = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    let mut saw_changed = false;
+    let mut saw_status = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline && !(saw_changed && saw_status) {
+        if last_probe.elapsed() >= std::time::Duration::from_secs(1) {
+            probe += 1;
+            std::fs::write(&sentinel, format!("ready-{probe}\n")).unwrap();
+            last_probe = std::time::Instant::now();
+        }
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        loop {
+            match sent.try_recv() {
+                Ok(event) if event.name == FILES_CHANGED_EVENT => {
+                    if serde_json::from_value::<FilesChanged>(event.payload).is_ok_and(|c| {
+                        runner_core::app_paths::same_checkout_path(&c.root, &canonical)
+                            && (c.paths.iter().any(|p| p == ".watch-ready")
+                                || (c.paths.is_empty() && c.folders == [""]))
+                    }) {
+                        saw_changed = true;
+                    }
+                }
+                Ok(event) if event.name == FILES_STATUS_EVENT => {
+                    if serde_json::from_value::<FilesStatusChanged>(event.payload).is_ok_and(|u| {
+                        runner_core::app_paths::same_checkout_path(&u.root, &canonical)
+                            && u.status.entries.iter().any(|e| e.path == ".watch-ready")
+                    }) {
+                        saw_status = true;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        if !(saw_changed && saw_status) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(saw_changed && saw_status, "sentinel watch readiness");
+    std::fs::remove_file(&sentinel).unwrap();
+
+    // 3. Restore `alpha.py` to clean on disk while on Sessions: viewer falls back to Code,
+    // dirty dot clears, stale M badge disappears, and width stays 700 px.
+    std::fs::write(repo.join("alpha.py"), original).unwrap();
+    wait(
+        &mut visual,
+        "alpha.py falls back to clean Code with no M badge and no dirty dot",
+        &|v| {
+            v.debug_bounds("FILE_CODE").is_some()
+                && v.debug_bounds("FILE_TAB alpha.py").is_some()
+                && v.debug_bounds("FILE_TAB_LETTER alpha.py M").is_none()
+                && v.debug_bounds("VIEWER_MODE_DIFF").is_none()
+                && v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_none()
+                && panel_width(v).is_some_and(|w| (w - widened_w).abs() < 0.5)
+        },
+    );
+
+    // 4. Switch right rail back to Changes while `alpha.py` is visibly open:
+    // Changes refreshes to 0 uncommitted files, yet `alpha.py` stays open at 700 px (0 px jump).
+    click(&mut visual, "PANEL_ACTIVITY Changes");
+    wait(
+        &mut visual,
+        "Changes settles empty while preserving open alpha.py and 700 px width",
+        &|v| {
+            v.debug_bounds("PANEL_ACTIVITY Changes active").is_some()
+                && c_ent.read_with(v, |c, _| c.fresh_dirty_changes() == Some(false))
+                && v.debug_bounds("CHANGES_ROW alpha.py").is_none()
+                && v.debug_bounds("FILE_TAB alpha.py").is_some()
+                && v.debug_bounds("FILE_CODE").is_some()
+                && v.debug_bounds("FILE_TAB_LETTER alpha.py M").is_none()
+                && panel_width(v).is_some_and(|w| (w - widened_w).abs() < 0.5)
+        },
+    );
+
+    // 5. Re-dirty `alpha.py`, open it as preview on Changes, then restore it to clean while
+    // staying directly on Changes: emptying Uncommitted must also transition the sole active
+    // preview cleanly to Code at 700 px instead of collapsing the panel without a close action.
+    click(&mut visual, "FILE_TAB_CLOSE alpha.py");
+    wait(&mut visual, "explicit close shrinks back to 300 px", &|v| {
+        v.debug_bounds("FILE_TAB alpha.py").is_none()
+            && panel_width(v).is_some_and(|w| (w - 300.).abs() < 2.)
+    });
+    std::fs::write(
+        repo.join("alpha.py"),
+        "line_1 = \"edited again\"\nline_2 = \"original 2\"\n",
+    )
+    .unwrap();
+    wait(&mut visual, "Changes lists alpha.py again", &|v| {
+        v.debug_bounds("CHANGES_ROW alpha.py").is_some()
+    });
+    click(&mut visual, "CHANGES_ROW alpha.py");
+    wait(&mut visual, "alpha.py preview reopened on Changes", &|v| {
+        v.debug_bounds("FILE_TAB_PREVIEW alpha.py").is_some()
+            && v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+            && panel_width(v).is_some_and(|w| (w - widened_w).abs() < 2.)
+    });
+    std::fs::write(repo.join("alpha.py"), original).unwrap();
+    wait(
+        &mut visual,
+        "sole preview transitions to clean Code on Changes without collapsing panel",
+        &|v| {
+            v.debug_bounds("CHANGES_ROW alpha.py").is_none()
+                && v.debug_bounds("FILE_TAB alpha.py").is_some()
+                && v.debug_bounds("FILE_CODE").is_some()
+                && v.debug_bounds("FILE_TAB_LETTER alpha.py M").is_none()
+                && v.debug_bounds("VIEWER_MODE_DIFF").is_none()
+                && panel_width(v).is_some_and(|w| (w - widened_w).abs() < 0.5)
+        },
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn held_live_changes_snapshot_released_after_switching_to_sessions_does_not_replace_preview() {
+    use runner_core::protocol::files::{
+        FilesChanged, FilesStatusChanged, FILES_CHANGED_EVENT, FILES_STATUS_EVENT,
+    };
+    use std::process::Command;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, mut cx, host, _fake) = suspended_mission_test();
+    let repo = temp.path().join("mission-held-snapshot-hidden-changes");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args([
+                "-c",
+                "user.name=Runner",
+                "-c",
+                "user.email=runner@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-q", "-b", "main"]);
+    run_git(&["config", "core.autocrlf", "false"]);
+    std::fs::write(repo.join("a.rs"), "pub fn a() { 0 }\n").unwrap();
+    std::fs::write(repo.join("b.rs"), "pub fn b() { 0 }\n").unwrap();
+    std::fs::write(repo.join("c.rs"), "pub fn c() { 0 }\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "init"]);
+
+    // `topic` has 3 commits ahead of `alt-base` (starting at `main`):
+    // commit 1 changes `a.rs`, commit 2 changes `b.rs`, commit 3 changes `c.rs`.
+    // Moving `alt-base` forward to commit 1 leaves `b.rs` and `c.rs` in `All changes`
+    // while removing `a.rs`.
+    run_git(&["branch", "alt-base", "main"]);
+    run_git(&["checkout", "-q", "-b", "topic"]);
+    std::fs::write(repo.join("a.rs"), "pub fn a() { 1 }\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "change a"]);
+    std::fs::write(repo.join("b.rs"), "pub fn b() { 1 }\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "change b"]);
+    std::fs::write(repo.join("c.rs"), "pub fn c() { 1 }\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "change c"]);
+
+    let canonical = if cfg!(windows) {
+        repo.clone()
+    } else {
+        repo.canonicalize().unwrap()
+    };
+    let store = host
+        .read_with(&cx, |root, _| root.app_store.clone())
+        .unwrap();
+    let events = store.read_with(&cx, |s, _| s.test_core.events.clone());
+    let mut sent = events.subscribe();
+
+    host.update(&mut cx, |root, window, cx| {
+        root.app_store.update(cx, |store, cx| {
+            store
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE missions SET cwd = ?1, files_root = ?1 WHERE id = 'test-mission'",
+                    [canonical.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            store.update_settings(
+                |settings| {
+                    settings.set_changes_base(
+                        &canonical,
+                        Some("topic"),
+                        Some("refs/heads/alt-base"),
+                    )
+                },
+                false,
+                cx,
+            );
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    let click = |visual: &mut gpui::VisualTestContext, selector: &'static str| {
+        let bounds = visual
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("missing {selector}"));
+        visual.simulate_click(bounds.center(), gpui::Modifiers::default());
+        visual.run_until_parked();
+    };
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                ready: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready(visual) {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::yield_now();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        }
+    };
+    let subject = crate::surfaces::side_panel::PanelSubject::Mission("test-mission".into());
+    let viewer = |visual: &mut gpui::VisualTestContext| {
+        host.read_with(visual, |r, cx| {
+            r.mission_workspace.read(cx).rail_files.viewer(&subject)
+        })
+        .unwrap()
+    };
+    let changes_entity = |visual: &mut gpui::VisualTestContext| {
+        host.read_with(visual, |r, cx| {
+            r.mission_workspace
+                .read(cx)
+                .rail_files
+                .changes_view(&subject)
+        })
+        .unwrap()
+    };
+
+    // 1. Open Changes (`All changes` vs `alt-base`) and preview `a.rs` while `b.rs` is also changed.
+    click(&mut visual, "PANEL_ACTIVITY Changes");
+    wait(
+        &mut visual,
+        "Changes lists a.rs and b.rs under All changes",
+        &|v| {
+            v.debug_bounds("CHANGES_BASE_CHIP alt-base").is_some()
+                && v.debug_bounds("CHANGES_ROW a.rs").is_some()
+                && v.debug_bounds("CHANGES_ROW b.rs").is_some()
+        },
+    );
+    click(&mut visual, "CHANGES_ROW a.rs");
+    wait(&mut visual, "a.rs preview diff loaded", &|v| {
+        v.debug_bounds("FILE_TAB_PREVIEW a.rs").is_some()
+            && v.debug_bounds("CHANGES_DIFF_CODE").is_some()
+    });
+    let v_ent = viewer(&mut visual).unwrap();
+    let c_ent = changes_entity(&mut visual).unwrap();
+
+    // 2. Prove live OS watcher readiness while Changes is active.
+    while matches!(
+        sent.try_recv(),
+        Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_))
+    ) {}
+    let sentinel = canonical.join(".watch-ready");
+    let mut probe = 0u32;
+    let mut last_probe = std::time::Instant::now() - std::time::Duration::from_secs(2);
+    let mut saw_changed = false;
+    let mut saw_status = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline && !(saw_changed && saw_status) {
+        if last_probe.elapsed() >= std::time::Duration::from_secs(1) {
+            probe += 1;
+            std::fs::write(&sentinel, format!("ready-{probe}\n")).unwrap();
+            last_probe = std::time::Instant::now();
+        }
+        visual.update(|window, _| window.refresh());
+        visual.run_until_parked();
+        loop {
+            match sent.try_recv() {
+                Ok(event) if event.name == FILES_CHANGED_EVENT => {
+                    if serde_json::from_value::<FilesChanged>(event.payload).is_ok_and(|c| {
+                        runner_core::app_paths::same_checkout_path(&c.root, &canonical)
+                            && (c.paths.iter().any(|p| p == ".watch-ready")
+                                || (c.paths.is_empty() && c.folders == [""]))
+                    }) {
+                        saw_changed = true;
+                    }
+                }
+                Ok(event) if event.name == FILES_STATUS_EVENT => {
+                    if serde_json::from_value::<FilesStatusChanged>(event.payload).is_ok_and(|u| {
+                        runner_core::app_paths::same_checkout_path(&u.root, &canonical)
+                            && u.status.entries.iter().any(|e| e.path == ".watch-ready")
+                    }) {
+                        saw_status = true;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        if !(saw_changed && saw_status) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(saw_changed && saw_status, "sentinel watch readiness");
+    std::fs::remove_file(&sentinel).unwrap();
+    wait(&mut visual, "sentinel cleared from Changes", &|v| {
+        v.debug_bounds("CHANGES_ROW .watch-ready").is_none()
+            && v.debug_bounds("CHANGES_ROW a.rs").is_some()
+            && v.debug_bounds("CHANGES_ROW b.rs").is_some()
+    });
+
+    // 3. Hold live Changes snapshots, move `alt-base` to commit 1 (so only `b.rs`/`c.rs` remain
+    // under `All changes`), wait for the live snapshot (`allow_preview_replace = true`) to be
+    // captured in flight, switch to Sessions, and then release the held Changes snapshot.
+    c_ent.update(&mut visual, |c, _| c.set_hold_snapshots(true));
+    run_git(&["branch", "-f", "alt-base", "HEAD~2"]);
+    wait(
+        &mut visual,
+        "live Changes snapshot captured in flight",
+        &|v| c_ent.read_with(v, |c, _| c.held_snapshots_len() > 0),
+    );
+
+    click(&mut visual, "PANEL_ACTIVITY Sessions");
+    wait(&mut visual, "Sessions rail active", &|v| {
+        v.debug_bounds("PANEL_ACTIVITY Sessions active").is_some()
+    });
+
+    c_ent.update(&mut visual, |c, _| {
+        c.set_hold_snapshots(false);
+        assert!(c.release_held_snapshots() > 0);
+    });
+    // Drive the released ChangesView snapshot completion task to completion before asserting.
+    visual.run_until_parked();
+    visual.update(|window, _| window.refresh());
+    visual.run_until_parked();
+    // Wait for Sessions's own viewer refresh to settle `a.rs` to NoChanges; the released stale
+    // Changes snapshot must NOT replace `a.rs` with `b.rs`.
+    wait(
+        &mut visual,
+        "a.rs stays open as NoChanges on Sessions after releasing stale Changes snapshot",
+        &|v| {
+            v.debug_bounds("PANEL_ACTIVITY Sessions active").is_some()
+                && v.debug_bounds("FILE_DIFF_NO_CHANGES").is_some()
+                && v_ent.read_with(v, |viewer, _| {
+                    viewer.open_tabs() == vec!["a.rs".to_string()]
+                        && viewer.active_tab().as_deref() == Some("a.rs")
+                })
+        },
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn sessions_dirty_dot_watches_main_checkout_clean_dirty_clean_and_releases_watch() {
+    use runner_core::protocol::files::{
+        FilesChanged, FilesStatusChanged, FILES_CHANGED_EVENT, FILES_STATUS_EVENT,
+    };
+    use std::process::Command;
+
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (temp, mut cx, host, _fake) = suspended_mission_test();
+    let repo = temp.path().join("mission-main-watch");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "core.autocrlf", "false"][..],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(repo.join("lib.rs"), "pub fn clean() {}\n").unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=Runner",
+            "-c",
+            "user.email=runner@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap()
+            .success());
+    }
+    let canonical = if cfg!(windows) {
+        repo.clone()
+    } else {
+        repo.canonicalize().unwrap()
+    };
+    let store = host
+        .read_with(&cx, |root, _| root.app_store.clone())
+        .unwrap();
+    let events = store.read_with(&cx, |store, _| store.test_core.events.clone());
+    let mut sent = events.subscribe();
+
+    host.update(&mut cx, |root, window, cx| {
+        root.app_store.update(cx, |store, cx| {
+            store
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE missions SET cwd = ?1, files_root = ?1 WHERE id = 'test-mission'",
+                    [canonical.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+    visual.run_until_parked();
+
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                ready: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready(visual) {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::yield_now();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        }
+    };
+    let watched_roots = |visual: &gpui::VisualTestContext| {
+        store.read_with(visual, |store, _| store.test_core.files.watched_roots())
+    };
+
+    // 1. Mission opens on Sessions on a clean main checkout: DirtyTracker acquires a daemon watch
+    // and delivers its startup status event (subscribed before open_mission).
+    wait(
+        &mut visual,
+        "Sessions tracker watches main checkout",
+        &|v| {
+            watched_roots(v)
+                .iter()
+                .any(|p| runner_core::app_paths::same_checkout_path(p, &canonical))
+        },
+    );
+    let mut saw_startup = false;
+    let watcher_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < watcher_deadline && !saw_startup {
+        visual.run_until_parked();
+        loop {
+            match sent.try_recv() {
+                Ok(event) if event.name == FILES_STATUS_EVENT => {
+                    if serde_json::from_value::<FilesStatusChanged>(event.payload).is_ok_and(
+                        |update| {
+                            runner_core::app_paths::same_checkout_path(&update.root, &canonical)
+                        },
+                    ) {
+                        saw_startup = true;
+                        break;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        if !saw_startup {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(
+        saw_startup,
+        "timed out waiting for startup FILES_STATUS_EVENT on main checkout"
+    );
+    assert!(
+        visual.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_none(),
+        "clean main checkout must not show dirty dot"
+    );
+
+    // Prove OS watcher delivery is live via an independent sentinel before touching `lib.rs`.
+    let sentinel = repo.join(".watch-ready");
+    std::fs::write(&sentinel, "ready\n").unwrap();
+    let mut saw_changed = false;
+    let mut saw_status = false;
+    let sentinel_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < sentinel_deadline && !(saw_changed && saw_status) {
+        visual.run_until_parked();
+        loop {
+            match sent.try_recv() {
+                Ok(event) if event.name == FILES_CHANGED_EVENT => {
+                    if serde_json::from_value::<FilesChanged>(event.payload).is_ok_and(|changed| {
+                        runner_core::app_paths::same_checkout_path(&changed.root, &canonical)
+                            && (changed.paths.iter().any(|p| p == ".watch-ready")
+                                || (changed.paths.is_empty() && changed.folders == [""]))
+                    }) {
+                        saw_changed = true;
+                    }
+                }
+                Ok(event) if event.name == FILES_STATUS_EVENT => {
+                    if serde_json::from_value::<FilesStatusChanged>(event.payload).is_ok_and(
+                        |update| {
+                            runner_core::app_paths::same_checkout_path(&update.root, &canonical)
+                                && update
+                                    .status
+                                    .entries
+                                    .iter()
+                                    .any(|e| e.path == ".watch-ready")
+                        },
+                    ) {
+                        saw_status = true;
+                    }
+                }
+                Ok(_) | Err(tokio::sync::broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(_) => break,
+            }
+        }
+        if !(saw_changed && saw_status) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    assert!(
+        saw_changed && saw_status,
+        "timed out waiting for sentinel readiness (saw_changed={saw_changed}, saw_status={saw_status})"
+    );
+    wait(&mut visual, "sentinel dirties Sessions dot", &|v| {
+        v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_some()
+    });
+    std::fs::remove_file(&sentinel).unwrap();
+    wait(
+        &mut visual,
+        "sentinel removed and main checkout returns clean",
+        &|v| v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_none(),
+    );
+
+    // 2. Clean -> dirty -> clean with a single target write while staying on Sessions.
+    std::fs::write(repo.join("lib.rs"), "pub fn dirty() {}\n").unwrap();
+    wait(
+        &mut visual,
+        "Sessions dirty dot appears after single write to lib.rs",
+        &|v| v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_some(),
+    );
+
+    assert!(Command::new("git")
+        .current_dir(&repo)
+        .args(["checkout", "--", "lib.rs"])
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .status()
+        .unwrap()
+        .success());
+    wait(
+        &mut visual,
+        "Sessions dirty dot clears after cleaning main checkout",
+        &|v| v.debug_bounds("PANEL_CHANGES_DIRTY_DOT").is_none(),
+    );
+
+    // 3. Switching to Files transfers watch ownership and deactivates DirtyTracker (releasing its
+    // watch and FilesHub subscription); switching back to Sessions re-activates it.
+    let tracker_active = |visual: &gpui::VisualTestContext| {
+        host.read_with(visual, |root, cx| {
+            root.mission_workspace
+                .read(cx)
+                .rail_files
+                .dirty_tracker_active(cx)
+        })
+        .unwrap()
+    };
+    assert!(tracker_active(&visual));
+    let files_btn = visual
+        .debug_bounds("PANEL_ACTIVITY Files")
+        .expect("Files activity button");
+    visual.simulate_click(files_btn.center(), gpui::Modifiers::default());
+    wait(
+        &mut visual,
+        "Files takes over watch and deactivates DirtyTracker",
+        &|v| v.debug_bounds("FILES_ROW lib.rs").is_some() && !tracker_active(v),
+    );
+    let sessions_btn = visual
+        .debug_bounds("PANEL_ACTIVITY Sessions")
+        .expect("Sessions activity button");
+    visual.simulate_click(sessions_btn.center(), gpui::Modifiers::default());
+    wait(
+        &mut visual,
+        "returning to Sessions re-activates DirtyTracker watch",
+        &|v| {
+            tracker_active(v)
+                && watched_roots(v)
+                    .iter()
+                    .any(|p| runner_core::app_paths::same_checkout_path(p, &canonical))
+        },
+    );
+
+    // 4. Disabling Changes in settings releases the DirtyTracker watch cleanly.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |s| {
+                s.changes_view = false;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    wait(
+        &mut visual,
+        "disabling Changes releases Sessions dirty watch",
+        &|v| !tracker_active(v) && watched_roots(v).is_empty(),
+    );
+
+    // 5. Re-enabling Changes re-acquires the watch; collapsing the rail releases it.
+    store.update(&mut visual, |store, cx| {
+        store.update_settings(
+            |s| {
+                s.changes_view = true;
+                true
+            },
+            false,
+            cx,
+        );
+    });
+    wait(&mut visual, "re-enabling Changes re-acquires watch", &|v| {
+        tracker_active(v)
+            && watched_roots(v)
+                .iter()
+                .any(|p| runner_core::app_paths::same_checkout_path(p, &canonical))
+    });
+    host.update(&mut visual, |root, _, cx| {
+        root.mission_workspace.update(cx, |ws, cx| {
+            ws.set_rail_open(false, cx);
+            cx.notify();
+        });
+    })
+    .unwrap();
+    wait(
+        &mut visual,
+        "collapsing rail releases Sessions watch",
+        &|v| !tracker_active(v) && watched_roots(v).is_empty(),
+    );
+
+    // 6. Re-opening rail re-acquires the watch; navigating away from the mission hides workspace
+    // and releases the watch.
+    host.update(&mut visual, |root, _, cx| {
+        root.mission_workspace.update(cx, |ws, cx| {
+            ws.set_rail_open(true, cx);
+            cx.notify();
+        });
+    })
+    .unwrap();
+    wait(&mut visual, "re-opening rail re-acquires watch", &|v| {
+        tracker_active(v)
+            && watched_roots(v)
+                .iter()
+                .any(|p| runner_core::app_paths::same_checkout_path(p, &canonical))
+    });
+    host.update(&mut visual, |root, _, cx| {
+        root.set_route(crate::AppRoute::Roles, cx);
+        cx.notify();
+    })
+    .unwrap();
+    wait(
+        &mut visual,
+        "navigating away from mission releases Sessions watch",
+        &|v| !tracker_active(v) && watched_roots(v).is_empty(),
+    );
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn mission_rail_info_shows_branch_row_only_for_linked_worktree() {
+    use std::process::Command;
+
+    let (temp, mut cx, host, _fake) = suspended_mission_test();
+    let repo = temp.path().join("mission-info-repo");
+    let wt = repo.join(".worktrees").join("feat-rail");
+    std::fs::create_dir_all(&repo).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "core.autocrlf", "false"][..],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(repo.join("lib.rs"), "pub fn m() {}\n").unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &[
+            "-c",
+            "user.name=Runner",
+            "-c",
+            "user.email=runner@example.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ][..],
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/rail",
+            wt.to_str().unwrap(),
+            "main",
+        ][..],
+    ] {
+        assert!(Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .status()
+            .unwrap()
+            .success());
+    }
+    let repo_canon = repo.canonicalize().unwrap();
+    let wt_canon = wt.canonicalize().unwrap();
+
+    host.update(&mut cx, |root, window, cx| {
+        root.app_store.update(cx, |store, cx| {
+            store
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "UPDATE missions SET cwd = ?1, files_root = ?1 WHERE id = 'test-mission'",
+                    [repo_canon.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+
+    let wait = |visual: &mut gpui::VisualTestContext,
+                what: &str,
+                ready: &dyn Fn(&mut gpui::VisualTestContext) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !ready(visual) {
+            assert!(std::time::Instant::now() < deadline, "timed out: {what}");
+            std::thread::yield_now();
+            visual.update(|window, _| window.refresh());
+            visual.run_until_parked();
+        }
+    };
+
+    wait(&mut visual, "test-mission loaded", &|v| {
+        host.read_with(v, |root, cx| {
+            root.mission_workspace
+                .read(cx)
+                .mission_view()
+                .is_some_and(|m| m.id == "test-mission")
+        })
+        .unwrap()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.root_focus.focus(window, cx);
+    })
+    .unwrap();
+    visual.run_until_parked();
+    visual.dispatch_action(crate::ToggleSessionInfo);
+    wait(&mut visual, "main mission checkout resolved", &|v| {
+        host.read_with(v, |root, cx| {
+            root.app_store
+                .read(cx)
+                .worktree_checkout_for(repo_canon.to_string_lossy().as_ref(), None)
+                .is_some()
+        })
+        .unwrap()
+            && v.debug_bounds("MISSION_META_ID").is_some()
+    });
+    assert!(visual.debug_bounds("MISSION_META_BRANCH").is_none());
+
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace.update(cx, |workspace, cx| {
+            workspace.toggle_mission_info_popover(window, cx);
+        });
+        root.app_store.update(cx, |store, cx| {
+            store
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .execute(
+                    "INSERT INTO missions (id, crew_id, title, status, cwd, files_root, started_at)
+                     VALUES ('wt-mission', (SELECT crew_id FROM missions WHERE id = 'test-mission'), 'WT Mission', 'completed', ?1, ?1, '2026-11-17T00:00:00Z')",
+                    [wt_canon.to_string_lossy().as_ref()],
+                )
+                .unwrap();
+            store.refresh(crate::app_store::StoreRefreshKind::All, cx);
+        });
+        root.open_mission("wt-mission".into(), window, cx);
+    })
+    .unwrap();
+    wait(&mut visual, "wt-mission loaded", &|v| {
+        host.read_with(v, |root, cx| {
+            root.mission_workspace
+                .read(cx)
+                .mission_view()
+                .is_some_and(|m| m.id == "wt-mission")
+        })
+        .unwrap()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace.update(cx, |workspace, cx| {
+            workspace.toggle_mission_info_popover(window, cx);
+            cx.notify();
+        });
+    })
+    .unwrap();
+    wait(&mut visual, "linked worktree mission branch row", &|v| {
+        v.debug_bounds("MISSION_META_BRANCH").is_some()
+            && v.debug_bounds("INFO_WORKTREE_MARKER Worktree · from main")
+                .is_some()
+    });
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+fn seed_local_mission_drawer_shells(
+    host: gpui::WindowHandle<NativeRoot>,
+    cx: &mut gpui::TestAppContext,
+    core: &runner_daemon::AppCore,
+    shells: &[&str],
+    open: bool,
+) -> String {
+    let mut layout = MissionLayout::default();
+    for &id in shells {
+        layout.drawer.add(id.to_owned());
+    }
+    layout.drawer.set_open(open);
+    let node_id = {
+        let conn = core.db.get().unwrap();
+        for &id in shells {
+            conn.execute(
+                "INSERT INTO sessions (id, role_id, mission_id, slot_id, status, agent_runtime, agent_command)
+                 VALUES (?1, 'test-shell-role', NULL, NULL, 'running', 'shell', '/bin/sh')",
+                [id],
+            )
+            .unwrap();
+        }
+        let node =
+            runner_daemon::repo::node::ensure_mission_node(&conn, "test-mission", None).unwrap();
+        runner_daemon::repo::node::set_layout(&conn, &node.id, &layout.serialize().unwrap())
+            .unwrap();
+        node.id
+    };
+    let events: Arc<dyn runner_daemon::session::manager::SessionEvents> =
+        Arc::new(core.session_events());
+    host.update(cx, |root, _, cx| {
+        root.app_store.update(cx, |store, store_cx| {
+            for &id in shells {
+                core.sessions
+                    .prepare_unlisted_terminal(id, (80, 24), &core.db, &events)
+                    .unwrap();
+                store.bridge.attach(id).unwrap();
+            }
+            store.refresh_sessions(store_cx);
+            store.refresh_nodes(store_cx).unwrap();
+        });
+    })
+    .unwrap();
+    node_id
+}
+
+fn wait_local_mission(
+    visual: &mut gpui::VisualTestContext,
+    what: &str,
+    mut ready: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        visual.run_until_parked();
+        if ready(visual) {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for {what}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn local_mission_drawer_cmd_w_closes_shells_persists_layout_and_restores_focus() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    for on_session_tab in [false, true] {
+        let (_temp, mut cx, host, fake) = suspended_mission_test();
+        let core = fake.base.0.clone();
+        let node_id = seed_local_mission_drawer_shells(
+            host,
+            &mut cx,
+            &core,
+            &["drawer-1", "drawer-2", "drawer-3"],
+            true,
+        );
+
+        host.update(&mut cx, |root, window, cx| {
+            root.open_mission("test-mission".into(), window, cx);
+        })
+        .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+        visual.update(|window, _| window.activate_window());
+
+        wait_local_mission(&mut visual, "mission and drawer shells loaded", |v| {
+            host.read_with(v, |root, cx| {
+                let ws = root.mission_workspace.read(cx);
+                !ws.loading
+                    && ws.layout.drawer.open()
+                    && ws.layout.drawer.shells() == ["drawer-1", "drawer-2", "drawer-3"]
+                    && ws.attached.contains_key("drawer-1")
+                    && ws.attached.contains_key("drawer-2")
+                    && ws.attached.contains_key("drawer-3")
+                    && ws.attached.contains_key("mission-agent")
+            })
+            .unwrap()
+                && v.debug_bounds("MISSION_TERMINAL_DRAWER").is_some()
+        });
+
+        // Focus non-final middle shell drawer-2 so closing it must select predecessor drawer-1.
+        let (focus_shell_1, focus_shell_2, focus_shell_3, focus_member, focus_root) = host
+            .update(&mut visual, |root, window, cx| {
+                root.mission_workspace.update(cx, |ws, cx| {
+                    if on_session_tab {
+                        ws.select_mission_session("mission-agent", window, cx);
+                    } else {
+                        ws.select_mission_feed(window, cx);
+                    }
+                    ws.activate_terminal_drawer_shell("drawer-2", window, cx);
+                    (
+                        ws.attached["drawer-1"].terminal_focus.clone(),
+                        ws.attached["drawer-2"].terminal_focus.clone(),
+                        ws.attached["drawer-3"].terminal_focus.clone(),
+                        ws.attached["mission-agent"].terminal_focus.clone(),
+                        ws.root_focus.clone(),
+                    )
+                })
+            })
+            .unwrap();
+        wait_local_mission(&mut visual, "drawer-2 focused", |v| {
+            host.update(v, |root, window, cx| {
+                let ws = root.mission_workspace.read(cx);
+                focus_shell_2.is_focused(window)
+                    && ws.drawer_focused(window, cx)
+                    && ws.drawer_was_focused
+            })
+            .unwrap()
+        });
+
+        // First Cmd+W closes non-final active drawer-2 -> selects predecessor drawer-1.
+        host.update(&mut visual, crate::surfaces::windowing::close_tab)
+            .unwrap();
+        wait_local_mission(
+            &mut visual,
+            "drawer-2 closed and focus moved to drawer-1",
+            |v| {
+                let state_ok = host
+                    .read_with(v, |root, cx| {
+                        let ws = root.mission_workspace.read(cx);
+                        ws.layout.drawer.open()
+                            && ws.layout.drawer.shells() == ["drawer-1", "drawer-3"]
+                            && ws.layout.drawer.active_shell() == Some("drawer-1")
+                            && !ws.attached.contains_key("drawer-2")
+                            && ws.drawer_was_focused
+                    })
+                    .unwrap();
+                let focus_ok = v.update(|window, _| focus_shell_1.is_focused(window));
+                let db_ok = {
+                    let conn = core.db.get().unwrap();
+                    let row = runner_daemon::repo::node::get(&conn, &node_id)
+                        .unwrap()
+                        .unwrap();
+                    let persisted = MissionLayout::from_node_row(&row).unwrap();
+                    let gone = runner_daemon::repo::session::get_row(&conn, "drawer-2")
+                        .unwrap()
+                        .is_none();
+                    gone && persisted.drawer.open()
+                        && persisted.drawer.shells() == ["drawer-1", "drawer-3"]
+                        && persisted.drawer.active_shell() == Some("drawer-1")
+                };
+                state_ok && focus_ok && db_ok
+            },
+        );
+
+        // Second Cmd+W closes index-0 drawer-1 -> moves focus to remaining drawer-3.
+        host.update(&mut visual, crate::surfaces::windowing::close_tab)
+            .unwrap();
+        wait_local_mission(
+            &mut visual,
+            "drawer-1 closed and focus moved to drawer-3",
+            |v| {
+                let state_ok = host
+                    .read_with(v, |root, cx| {
+                        let ws = root.mission_workspace.read(cx);
+                        ws.layout.drawer.open()
+                            && ws.layout.drawer.shells() == ["drawer-3"]
+                            && ws.layout.drawer.active_shell() == Some("drawer-3")
+                            && !ws.attached.contains_key("drawer-1")
+                            && ws.drawer_was_focused
+                    })
+                    .unwrap();
+                let focus_ok = v.update(|window, _| focus_shell_3.is_focused(window));
+                let db_ok = {
+                    let conn = core.db.get().unwrap();
+                    let row = runner_daemon::repo::node::get(&conn, &node_id)
+                        .unwrap()
+                        .unwrap();
+                    let persisted = MissionLayout::from_node_row(&row).unwrap();
+                    let gone = runner_daemon::repo::session::get_row(&conn, "drawer-1")
+                        .unwrap()
+                        .is_none();
+                    gone && persisted.drawer.open()
+                        && persisted.drawer.shells() == ["drawer-3"]
+                        && persisted.drawer.active_shell() == Some("drawer-3")
+                };
+                state_ok && focus_ok && db_ok
+            },
+        );
+
+        // Third Cmd+W closes last drawer-3, hides drawer, clears drawer_was_focused, and
+        // returns focus to the active mission surface.
+        host.update(&mut visual, crate::surfaces::windowing::close_tab)
+            .unwrap();
+        wait_local_mission(
+            &mut visual,
+            "last drawer shell closed, drawer hidden, focus restored to mission",
+            |v| {
+                let state_ok = host
+                    .read_with(v, |root, cx| {
+                        let ws = root.mission_workspace.read(cx);
+                        !ws.layout.drawer.open()
+                            && ws.layout.drawer.shells().is_empty()
+                            && !ws.attached.contains_key("drawer-3")
+                            && !ws.drawer_was_focused
+                    })
+                    .unwrap();
+                let focus_ok = v.update(|window, _| {
+                    if on_session_tab {
+                        focus_member.is_focused(window)
+                    } else {
+                        focus_root.is_focused(window)
+                    }
+                });
+                let db_ok = {
+                    let conn = core.db.get().unwrap();
+                    let row = runner_daemon::repo::node::get(&conn, &node_id)
+                        .unwrap()
+                        .unwrap();
+                    let persisted = MissionLayout::from_node_row(&row).unwrap();
+                    let gone = runner_daemon::repo::session::get_row(&conn, "drawer-3")
+                        .unwrap()
+                        .is_none();
+                    gone && !persisted.drawer.open() && persisted.drawer.shells().is_empty()
+                };
+                state_ok && focus_ok && db_ok
+            },
+        );
+
+        host.update(&mut visual, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+}
+
+#[test]
+fn local_mission_drawer_cmd_w_respects_intervening_focus_change_and_concurrent_layout_edits() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+    let (_temp, mut cx, host, fake) = suspended_mission_test();
+    let core = fake.base.0.clone();
+    let node_id =
+        seed_local_mission_drawer_shells(host, &mut cx, &core, &["drawer-1", "drawer-2"], true);
+
+    host.update(&mut cx, |root, window, cx| {
+        root.open_mission("test-mission".into(), window, cx);
+    })
+    .unwrap();
+    let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+    visual.update(|window, _| window.activate_window());
+
+    wait_local_mission(&mut visual, "mission loaded for gated close test", |v| {
+        host.read_with(v, |root, cx| {
+            let ws = root.mission_workspace.read(cx);
+            !ws.loading
+                && ws.layout.drawer.open()
+                && ws.layout.drawer.shells() == ["drawer-1", "drawer-2"]
+                && ws.attached.contains_key("drawer-1")
+                && ws.attached.contains_key("drawer-2")
+        })
+        .unwrap()
+            && v.debug_bounds("MISSION_TERMINAL_DRAWER").is_some()
+    });
+
+    let (focus_shell_1, focus_shell_2, focus_composer) = host
+        .update(&mut visual, |root, window, cx| {
+            root.mission_workspace.update(cx, |ws, cx| {
+                ws.select_mission_feed(window, cx);
+                ws.activate_terminal_drawer_shell("drawer-2", window, cx);
+                (
+                    ws.attached["drawer-1"].terminal_focus.clone(),
+                    ws.attached["drawer-2"].terminal_focus.clone(),
+                    ws.composer_input.read(cx).focus_handle(),
+                )
+            })
+        })
+        .unwrap();
+    wait_local_mission(&mut visual, "drawer-2 focused before gated close", |v| {
+        v.update(|window, _| focus_shell_2.is_focused(window))
+    });
+
+    // Gate applying drawer-2's close reply, move focus to Feed composer, and simulate a
+    // concurrent shell addition in SQLite before releasing the UI callback.
+    let (gate, handle) = crate::test_support::StagedReplyGate::pair();
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace
+            .update(cx, |ws, _| ws.drawer_close_gates.push_back(gate));
+        crate::surfaces::windowing::close_tab(root, window, cx);
+    })
+    .unwrap();
+    wait_local_mission(&mut visual, "drawer-2 close reply entered gate", |_| {
+        handle.is_entered()
+    });
+
+    visual.update(|window, cx| focus_composer.focus(window, cx));
+    wait_local_mission(&mut visual, "composer focused while close in flight", |v| {
+        v.update(|window, _| focus_composer.is_focused(window))
+    });
+
+    {
+        let conn = core.db.get().unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, role_id, mission_id, slot_id, status, agent_runtime, agent_command)
+             VALUES ('drawer-concurrent', 'test-shell-role', NULL, NULL, 'running', 'shell', '/bin/sh')",
+            [],
+        )
+        .unwrap();
+        let row = runner_daemon::repo::node::get(&conn, &node_id)
+            .unwrap()
+            .unwrap();
+        let mut layout = MissionLayout::from_node_row(&row).unwrap();
+        layout.drawer.add("drawer-concurrent".into());
+        runner_daemon::repo::node::set_layout(&conn, &node_id, &layout.serialize().unwrap())
+            .unwrap();
+    }
+
+    let applied = handle.release();
+    wait_local_mission(
+        &mut visual,
+        "drawer-2 closed while preserving concurrent shell and composer focus",
+        |v| {
+            let ui_ok = host
+                .read_with(v, |root, cx| {
+                    let ws = root.mission_workspace.read(cx);
+                    ws.layout.drawer.open()
+                        && ws.layout.drawer.shells() == ["drawer-1", "drawer-concurrent"]
+                        && !ws.closing_drawer_shells.contains("drawer-2")
+                })
+                .unwrap();
+            let db_ok = {
+                let conn = core.db.get().unwrap();
+                let row = runner_daemon::repo::node::get(&conn, &node_id)
+                    .unwrap()
+                    .unwrap();
+                let persisted = MissionLayout::from_node_row(&row).unwrap();
+                persisted.drawer.shells() == ["drawer-1", "drawer-concurrent"]
+            };
+            applied.is_applied() && ui_ok && db_ok
+        },
+    );
+    assert!(visual.update(|window, _| focus_composer.is_focused(window)));
+    assert!(!visual.update(|window, _| focus_shell_1.is_focused(window)));
+
+    // Clean up drawer-concurrent, then verify last-shell close also preserves intervening
+    // composer focus while clearing drawer_was_focused.
+    runner_daemon::ops::session::session_close(&core, "drawer-concurrent").unwrap();
+    wait_local_mission(&mut visual, "only drawer-1 remains", |v| {
+        host.read_with(v, |root, cx| {
+            root.mission_workspace.read(cx).layout.drawer.shells() == ["drawer-1"]
+        })
+        .unwrap()
+    });
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace.update(cx, |ws, cx| {
+            ws.activate_terminal_drawer_shell("drawer-1", window, cx);
+        });
+    })
+    .unwrap();
+    wait_local_mission(
+        &mut visual,
+        "drawer-1 focused before last gated close",
+        |v| {
+            host.update(v, |root, window, cx| {
+                let ws = root.mission_workspace.read(cx);
+                focus_shell_1.is_focused(window) && ws.drawer_was_focused
+            })
+            .unwrap()
+        },
+    );
+
+    let (gate, handle) = crate::test_support::StagedReplyGate::pair();
+    host.update(&mut visual, |root, window, cx| {
+        root.mission_workspace
+            .update(cx, |ws, _| ws.drawer_close_gates.push_back(gate));
+        crate::surfaces::windowing::close_tab(root, window, cx);
+    })
+    .unwrap();
+    wait_local_mission(&mut visual, "drawer-1 close reply entered gate", |_| {
+        handle.is_entered()
+    });
+    visual.update(|window, cx| focus_composer.focus(window, cx));
+    wait_local_mission(
+        &mut visual,
+        "composer focused before last close reply",
+        |v| v.update(|window, _| focus_composer.is_focused(window)),
+    );
+    let applied = handle.release();
+    wait_local_mission(
+        &mut visual,
+        "last shell closed keeping composer focus and clearing drawer_was_focused",
+        |v| {
+            applied.is_applied()
+                && host
+                    .read_with(v, |root, cx| {
+                        let ws = root.mission_workspace.read(cx);
+                        !ws.layout.drawer.open()
+                            && ws.layout.drawer.shells().is_empty()
+                            && !ws.drawer_was_focused
+                            && !ws.closing_drawer_shells.contains("drawer-1")
+                    })
+                    .unwrap()
+        },
+    );
+    assert!(visual.update(|window, _| focus_composer.is_focused(window)));
+
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
+}
+
+#[test]
+fn local_mission_drawer_empty_focused_cmd_w_hides_and_non_drawer_actions_stay_intact() {
+    let _theme = crate::theme_snapshot::ThemeGuard::new();
+
+    // 1. Open and focused drawer with active_shell() == None falls back safely to hiding.
+    {
+        let (_temp, mut cx, host, fake) = suspended_mission_test();
+        let core = fake.base.0.clone();
+        let node_id = seed_local_mission_drawer_shells(host, &mut cx, &core, &[], true);
+        host.update(&mut cx, |root, window, cx| {
+            root.open_mission("test-mission".into(), window, cx);
+        })
+        .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+        visual.update(|window, _| window.activate_window());
+
+        wait_local_mission(&mut visual, "mission with empty open drawer loaded", |v| {
+            host.read_with(v, |root, cx| {
+                let ws = root.mission_workspace.read(cx);
+                !ws.loading && ws.layout.drawer.open() && ws.layout.drawer.active_shell().is_none()
+            })
+            .unwrap()
+                && v.debug_bounds("MISSION_TERMINAL_DRAWER").is_some()
+        });
+
+        let focus_root = host
+            .update(&mut visual, |root, window, cx| {
+                root.mission_workspace.update(cx, |ws, cx| {
+                    ws.select_mission_feed(window, cx);
+                    ws.drawer_focus.focus(window, cx);
+                    ws.root_focus.clone()
+                })
+            })
+            .unwrap();
+        wait_local_mission(&mut visual, "empty drawer focused", |v| {
+            host.update(v, |root, window, cx| {
+                let ws = root.mission_workspace.read(cx);
+                ws.drawer_focused(window, cx) && ws.drawer_was_focused
+            })
+            .unwrap()
+        });
+
+        host.update(&mut visual, crate::surfaces::windowing::close_tab)
+            .unwrap();
+        wait_local_mission(&mut visual, "empty drawer hidden on Cmd+W", |v| {
+            let state_ok = host
+                .read_with(v, |root, cx| {
+                    let ws = root.mission_workspace.read(cx);
+                    !ws.layout.drawer.open() && !ws.drawer_was_focused
+                })
+                .unwrap();
+            let focus_ok = v.update(|window, _| focus_root.is_focused(window));
+            let db_ok = {
+                let conn = core.db.get().unwrap();
+                let row = runner_daemon::repo::node::get(&conn, &node_id)
+                    .unwrap()
+                    .unwrap();
+                !MissionLayout::from_node_row(&row).unwrap().drawer.open()
+            };
+            state_ok && focus_ok && db_ok
+        });
+
+        host.update(&mut visual, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+
+    // 2. Non-drawer Cmd+W, drawer hide button, and toggle leave shells intact.
+    {
+        let (_temp, mut cx, host, fake) = suspended_mission_test();
+        let core = fake.base.0.clone();
+        seed_local_mission_drawer_shells(host, &mut cx, &core, &["drawer-1", "drawer-2"], true);
+        host.update(&mut cx, |root, window, cx| {
+            root.open_mission("test-mission".into(), window, cx);
+        })
+        .unwrap();
+        let mut visual = gpui::VisualTestContext::from_window(host.into(), &cx);
+        visual.simulate_resize(gpui::size(px(1600.), px(900.)));
+
+        wait_local_mission(&mut visual, "mission with two drawer shells loaded", |v| {
+            host.read_with(v, |root, cx| {
+                let ws = root.mission_workspace.read(cx);
+                !ws.loading
+                    && ws.layout.drawer.open()
+                    && ws.layout.drawer.shells() == ["drawer-1", "drawer-2"]
+                    && ws.attached.contains_key("mission-agent")
+            })
+            .unwrap()
+        });
+
+        // Focus outside drawer (Feed and Session tab): Cmd+W leaves drawer open and shells alive.
+        for on_session_tab in [false, true] {
+            host.update(&mut visual, |root, window, cx| {
+                root.mission_workspace.update(cx, |ws, cx| {
+                    if on_session_tab {
+                        ws.select_mission_session("mission-agent", window, cx);
+                    } else {
+                        ws.select_mission_feed(window, cx);
+                    }
+                });
+            })
+            .unwrap();
+            visual.run_until_parked();
+            host.update(&mut visual, crate::surfaces::windowing::close_tab)
+                .unwrap();
+            visual.run_until_parked();
+            host.read_with(&visual, |root, cx| {
+                let ws = root.mission_workspace.read(cx);
+                assert!(ws.layout.drawer.open());
+                assert_eq!(ws.layout.drawer.shells(), ["drawer-1", "drawer-2"]);
+            })
+            .unwrap();
+        }
+
+        // Hide button and Opt+F12 toggle hide without closing shells, and reopen with both intact.
+        host.update(&mut visual, |root, window, cx| {
+            root.mission_workspace
+                .update(cx, |ws, cx| ws.hide_terminal_drawer(window, cx));
+        })
+        .unwrap();
+        visual.run_until_parked();
+        host.read_with(&visual, |root, cx| {
+            let ws = root.mission_workspace.read(cx);
+            assert!(!ws.layout.drawer.open());
+            assert_eq!(ws.layout.drawer.shells(), ["drawer-1", "drawer-2"]);
+            assert!(!ws.drawer_was_focused);
+        })
+        .unwrap();
+        visual.dispatch_action(crate::ToggleTerminalDrawer);
+        visual.run_until_parked();
+        host.read_with(&visual, |root, cx| {
+            let ws = root.mission_workspace.read(cx);
+            assert!(ws.layout.drawer.open());
+            assert_eq!(ws.layout.drawer.shells(), ["drawer-1", "drawer-2"]);
+        })
+        .unwrap();
+        let conn = core.db.get().unwrap();
+        assert!(runner_daemon::repo::session::get_row(&conn, "drawer-1")
+            .unwrap()
+            .is_some());
+        assert!(runner_daemon::repo::session::get_row(&conn, "drawer-2")
+            .unwrap()
+            .is_some());
+
+        host.update(&mut visual, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+}
+
+#[test]
+fn mission_card_runtime_line_formats_values_and_omits_unknown_and_shell() {
+    let member = |runtime: &str, model: Option<&str>, effort: Option<&str>| {
+        crate::surfaces::front_page::model::MissionMemberDisplay {
+            session: crate::surfaces::front_page::model::MissionMemberSession {
+                id: "s".into(),
+                status: SessionStatus::Running,
+                cwd: None,
+            },
+            handle: "coder".into(),
+            runtime: runtime.into(),
+            agent_model: model.map(str::to_owned),
+            agent_effort: effort.map(str::to_owned),
+            live_title: None,
+            agent_session_key: None,
+        }
+    };
+    assert_eq!(
+        rail::session_runtime_line(&member("codex", Some("gpt-6-astra"), Some("xhigh"))).as_deref(),
+        Some("Codex · gpt-6-astra · Extra high")
+    );
+    crate::i18n::testing::with_locale(crate::i18n::Locale::SimplifiedChinese, || {
+        assert_eq!(
+            rail::session_runtime_line(&member("codex", Some("gpt-6-astra"), Some("xhigh")))
+                .as_deref(),
+            Some("Codex · gpt-6-astra · 极高")
+        );
+    });
+    assert_eq!(
+        rail::session_runtime_line(&member("claude-code", Some("opus"), Some("high"))).as_deref(),
+        Some("Claude Code · opus · High")
+    );
+    assert_eq!(
+        rail::session_runtime_line(&member("pi", Some("deepseek-chat"), None)).as_deref(),
+        Some("pi · deepseek-chat")
+    );
+    assert_eq!(
+        rail::session_runtime_line(&member("codex", None, None)).as_deref(),
+        Some("Codex")
+    );
+    assert_eq!(
+        rail::session_runtime_line(&member("codex", None, Some("high"))).as_deref(),
+        Some("Codex · High")
+    );
+    assert_eq!(
+        rail::session_runtime_line(&member("codex", Some("  "), Some("default"))).as_deref(),
+        Some("Codex")
+    );
+    assert_eq!(
+        rail::session_runtime_line(&member("claude-code", Some("default"), Some("high")))
+            .as_deref(),
+        Some("Claude Code · High")
+    );
+    assert_eq!(
+        rail::session_runtime_line(&member("codex", Some("gpt-6-astra"), Some("DEFAULT")))
+            .as_deref(),
+        Some("Codex · gpt-6-astra")
+    );
+    assert_eq!(
+        rail::session_runtime_line(&member("codex", Some("gpt-6-astra"), Some(""))).as_deref(),
+        Some("Codex · gpt-6-astra")
+    );
+    assert_eq!(
+        rail::session_runtime_line(&member("future-agent", Some("v1"), Some("high"))).as_deref(),
+        Some("future-agent · v1 · High")
+    );
+    assert_eq!(
+        rail::session_runtime_line(&member("shell", Some("ignored"), Some("high"))),
+        None
+    );
+    assert_eq!(rail::session_runtime_line(&member("", None, None)), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn mission_rail_cards_show_runtime_line_omit_shell_and_fit_two_up() {
+    use crate::theme_snapshot::ThemeGuard;
+    use gpui::{TestAppContext, VisualTestContext};
+    let _theme = ThemeGuard::new();
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    store.update(&mut cx, |store, _| {
+        crate::app_store::seed_mixed_working_sessions(store)
+    });
+    let mission = store.read_with(&cx, |store, _| {
+        runner_daemon::ops::mission::mission_get(&store.test_core, "test-mission").unwrap()
+    });
+    let host = cx.add_window(|window, cx| {
+        window.set_rem_size(px(16.));
+        let workspace = cx.new(|cx| {
+            let mut workspace = MissionWorkspace::new(
+                "rail-runtime".into(),
+                WeakEntity::new_invalid(),
+                store,
+                window,
+                cx,
+            );
+            workspace.mission = Some(mission);
+            let wrapped_key = "01a119c9-4714-7091-8b75-81cec4ff360c";
+            workspace.sessions = [
+                (
+                    "coder",
+                    "claude-code",
+                    Some("opus"),
+                    Some("high"),
+                    Some("01kzmr6z"),
+                ),
+                ("qa", "pi", Some("deepseek-chat"), None, None),
+                ("bare", "codex", None, None, None),
+                ("shell", "shell", None, None, None),
+                (
+                    "reviewer",
+                    "codex",
+                    Some("a-very-long-model-name-that-must-truncate"),
+                    Some("xhigh"),
+                    Some(wrapped_key),
+                ),
+            ]
+            .into_iter()
+            .map(|(id, runtime, model, effort, key)| SessionRow {
+                session: runner_core::protocol::model::Session {
+                    id: id.into(),
+                    mission_id: Some("test-mission".into()),
+                    role_id: "test-shell-role".into(),
+                    slot_id: None,
+                    cwd: None,
+                    status: SessionStatus::Running,
+                    pid: None,
+                    started_at: None,
+                    stopped_at: None,
+                },
+                handle: id.into(),
+                role_handle: id.into(),
+                lead: false,
+                runtime: runtime.into(),
+                agent_model: model.map(str::to_owned),
+                agent_effort: effort.map(str::to_owned),
+                live_title: None,
+                agent_session_key: key.map(str::to_owned),
+            })
+            .collect();
+            workspace.sync_mission_copy_entities(cx);
+            workspace
+        });
+        MissionRailLayoutTest {
+            workspace,
+            width: None,
+        }
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    visual.simulate_resize(size(px(2400.), px(900.)));
+    for width in [app_settings::MISSION_RAIL_DEFAULT, 560., 680.] {
+        host.update(&mut visual, |host, _, cx| {
+            host.width = Some(width);
+            cx.notify();
+        })
+        .unwrap();
+        visual.run_until_parked();
+        let full_runtime = visual.debug_bounds("RAIL_FULL_RUNTIME").unwrap();
+        for id in ["coder", "qa", "bare", "reviewer"] {
+            let card = visual
+                .debug_bounds(format!("MISSION_CARD {id}").leak())
+                .unwrap();
+            let avatar = visual
+                .debug_bounds(format!("MISSION_CARD_AVATAR {id}").leak())
+                .unwrap();
+            let handle = visual
+                .debug_bounds(format!("MISSION_CARD_HANDLE {id}").leak())
+                .unwrap();
+            let status = visual
+                .debug_bounds(format!("MISSION_CARD_STATUS {id}").leak())
+                .unwrap();
+            let runtime = visual
+                .debug_bounds(format!("MISSION_CARD_RUNTIME {id}").leak())
+                .unwrap();
+            let mark = visual
+                .debug_bounds(format!("MISSION_CARD_RUNTIME_MARK {id}").leak())
+                .unwrap();
+            let text = visual
+                .debug_bounds(format!("MISSION_CARD_RUNTIME_TEXT {id}").leak())
+                .unwrap();
+            let key = visual
+                .debug_bounds(format!("MISSION_CARD_KEY {id}").leak())
+                .unwrap();
+            assert!(status.left() >= avatar.right(), "{id} at {width}");
+            assert!(status.top() >= handle.bottom(), "{id} at {width}");
+            assert!(runtime.top() >= status.bottom(), "{id} at {width}");
+            assert!(runtime.bottom() <= key.top(), "{id} at {width}");
+            assert!(runtime.right() <= card.right(), "{id} at {width}");
+            assert_eq!(mark.size, size(px(12.), px(12.)), "{id} at {width}");
+            assert_eq!(
+                text.size.height, full_runtime.size.height,
+                "{id} at {width}"
+            );
+            assert!(text.right() <= card.right(), "{id} at {width}");
+            if id == "reviewer" {
+                assert!(
+                    card.size.height > px(108.),
+                    "wrapped session_key card should grow beyond 108 px: {id} at {width}: {card:?}"
+                );
+            } else {
+                assert_eq!(
+                    card.size.height,
+                    px(108.),
+                    "single-line key card (populated or NULL) should match the spec's 108 px height: {id} at {width}: {card:?}"
+                );
+            }
+        }
+        for (id, expected_key) in [
+            ("coder", "01kzmr6z"),
+            ("reviewer", "01a119c9-4714-7091-8b75-81cec4ff360c"),
+        ] {
+            let card = visual
+                .debug_bounds(format!("MISSION_CARD {id}").leak())
+                .unwrap();
+            let key = visual
+                .debug_bounds(format!("MISSION_CARD_KEY {id}").leak())
+                .unwrap();
+            let copy = visual
+                .debug_bounds(format!("MISSION_CARD_KEY_COPY {id}").leak())
+                .unwrap();
+            assert_eq!(copy.size, size(px(20.), px(20.)), "{id} at {width}");
+            assert!(key.right() <= copy.left(), "{id} at {width}");
+            assert!(copy.right() <= card.right(), "{id} at {width}");
+            visual.simulate_click(copy.center(), gpui::Modifiers::default());
+            visual.run_until_parked();
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|item| item.text()),
+                Some(expected_key.into()),
+                "copy hit target failed for {id} at {width}"
+            );
+        }
+        let reviewer_text = visual
+            .debug_bounds("MISSION_CARD_RUNTIME_TEXT reviewer")
+            .unwrap();
+        assert!(
+            reviewer_text.size.width < full_runtime.size.width,
+            "reviewer long runtime line should truncate at {width}: {reviewer_text:?}"
+        );
+        assert!(visual.debug_bounds("MISSION_CARD shell").is_some());
+        assert!(visual.debug_bounds("MISSION_CARD_STATUS shell").is_none());
+        assert!(visual.debug_bounds("MISSION_CARD_RUNTIME shell").is_none());
+        assert!(visual
+            .debug_bounds("MISSION_CARD_RUNTIME_MARK shell")
+            .is_none());
+    }
+    host.update(&mut visual, |_, window, _| window.remove_window())
+        .unwrap();
 }

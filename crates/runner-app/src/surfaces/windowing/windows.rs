@@ -8,12 +8,24 @@ const MIN_WINDOW_HEIGHT: f32 = 400.;
 
 fn opening_window_minimum(settings: &AppSettings) -> gpui::Size<gpui::Pixels> {
     size(
-        px((settings.sidebar_width + 6. + MIN_SPLIT_PANE_WIDTH + 8.) * settings.app_zoom),
-        px(MIN_WINDOW_HEIGHT.max(8. + 40. + MIN_SPLIT_PANE_HEIGHT + 8.) * settings.app_zoom),
+        px((settings.sidebar_width
+            + runner_app::ui::work_card::ISLAND_GAP
+            + MIN_SPLIT_PANE_WIDTH
+            + runner_app::ui::work_card::ISLAND_MARGIN)
+            * settings.app_zoom),
+        px(MIN_WINDOW_HEIGHT.max(
+            runner_app::ui::work_card::ISLAND_TOP_MARGIN
+                + 40.
+                + MIN_SPLIT_PANE_HEIGHT
+                + runner_app::ui::work_card::ISLAND_MARGIN,
+        ) * settings.app_zoom),
     )
 }
 
 pub(crate) fn close_tab(this: &mut NativeRoot, window: &mut Window, cx: &mut Context<NativeRoot>) {
+    if this.route == AppRoute::Settings {
+        return;
+    }
     if this.launcher_page_visible() {
         this.close_launcher_page(window, cx);
         return;
@@ -40,7 +52,7 @@ pub(crate) fn close_tab(this: &mut NativeRoot, window: &mut Window, cx: &mut Con
         CloseTarget::MissionDrawer => {
             this.mission_workspace
                 .update(cx, |workspace, workspace_cx| {
-                    workspace.hide_terminal_drawer(window, workspace_cx)
+                    workspace.close_focused_terminal_drawer_shell(window, workspace_cx)
                 });
         }
         CloseTarget::Pane => {
@@ -403,6 +415,7 @@ mod open_tests {
     fn window_subscribes_before_its_first_reports_so_no_reconnect_is_lost() {
         let mut fixture = Fixture::with_runnerd_down();
         fixture.open_main();
+        fixture.cx.run_until_parked();
         // A reconnect before the last subscription reaches a later report;
         // one after it reaches the listener.
         let log = fixture.log.lock().unwrap().clone();
@@ -427,9 +440,9 @@ mod minimum_tests {
             app_zoom: 1.,
             ..Default::default()
         };
-        assert_eq!(opening_window_minimum(&settings), size(px(494.), px(400.)));
+        assert_eq!(opening_window_minimum(&settings), size(px(490.), px(400.)));
         settings.sidebar_width = 320.;
         settings.app_zoom = 1.5;
-        assert_eq!(opening_window_minimum(&settings), size(px(861.), px(600.)));
+        assert_eq!(opening_window_minimum(&settings), size(px(855.), px(600.)));
     }
 }

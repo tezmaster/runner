@@ -19,8 +19,7 @@ impl NativeRoot {
             .collect::<HashSet<_>>();
         self.render_regions
             .retain(|key, _| !key.starts_with("pane:") || region_keys.contains(key));
-        self.split_menus
-            .retain(|key, _| key.tab_id == tab_id && panes.contains(key.pane_id.as_str()));
+        self.panes.retain_split_menus_for_tab(tab_id, &panes);
         self.front_page_pane_bounds_mut()
             .retain(|key, _| key.tab_id == tab_id && panes.contains(key.pane_id.as_str()));
     }
@@ -37,6 +36,7 @@ impl NativeRoot {
     ) -> Entity<PopoverMenu> {
         let key = PaneKey::new(tab_id, pane_id);
         let menu = self
+            .panes
             .split_menus
             .entry(SplitMenuKey {
                 surface,
@@ -101,9 +101,7 @@ impl NativeRoot {
         let Some(layout) = self
             .front_page_layout()
             .filter(|layout| layout.id == tab_id)
-            .filter(|layout| {
-                maximized_leaf(&self.maximized_panes, layout).is_some_and(|leaf| leaf.id == pane_id)
-            })
+            .filter(|layout| self.panes.is_pane_maximized(layout, pane_id))
         else {
             return Some(measured);
         };
@@ -180,6 +178,7 @@ impl NativeRoot {
                         SplitOrientation::Column => ResizeAxis::Rows,
                     },
                     self.front_page_resizing_split() == Some(split.id.as_str()),
+                    runner_app::ui::work_card::ISLAND_GAP,
                     self.settings(cx).app_zoom,
                     None,
                     false,
@@ -220,8 +219,9 @@ impl NativeRoot {
         }
     }
 
-    /// The title's chat menu, or `None` when the client offers none of its
-    /// actions and the title is plain text.
+    /// The title's chat menu (S2 Title `▾` Info popover + actions for chat panes;
+    /// lightweight action menu for shell panes, or `None` when a shell pane has
+    /// no actions).
     pub(super) fn pane_title_menu(
         &mut self,
         entry: &SessionDisplay,
@@ -232,8 +232,8 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) -> Option<Entity<PopoverMenu>> {
         let session_id = &entry.session_id;
-        let secondary =
-            self.remote_client.is_local() && self.cached_chat_secondary_state(session_id).secondary;
+        let is_chat = entry.agent_runtime != "shell";
+        let secondary = self.cached_chat_secondary_state(session_id).secondary;
         let pinned = self.front_page_sidebar().read(cx).tab_pinned(tab_id, cx);
         let client = self.front_page_client(cx);
         let actions = pane_menu_actions(
@@ -242,11 +242,12 @@ impl NativeRoot {
             pinned.is_some(),
             |features| client.supports(features),
         );
-        if actions.is_empty() {
+        if actions.is_empty() && !is_chat {
             return None;
         }
         let menu = self
-            .pane_action_menus
+            .panes
+            .action_menus
             .entry(session_id.to_owned())
             .or_insert_with(|| {
                 let root = cx.entity();
@@ -266,7 +267,7 @@ impl NativeRoot {
                         }),
                         menu_cx,
                     )
-                    .min_width(px(196.))
+                    .min_width(px(if is_chat { 320. } else { 196. }))
                     .single_line_labels()
                     .on_trigger_press({
                         let root = root.clone();
@@ -294,11 +295,7 @@ impl NativeRoot {
         } else {
             HeaderForkState::Enabled
         };
-        let pending = self
-            .fork_confirm
-            .as_ref()
-            .is_some_and(|confirm| confirm.pending && confirm.session_id == *session_id)
-            || super::super::chat::fork_in_progress(&self.forking_sessions, session_id);
+        let pending = self.chat_lifecycle.is_fork_pending(session_id);
         let items = pane_menu_items(
             &actions,
             pinned.unwrap_or(false),
@@ -309,7 +306,22 @@ impl NativeRoot {
                 HeaderForkState::Enabled | HeaderForkState::Hidden => None,
             },
         );
+        let header_renderer = is_chat.then(|| {
+            let root = cx.weak_entity();
+            let menu_weak = menu.downgrade();
+            let sid = session_id.to_owned();
+            Rc::new(move |_: &mut Window, cx: &mut App| {
+                let menu_weak = menu_weak.clone();
+                let sid = sid.clone();
+                root.update(cx, |this, cx| {
+                    this.render_pane_info_card_for_session(&sid, menu_weak, cx)
+                })
+                .unwrap_or_else(|_| div().into_any_element())
+            }) as runner_app::ui::menu::HeaderRenderer
+        });
         menu.update(cx, |menu, menu_cx| {
+            menu.set_min_width(px(if is_chat { 320. } else { 196. }), menu_cx);
+            menu.set_header_renderer(header_renderer, menu_cx);
             menu.set_items(items, menu_cx);
             menu.set_trigger_label(
                 runner_app::ui::MenuTriggerLabel { text: label, color },
@@ -336,8 +348,7 @@ impl NativeRoot {
         else {
             return;
         };
-        let secondary =
-            self.remote_client.is_local() && self.cached_chat_secondary_state(session_id).secondary;
+        let secondary = self.cached_chat_secondary_state(session_id).secondary;
         let pinned = self.front_page_sidebar().read(cx).tab_pinned(&tab_id, cx);
         let client = self.front_page_client(cx);
         let actions = pane_menu_actions(
@@ -358,6 +369,22 @@ impl NativeRoot {
                         sidebar.toggle_tab_pin(tab_id, pinned, window, sidebar_cx)
                     });
                 });
+            }
+            Some(PaneMenuAction::Archive) => {
+                if self.tab_close_guarded() {
+                    return;
+                }
+                let Some(pane_id) = self.front_page_layout().and_then(|layout| {
+                    layout
+                        .root
+                        .leaves()
+                        .into_iter()
+                        .find(|leaf| leaf.session_id.as_deref() == Some(session_id))
+                        .map(|leaf| leaf.id.clone())
+                }) else {
+                    return;
+                };
+                self.request_close_chat_pane(&pane_id, session_id, window, cx);
             }
             None => {}
         }
@@ -381,6 +408,7 @@ impl NativeRoot {
         }) else {
             return;
         };
+        self.side_panel.maximized = false;
         self.focus_terminal(&pane_id, session_id, window, cx);
     }
 
@@ -390,6 +418,9 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.cached_chat_secondary_state(session_id).secondary {
+            return;
+        }
         let Some(entry) = self.front_page_session(session_id, cx) else {
             return;
         };

@@ -1,11 +1,72 @@
 use crate::*;
 
 #[cfg(target_os = "macos")]
+fn bundle_provides_app_icon(
+    bundle_path: &std::path::Path,
+    resource_dir: Option<&std::path::Path>,
+    icon_file: Option<&str>,
+    icon_name: Option<&str>,
+) -> bool {
+    if !bundle_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("app"))
+    {
+        return false;
+    }
+    let Some(resources) = resource_dir else {
+        return false;
+    };
+    if icon_name
+        .map(str::trim)
+        .is_some_and(|name| !name.is_empty())
+        && resources.join("Assets.car").is_file()
+    {
+        return true;
+    }
+    let Some(file) = icon_file.map(str::trim).filter(|file| !file.is_empty()) else {
+        return false;
+    };
+    if resources.join(file).is_file() {
+        return true;
+    }
+    std::path::Path::new(file).extension().is_none()
+        && resources.join(format!("{file}.icns")).is_file()
+}
+
+/// Sets the Dock and About icon for unbundled dev binaries and iconless test
+/// wrappers. Bundled apps leave the icon to AppKit/IconServices: calling
+/// `setApplicationIconImage` with a raw PNG overrides `Runner.icns` and
+/// bypasses macOS Tahoe's Liquid Glass framing, making the running Dock tile
+/// look smaller and rimless.
+#[cfg(target_os = "macos")]
 #[cfg(not(test))]
 pub(crate) fn install_app_icon() {
     use objc2::{AnyThread, MainThreadMarker};
     use objc2_app_kit::{NSApplication, NSImage};
-    use objc2_foundation::NSData;
+    use objc2_foundation::{ns_string, NSBundle, NSData, NSString};
+
+    let bundle = NSBundle::mainBundle();
+    let bundle_path = PathBuf::from(bundle.bundlePath().to_string());
+    let resource_dir = bundle
+        .resourcePath()
+        .map(|path| PathBuf::from(path.to_string()));
+    let info_string = |key: &NSString| {
+        bundle
+            .objectForInfoDictionaryKey(key)
+            .and_then(|value| value.downcast::<NSString>().ok())
+            .map(|value| value.to_string())
+    };
+    let icon_file = info_string(ns_string!("CFBundleIconFile"));
+    let icon_name = info_string(ns_string!("CFBundleIconName"));
+    if bundle_provides_app_icon(
+        &bundle_path,
+        resource_dir.as_deref(),
+        icon_file.as_deref(),
+        icon_name.as_deref(),
+    ) {
+        return;
+    }
 
     let main_thread = MainThreadMarker::new().expect("Runner must start on the main thread");
     let data = NSData::with_bytes(include_bytes!("../../../assets/icon.png"));
@@ -13,6 +74,87 @@ pub(crate) fn install_app_icon() {
         .expect("bundled Runner app icon must be valid");
     unsafe {
         NSApplication::sharedApplication(main_thread).setApplicationIconImage(Some(&image));
+    }
+}
+
+/// Sparkle replaces the bundle in place, but Finder, Launchpad and the Dock keep
+/// the previous version's icon cached until LaunchServices re-reads the bundle.
+#[cfg(target_os = "macos")]
+#[cfg(not(test))]
+pub(crate) fn refresh_cached_app_icon() {
+    use core_foundation::base::TCFType;
+    use core_foundation::url::{CFURLRef, CFURL};
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::{NSBundle, NSString};
+
+    #[link(name = "CoreServices", kind = "framework")]
+    unsafe extern "C" {
+        fn LSRegisterURL(url: CFURLRef, update: u8) -> i32;
+    }
+
+    let path = NSBundle::mainBundle().bundlePath().to_string();
+    // A development binary is not a bundle, and a translocated copy runs from
+    // a temporary path that should not be registered.
+    if !path.ends_with(".app") || path.contains("/AppTranslocation/") {
+        return;
+    }
+    std::thread::spawn(move || {
+        objc2::rc::autoreleasepool(|_| {
+            let Some(url) = CFURL::from_path(&path, true) else {
+                return;
+            };
+            unsafe { LSRegisterURL(url.as_concrete_TypeRef(), 1) };
+            NSWorkspace::sharedWorkspace().noteFileSystemChanged_(&NSString::from_str(&path));
+        });
+    });
+}
+
+/// An in-app update of a tarball install replaces `lib/runner/icon.png` behind
+/// the desktop icon's symlink, which icon caches do not notice on their own.
+/// Once per update, bumping the theme directory's mtime makes GTK rescan it,
+/// and KDE, whose loader keeps returning cached pixmaps, reloads on its
+/// session-bus `iconChanged` signal.
+#[cfg(target_os = "linux")]
+#[cfg(not(test))]
+pub(crate) fn refresh_cached_app_icon() {
+    use std::fs;
+    use std::path::Path;
+    use std::process::{Command, Stdio};
+
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(package) = exe.parent() else {
+        return;
+    };
+    let Some(prefix) = package.parent().and_then(Path::parent) else {
+        return;
+    };
+    let theme = prefix.join("share/icons/hicolor");
+    let modified = |path: &Path| fs::metadata(path).and_then(|meta| meta.modified()).ok();
+    if fs::symlink_metadata(theme.join("256x256/apps/runner.png"))
+        .is_ok_and(|meta| meta.file_type().is_symlink())
+        && let (Some(icon), Some(theme_modified)) =
+            (modified(&package.join("icon.png")), modified(&theme))
+        && icon > theme_modified
+        && fs::File::open(&theme)
+            .and_then(|dir| dir.set_modified(std::time::SystemTime::now()))
+            .is_ok()
+    {
+        std::thread::spawn(|| {
+            let _ = Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--type=signal",
+                    "/KIconLoader",
+                    "org.kde.KIconLoader.iconChanged",
+                    "int32:0",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        });
     }
 }
 
@@ -46,6 +188,9 @@ pub(crate) fn run() -> Result<()> {
     #[cfg(target_os = "macos")]
     let application = application.with_quit_mode(QuitMode::Explicit);
     application.on_reopen(handle_reopen);
+    let stall_watchdog: Arc<std::sync::Mutex<Option<stall_watchdog::StallWatchdogGuard>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let startup_watchdog = Arc::clone(&stall_watchdog);
     application.run(move |cx: &mut App| {
         cx.set_app_identity(
             &runner_core::app_paths::app_identifier(cfg!(debug_assertions)),
@@ -66,6 +211,8 @@ pub(crate) fn run() -> Result<()> {
 
         #[cfg(target_os = "macos")]
         install_app_icon();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        refresh_cached_app_icon();
 
         // Installed here, rather than in `boot_core`, so AppKit
         // registration happens on GPUI's process main thread.
@@ -138,6 +285,9 @@ pub(crate) fn run() -> Result<()> {
         updater.read(cx).start();
         cx.set_global(WindowLayoutCheckpoint::default());
         cx.set_global(runner_app::lifecycle::QuitState::default());
+        *startup_watchdog.lock().unwrap() = Some(
+            stall_watchdog::StallWatchdogGuard::start_for_app(cx.foreground_executor().clone()),
+        );
 
         // App::shutdown clears its windows before polling the returned future, so the
         // checkpoint must run in this callback body rather than inside the future.
@@ -146,12 +296,16 @@ pub(crate) fn run() -> Result<()> {
             stop_connection.shutdown()
         })));
         let quit_connection = connection.clone();
+        let quit_watchdog = Arc::clone(&startup_watchdog);
         #[cfg(windows)]
         let quit_relaunches = relaunches.clone();
         cx.on_app_quit(move |cx| {
+            if let Some(mut guard) = quit_watchdog.lock().unwrap().take() {
+                guard.stop();
+            }
             #[cfg(windows)]
             quit_relaunches.close();
-            notifications::dismiss_all(cx);
+            let dismissals = notifications::dismiss_all(cx);
             save_window_settings(cx);
             checkpoint_window_layout_on_quit(cx);
             let stop = cx
@@ -164,7 +318,7 @@ pub(crate) fn run() -> Result<()> {
             } else {
                 quit_connection.disconnect();
             }
-            std::future::ready(())
+            dismissals
         })
         .detach();
 
@@ -372,6 +526,9 @@ pub(crate) fn run() -> Result<()> {
         })
         .detach();
     });
+    if let Some(mut guard) = stall_watchdog.lock().unwrap().take() {
+        guard.stop();
+    }
 
     Ok(())
 }
@@ -504,4 +661,85 @@ pub(crate) fn show_startup_error(message: &str) {
         &[("message", message.to_string())],
     ));
     unsafe { MessageBoxW(None, &text, &HSTRING::from("Runner"), MB_OK | MB_ICONERROR) };
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use std::fs;
+
+    use super::bundle_provides_app_icon;
+
+    #[test]
+    fn bundled_app_with_icns_skips_runtime_icon_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Runner.app");
+        let resources = app.join("Contents/Resources");
+        fs::create_dir_all(&resources).unwrap();
+        fs::write(resources.join("Runner.icns"), b"icns").unwrap();
+
+        assert!(bundle_provides_app_icon(
+            &app,
+            Some(&resources),
+            Some("Runner.icns"),
+            None,
+        ));
+        assert!(bundle_provides_app_icon(
+            &app,
+            Some(&resources),
+            Some("Runner"),
+            None,
+        ));
+    }
+
+    #[test]
+    fn bundled_app_with_asset_catalog_icon_skips_runtime_icon_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("Runner.app");
+        let resources = app.join("Contents/Resources");
+        fs::create_dir_all(&resources).unwrap();
+        fs::write(resources.join("Assets.car"), b"car").unwrap();
+
+        assert!(bundle_provides_app_icon(
+            &app,
+            Some(&resources),
+            None,
+            Some("Runner"),
+        ));
+    }
+
+    #[test]
+    fn unbundled_or_iconless_app_keeps_runtime_icon_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let unbundled = dir.path().join("target/debug");
+        fs::create_dir_all(&unbundled).unwrap();
+        fs::write(unbundled.join("Runner.icns"), b"icns").unwrap();
+        assert!(!bundle_provides_app_icon(
+            &unbundled,
+            Some(&unbundled),
+            Some("Runner.icns"),
+            None,
+        ));
+
+        let wrapper = dir.path().join("Runner Screenshot Dev.app");
+        let resources = wrapper.join("Contents/Resources");
+        fs::create_dir_all(&resources).unwrap();
+        assert!(!bundle_provides_app_icon(
+            &wrapper,
+            Some(&resources),
+            None,
+            None,
+        ));
+        assert!(!bundle_provides_app_icon(
+            &wrapper,
+            Some(&resources),
+            Some("Runner.icns"),
+            None,
+        ));
+        assert!(!bundle_provides_app_icon(
+            &wrapper,
+            Some(&resources),
+            None,
+            Some("Runner"),
+        ));
+    }
 }

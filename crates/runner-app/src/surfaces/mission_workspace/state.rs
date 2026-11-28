@@ -4,7 +4,7 @@ use std::rc::Rc;
 use futures::StreamExt as _;
 use gpui::prelude::*;
 use gpui::{px, App, Entity, WeakEntity, Window};
-use runner_app::ui::{CopyValueButton, IconButtonSize, PopoverMenu, TextField};
+use runner_app::ui::{CopyValueButton, PopoverMenu, TextField};
 use runner_core::protocol::model::{Event, EventKind, SessionStatus};
 use runner_core::protocol::window::Subject;
 
@@ -32,15 +32,25 @@ impl MissionWorkspace {
     ) -> Self {
         let settings = &app_store.read(cx).settings;
         let sidebar_collapsed = settings.sidebar_collapsed;
-        let rail_visibility = SidebarVisibilityTransition::new(settings.mission_rail_shown());
+        let rail_visibility = SidebarVisibilityTransition::new(settings.show_side_panel);
         let root_focus = cx.focus_handle();
         let drawer_focus = cx.focus_handle();
         let drawer_focus_subscriptions = vec![
-            cx.on_focus_in(&drawer_focus, window, |_, window, cx| {
+            cx.on_focus_in(&drawer_focus, window, |this, window, cx| {
+                this.drawer_was_focused = true;
                 cx.defer_in(window, |_, _, cx| cx.notify())
             }),
-            cx.on_focus_out(&drawer_focus, window, |_, _, window, cx| {
+            cx.on_focus_out(&drawer_focus, window, |this, _, window, cx| {
+                if this.root_focus.contains_focused(window, cx) && !this.drawer_focused(window, cx)
+                {
+                    this.drawer_was_focused = false;
+                }
                 cx.defer_in(window, |_, _, cx| cx.notify())
+            }),
+            cx.on_focus_in(&root_focus, window, |this, window, cx| {
+                if !this.drawer_focused(window, cx) {
+                    this.drawer_was_focused = false;
+                }
             }),
         ];
         let workspace = cx.entity();
@@ -57,10 +67,8 @@ impl MissionWorkspace {
                 }),
                 menu_cx,
             )
-            .min_width(px(160.))
-            .trigger_size(IconButtonSize::Md)
-            .trigger_icon("more-horizontal.svg")
-            .trigger_tooltip(crate::i18n::message("ui.mission_actions"))
+            .min_width(px(336.))
+            .single_line_labels()
         });
         let mission_id_copy = cx.new(|copy_cx| {
             CopyValueButton::new(
@@ -75,6 +83,13 @@ impl MissionWorkspace {
             let owner = cx.entity_id();
             cx.new(|_| Scrollbar::app(handle, owner))
         };
+        let mission_worktree_copy = cx.new(|copy_cx| {
+            CopyValueButton::new(
+                copy_cx.focus_handle(),
+                None,
+                crate::i18n::message("info.copy_worktree_path"),
+            )
+        });
         let feed_scrollbar_metrics = Rc::new(Cell::new(ScrollbarMetrics::default()));
         let read_metrics = feed_scrollbar_metrics.clone();
         let scroll_root = workspace.downgrade();
@@ -205,7 +220,12 @@ impl MissionWorkspace {
             mission_node_id: None,
             layout: MissionLayout::default(),
             drawer_focus,
+            drawer_was_focused: false,
             _drawer_focus_subscriptions: drawer_focus_subscriptions,
+            drawer_close_focus_token: 0,
+            drawer_close_focus_subscription: None,
+            #[cfg(test)]
+            drawer_close_gates: std::collections::VecDeque::new(),
             drawer_resizing: false,
             closing_drawer_shells: HashSet::new(),
             drawer_exit_codes: HashMap::new(),
@@ -249,6 +269,7 @@ impl MissionWorkspace {
             feed_empty_panel_min_height: std::cell::Cell::new(px(0.)),
             feed_was_near_bottom: true,
             feed_has_new_messages: false,
+            remote_feed_history_loaded: false,
             roster: Vec::new(),
             composer: ComposerState::default(),
             composer_input,
@@ -259,6 +280,7 @@ impl MissionWorkspace {
             loading_overlay_visible: false,
             error: None,
             warning: None,
+            restore_fallback: None,
             active_tab: MissionTab::Feed,
             open_tabs: Vec::new(),
             last_measured_terminal_size: None,
@@ -278,9 +300,17 @@ impl MissionWorkspace {
             secondary: false,
             duplicate_dismissed: false,
             primary_label: None,
-            rail_surfaces: crate::surfaces::side_panel::PanelSurfaces::new(Default::default(), cx),
+            rail_surfaces: crate::surfaces::side_panel::PanelSurfaces::new(Default::default()),
             rail_open: None,
-            rail_switched: false,
+            rail_maximized: false,
+            rail_focus: cx.focus_handle(),
+            rail_switched: true,
+            rail_resizing: false,
+            rail_width_anim: SidebarVisibilityTransition::at(
+                app_store.read(cx).settings.mission_rail_width,
+            ),
+            rail_width_mode: None,
+            rail_sheet_anim: SidebarVisibilityTransition::new(false),
             rails_by_mission: HashMap::new(),
             rail_files: Default::default(),
             action_menu,
@@ -288,7 +318,11 @@ impl MissionWorkspace {
             menu_pinned: false,
             rename_modal: None,
             mission_id_copy,
+            mission_worktree_copy,
             session_key_copies: HashMap::new(),
+            mark_viewed_in_flight: false,
+            pending_mark_viewed_session: None,
+            mark_viewed_task: None,
             _store_subscription: cx.observe_in(&app_store, window, |this, _, window, cx| {
                 this.handle_app_store_update(cx);
                 this.schedule_mission_grid_hint(window, cx);
@@ -305,8 +339,9 @@ impl MissionWorkspace {
                 self.rails_by_mission.insert(
                     previous.clone(),
                     crate::surfaces::side_panel::SavedPanel {
-                        surfaces: self.rail_surfaces.open.clone(),
+                        selection: self.rail_surfaces.selection,
                         open: self.rail_open,
+                        maximized: self.rail_maximized,
                     },
                 );
             }
@@ -314,16 +349,22 @@ impl MissionWorkspace {
                 .rails_by_mission
                 .remove(&mission_id)
                 .unwrap_or_default();
-            self.rail_surfaces.reset(saved.surfaces);
+            self.rail_surfaces.restore(saved.selection);
             self.rail_open = saved.open;
+            self.rail_maximized = saved.maximized;
             self.rail_switched = true;
         } else {
             self.rail_surfaces.reset(Default::default());
+            self.rail_open = None;
+            self.rail_maximized = false;
         }
         self.mission_id = Some(mission_id);
+        self.pending_mark_viewed_session = None;
         self.attached.clear();
         self.mission_node_id = None;
         self.layout = MissionLayout::default();
+        self.drawer_close_focus_token = self.drawer_close_focus_token.wrapping_add(1);
+        self.drawer_close_focus_subscription = None;
         self.drawer_resizing = false;
         self.closing_drawer_shells.clear();
         self.drawer_exit_codes.clear();
@@ -351,6 +392,7 @@ impl MissionWorkspace {
         self.feed_empty_panel_min_height.set(px(0.));
         self.feed_was_near_bottom = true;
         self.feed_has_new_messages = false;
+        self.remote_feed_history_loaded = false;
         self.roster.clear();
         self.composer = ComposerState::default();
         self.composer_posting = false;
@@ -359,6 +401,7 @@ impl MissionWorkspace {
         self.loading_overlay_visible = false;
         self.error = None;
         self.warning = None;
+        self.restore_fallback = None;
         self.active_tab = MissionTab::Feed;
         self.open_tabs.clear();
         self.last_measured_terminal_size = None;
@@ -383,10 +426,17 @@ impl MissionWorkspace {
 
     pub(crate) fn release_window(&mut self, cx: &mut Context<Self>) {
         self.active = false;
+        self.drawer_was_focused = false;
+        self.drawer_close_focus_token = self.drawer_close_focus_token.wrapping_add(1);
+        self.drawer_close_focus_subscription = None;
+        self.mark_viewed_in_flight = false;
+        self.pending_mark_viewed_session = None;
+        self.mark_viewed_task = None;
         self.rail_files.release(cx);
         if self.presentation.release_feed() {
             self.generation += 1;
         }
+        self.remote_feed_history_loaded = false;
         self.feed_list.scrollbar_drag_ended();
         self.attached.clear();
         self.feed_selection = None;
@@ -533,7 +583,7 @@ impl MissionWorkspace {
         }
     }
 
-    fn feed_row_key(&self, index: usize) -> Option<(&str, usize)> {
+    pub(super) fn feed_row_key(&self, index: usize) -> Option<(&str, usize)> {
         match *self.feed_rows.get(index)? {
             FeedRow::Block(group) => Some((self.feed_blocks[group].id(), 0)),
             FeedRow::Message { group, event, part } => match &self.feed_blocks[group] {
@@ -837,9 +887,13 @@ impl MissionWorkspace {
         if revisions.settings != previous.settings || revisions.locale != previous.locale {
             self.presentation.refresh_settings(&self.app_store, cx);
             let settings = self.settings(cx).clone();
-            self.rail_surfaces.open.close_off(&settings, true);
+            if !settings.show_side_panel {
+                self.rail_maximized = false;
+            }
             for panel in self.rails_by_mission.values_mut() {
-                panel.surfaces.close_off(&settings, true);
+                if !settings.show_side_panel {
+                    panel.maximized = false;
+                }
             }
             let count = self.feed_list.item_count();
             self.feed_empty_panel_min_height.set(px(0.));
@@ -847,6 +901,13 @@ impl MissionWorkspace {
             self.feed_list
                 .clone()
                 .with_uniform_item_height(px(FEED_ROW_HEIGHT_HINT * self.settings(cx).app_zoom));
+        }
+        if reactions.sync_error && self.app_store.read(cx).daemon_disconnected {
+            self.rail_maximized = false;
+            for panel in self.rails_by_mission.values_mut() {
+                panel.maximized = false;
+            }
+            cx.notify();
         }
         if reactions.apply_terminal_settings {
             self.apply_terminal_settings(cx);
@@ -865,6 +926,7 @@ impl MissionWorkspace {
             .is_some_and(|mission| self.mission_pinned(&mission, cx) != self.menu_pinned);
         if revisions.locale != previous.locale
             || revisions.settings != previous.settings
+            || revisions.worktrees != previous.worktrees
             || (reactions.terminal_wake && self.is_active(cx))
             || pin_moved
         {

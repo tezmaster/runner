@@ -94,12 +94,11 @@ pub(crate) struct SidebarVisibilityTransition {
     pub(crate) started_at: Option<Instant>,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct ChatTransition {
-    pub(crate) kind: surfaces::chat_lifecycle::TransitionKind,
-    pub(crate) started_at: Instant,
-    pub(crate) baseline_seq: u64,
-    pub(crate) generation: u64,
+#[derive(Clone, Debug)]
+pub(crate) struct ChatRestoreFallback {
+    pub(crate) pane_id: String,
+    pub(crate) session_id: String,
+    pub(crate) prompt: crate::surfaces::worktree_restore::RestoreFallbackPrompt,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -130,80 +129,6 @@ pub(crate) fn close_target(
     }
 }
 
-pub(crate) struct PaneRename {
-    pub(crate) session_id: String,
-    pub(crate) original: String,
-    pub(crate) input: Entity<runner_app::ui::TextField>,
-}
-
-pub(crate) enum TerminalCloseTarget {
-    ArchiveChatPane {
-        session_id: String,
-        close: PendingPaneClose,
-    },
-    ArchiveAll {
-        session_ids: Vec<String>,
-        source: ArchiveAllSource,
-        confirmation_body: crate::i18n::Text,
-    },
-}
-
-pub(crate) struct TerminalCloseConfirm {
-    pub(crate) target: TerminalCloseTarget,
-    pub(crate) focus: FocusHandle,
-    pub(crate) previous_focus: Option<FocusHandle>,
-}
-
-impl TerminalCloseConfirm {
-    pub(crate) fn open(
-        pending: &mut Option<Self>,
-        target: TerminalCloseTarget,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        if pending.is_some() {
-            return;
-        }
-        let previous_focus = window.focused(cx);
-        let focus = cx.focus_handle();
-        focus.focus(window, cx);
-        *pending = Some(Self {
-            target,
-            focus,
-            previous_focus,
-        });
-    }
-
-    pub(crate) fn restore_focus(&self, window: &mut Window, cx: &mut App) {
-        if let Some(previous_focus) = &self.previous_focus {
-            previous_focus.focus(window, cx);
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PendingPaneClose {
-    pub(crate) tab_id: String,
-    pub(crate) pane_id: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct PendingTabClose {
-    pub(crate) tab_id: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) struct ForkConfirm {
-    pub(crate) session_id: String,
-    pub(crate) pending: bool,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum ArchiveAllSource {
-    Chat,
-    Sidebar,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum RuntimeLocation {
     Chat(String),
@@ -224,7 +149,10 @@ impl Render for ChatPanelResizeDrag {
 
 impl SidebarVisibilityTransition {
     pub(crate) fn new(visible: bool) -> Self {
-        let value = if visible { 1. } else { 0. };
+        Self::at(if visible { 1. } else { 0. })
+    }
+
+    pub(crate) fn at(value: f32) -> Self {
         Self {
             start: value,
             target: value,
@@ -282,48 +210,38 @@ pub(crate) struct NativeRoot {
     pub(crate) chat_focus: FocusHandle,
     pub(crate) drawer_focus: FocusHandle,
     pub(crate) sidebar: Entity<Sidebar>,
-    pub(crate) launchers:
-        HashMap<String, Entity<crate::surfaces::start_chat::launcher::ChatLauncher>>,
+    pub(crate) launchers: surfaces::start_chat::launcher::LauncherState,
     pub(crate) start_chat_modal: Option<StartChatModal>,
+    pub(crate) template_import_modal: Option<surfaces::template_import::TemplateImportModal>,
+    pub(crate) template_import_generation: u64,
+    #[cfg(test)]
+    pub(crate) template_import_in_flight: usize,
     pub(crate) project_modal: Option<ProjectModal>,
     pub(crate) project_delete_confirm: Option<String>,
     pub(crate) project_delete_busy: bool,
-    pub(crate) stopping_sessions: HashSet<String>,
-    pub(crate) chat_transitions: HashMap<String, ChatTransition>,
-    pub(crate) next_chat_transition_generation: u64,
-    pub(crate) session_exit_codes: HashMap<String, Option<i32>>,
+    pub(crate) chat_lifecycle: surfaces::chat::ChatLifecycleState,
     pub(crate) chat_error: Option<crate::i18n::Text>,
+    pub(crate) chat_restore_fallback: Option<ChatRestoreFallback>,
     pub(crate) daemon_retrying: bool,
     pub(crate) chat_warning: Option<String>,
     pub(crate) active_chat_detail: Option<DirectSessionEntry>,
     pub(crate) archived_chat_detail: Option<DirectSessionEntry>,
     pub(crate) session_key_copy: Entity<CopyValueButton>,
     pub(crate) archived_session_key_copy: Entity<CopyValueButton>,
-    pub(crate) pane_action_menus: HashMap<String, Entity<PopoverMenu>>,
-    pub(crate) split_menus: HashMap<SplitMenuKey, Entity<PopoverMenu>>,
-    pub(crate) pane_bounds: HashMap<PaneKey, Size<Pixels>>,
-    /// Tab id → the pane maximized in it; view state only, never persisted.
-    pub(crate) maximized_panes: HashMap<String, String>,
-    pub(crate) pane_drop: Option<(PaneKey, DropSide)>,
-    pub(crate) pane_rename: Option<PaneRename>,
-    pub(crate) _pane_rename_focus_subscription: Option<Subscription>,
-    pub(crate) _pane_close_focus_subscription: Option<Subscription>,
-    pub(crate) terminal_close_confirm: Option<TerminalCloseConfirm>,
-    pub(crate) pending_pane_closes: HashMap<String, PendingPaneClose>,
-    pub(crate) pending_tab_close: Option<PendingTabClose>,
+    pub(crate) archived_title_menu: Option<(String, Entity<PopoverMenu>)>,
+    pub(crate) panes: surfaces::panes::PaneState,
+    #[cfg(test)]
+    pub(crate) archive_check_gates:
+        std::collections::VecDeque<crate::test_support::StagedReplyGate>,
     pub(crate) tab_landed_at: Option<Instant>,
     pub(crate) update_popover: surfaces::update_ui::UpdatePopoverState,
     pub(crate) quit_dialog: Option<Entity<surfaces::quit_dialog::QuitDialog>>,
     pub(crate) agent_tasks: surfaces::background_tasks::BackgroundTasks,
     pub(crate) agent_update: Option<Entity<surfaces::agent_update::AgentUpdateDialog>>,
-    pub(crate) fork_confirm: Option<ForkConfirm>,
-    pub(crate) forking_sessions: HashMap<String, String>,
+    pub(crate) setup: surfaces::start_chat::setup::SetupState,
     pub(crate) last_focused_role_id: Option<String>,
-    pub(crate) split_sizes_dirty: bool,
     pub(crate) drawer_resizing: bool,
     pub(crate) sidebar_resizing: bool,
-    pub(crate) chat_panel_resizing: bool,
-    pub(crate) resizing_split: Option<String>,
     pub(crate) chat_secondaries: HashMap<String, String>,
     pub(crate) dismissed_duplicate_chats: HashSet<String>,
     pub(crate) error: Option<crate::i18n::Text>,
@@ -338,27 +256,17 @@ pub(crate) struct NativeRoot {
     pub(crate) usage_anchor: Option<Bounds<Pixels>>,
     pub(crate) usage_installed: Vec<runner_core::protocol::model::Runtime>,
     pub(crate) usage_checked: Option<Vec<runner_core::Runtime>>,
+    pub(crate) settings_return_remote_drawer_shell: Option<String>,
+    pub(crate) usage: surfaces::app_shell::UsageState,
     /// Enabled agents with an update dot the sidebar Settings gear.
     pub(crate) agent_updates: Vec<runner_core::protocol::model::Runtime>,
     pub(crate) runtime_navigation_history: Vec<RuntimeLocation>,
     pub(crate) runtime_navigation_index: Option<usize>,
     pub(crate) sidebar_collapsed: bool,
     pub(crate) sidebar_visibility: SidebarVisibilityTransition,
-    pub(crate) chat_panel_visibility: SidebarVisibilityTransition,
-    pub(crate) chat_panel_prompt_session: Option<String>,
-    pub(crate) chat_panel_prompt_expanded: bool,
-    pub(crate) chat_surfaces: crate::surfaces::side_panel::PanelSurfaces,
-    pub(crate) chat_panel_tab: Option<String>,
-    pub(crate) chat_panel_open: Option<bool>,
-    pub(crate) chat_panels_by_tab: HashMap<String, crate::surfaces::side_panel::SavedPanel>,
-    pub(crate) chat_files: crate::surfaces::files::FilesPanel,
-    pub(crate) panel_chat_by_tab: HashMap<String, String>,
+    pub(crate) side_panel: surfaces::side_panel::SidePanelState,
     pub(crate) command_palette: Entity<CommandPaletteState>,
-    pub(crate) sidebar_preview_open: bool,
-    pub(crate) sidebar_preview_peeking: bool,
-    pub(crate) sidebar_preview_trigger_hovered: bool,
-    pub(crate) sidebar_preview_dwell: u64,
-    pub(crate) sidebar_preview_dwell_generation: u64,
+    pub(crate) sidebar_preview: surfaces::app_shell::SidebarPreviewState,
     pub(crate) titlebar_drag_armed: bool,
     pub(crate) window_state: window_state::WindowState,
     pub(crate) window_state_save_generation: u64,
@@ -368,10 +276,12 @@ pub(crate) struct NativeRoot {
     pub(crate) mission_workspace: Entity<MissionWorkspace>,
     pub(crate) _appearance_subscription: Option<Subscription>,
     pub(crate) _activation_subscription: Option<Subscription>,
+    pub(crate) _visibility_subscription: Option<Subscription>,
     pub(crate) _bounds_subscription: Option<Subscription>,
     pub(crate) _project_cwd_subscription: Option<Subscription>,
     pub(crate) _updater_subscription: Subscription,
     pub(crate) _store_subscription: Subscription,
+    pub(crate) _focus_map_tasks: Option<[gpui::Task<()>; 2]>,
     pub(crate) _event_tasks: [gpui::Task<()>; 4],
 }
 
@@ -442,15 +352,13 @@ impl NativeRoot {
     ) {
         let had_active = self.tabs.active().is_some();
         let closed = self
-            .pending_tab_close
-            .take_if(|close| !rows.iter().any(|row| row.id == close.tab_id));
+            .panes
+            .take_pending_tab_close_if(|close| !rows.iter().any(|row| row.id == close.tab_id));
         let landing =
             closed.is_some_and(|close| self.tabs.active_tab_id() == Some(close.tab_id.as_str()));
         self.tabs.replace_rows(rows);
-        self.chat_panels_by_tab
-            .retain(|id, _| rows.iter().any(|row| &row.id == id));
-        self.panel_chat_by_tab
-            .retain(|id, _| rows.iter().any(|row| &row.id == id));
+        self.side_panel
+            .retain_tabs(|id| rows.iter().any(|row| row.id == id));
         if landing {
             self.land_on_recent_tab(cx);
         }
@@ -459,7 +367,8 @@ impl NativeRoot {
             && self.route != AppRoute::Launcher
             && self.remote_client.is_local()
         {
-            self.reset_launcher_page(cx);
+            self.launchers
+                .reset_page(&self.front_page_client(cx).target, cx);
         }
     }
 
@@ -504,6 +413,9 @@ impl Render for NativeRoot {
 #[cfg(test)]
 mod native_root_tests {
     use super::*;
+    #[cfg(unix)]
+    use crate::surfaces::panes::PendingTabClose;
+    use crate::surfaces::panes::{PendingPaneClose, TerminalCloseConfirm, TerminalCloseTarget};
 
     struct CloseConfirmKeyboardTest {
         background_focus: FocusHandle,
@@ -740,12 +652,12 @@ mod native_root_tests {
                 root.tabs = TabSet::from_rows(&rows);
                 root.tabs.activate(closing);
                 root.tab_landed_at = None;
-                root.pending_tab_close = Some(PendingTabClose {
+                root.panes.pending_tab_close = Some(PendingTabClose {
                     tab_id: closing.into(),
                 });
                 root.replace_tab_rows(&rows, cx);
                 assert_eq!(root.tabs.active_tab_id(), Some(closing));
-                assert!(root.pending_tab_close.is_some());
+                assert!(root.panes.pending_tab_close.is_some());
                 assert!(root.tab_landed_at.is_none());
 
                 let remaining = rows
@@ -755,7 +667,7 @@ mod native_root_tests {
                     .collect::<Vec<_>>();
                 root.replace_tab_rows(&remaining, cx);
                 assert_eq!(root.tabs.active_tab_id(), Some(remaining[0].id.as_str()));
-                assert!(root.pending_tab_close.is_none());
+                assert!(root.panes.pending_tab_close.is_none());
                 assert!(root.tab_landed_at.is_some());
                 root.replace_tab_rows(&remaining, cx);
                 assert_eq!(root.tabs.active_tab_id(), Some(remaining[0].id.as_str()));
@@ -764,7 +676,7 @@ mod native_root_tests {
             // With no tab left the launcher shows, and stays when one arrives.
             root.tabs = TabSet::from_rows(&rows[..1]);
             root.tab_landed_at = None;
-            root.pending_tab_close = Some(PendingTabClose {
+            root.panes.pending_tab_close = Some(PendingTabClose {
                 tab_id: "first".into(),
             });
             root.replace_tab_rows(&[], cx);
@@ -776,7 +688,7 @@ mod native_root_tests {
             // Closing a tab that is not on screen changes nothing.
             root.tabs = TabSet::from_rows(&rows);
             root.tabs.activate("middle");
-            root.pending_tab_close = Some(PendingTabClose {
+            root.panes.pending_tab_close = Some(PendingTabClose {
                 tab_id: "last".into(),
             });
             root.replace_tab_rows(&rows[..2], cx);
@@ -812,7 +724,7 @@ mod native_root_tests {
                     root.tabs = TabSet::from_rows(&rows);
                     root.tabs.activate("closing");
                     root.prepare_tab_close(&[], cx);
-                    assert!(root.pending_tab_close.is_some());
+                    assert!(root.panes.pending_tab_close.is_some());
                     if activate_another {
                         root.tabs.activate("second");
                     }
@@ -824,7 +736,7 @@ mod native_root_tests {
                     if !node_result_first {
                         root.replace_tab_rows(remaining, cx);
                     }
-                    assert!(root.pending_tab_close.is_none());
+                    assert!(root.panes.pending_tab_close.is_none());
                     let expected = if activate_another { "second" } else { "first" };
                     assert_eq!(root.tabs.active_tab_id(), Some(expected));
                     root.apply_tab_rows(cx);

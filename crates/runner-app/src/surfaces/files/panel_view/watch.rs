@@ -4,16 +4,30 @@ use super::*;
 
 impl FilesView {
     pub(crate) fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.set_shown_keeping_finder(shown, false, cx);
+    }
+
+    pub(crate) fn set_shown_keeping_finder(
+        &mut self,
+        shown: bool,
+        keep_finder: bool,
+        cx: &mut Context<Self>,
+    ) {
         if self.shown == shown {
+            if !shown && !keep_finder {
+                self.finder = None;
+            }
             return;
         }
         self.shown = shown;
         if !shown {
             self.picker = None;
-            self.finder = None;
+            if !keep_finder {
+                self.finder = None;
+            }
             self.menu = None;
+            self.status_stale = true;
         }
-        self.ignored_refresh = shown.then(|| self.refresh_ignored_tabs(cx));
         self.sync_watch(cx);
     }
 
@@ -66,7 +80,8 @@ impl FilesView {
         if let Some(tree) = self.tree_ref() {
             let folders = tree.loaded_folders();
             self.load(folders, cx);
-            self.reload_changed(None, cx);
+            self.viewer
+                .update(cx, |viewer, cx| viewer.reload_changed(None, cx));
         }
         let (status_tx, status_rx) = futures::channel::oneshot::channel();
         self.chain_watch(cx, move |client| {
@@ -85,7 +100,7 @@ impl FilesView {
                     return;
                 }
                 match result {
-                    Ok(status) => this.apply_status(status, cx),
+                    Ok(status) => this.apply_status(status, true, cx),
                     Err(error) => {
                         this.status_error = Some(error.to_string().into());
                         cx.notify();
@@ -96,11 +111,22 @@ impl FilesView {
         .detach();
     }
 
-    fn apply_status(&mut self, status: Arc<PreparedStatus>, cx: &mut Context<Self>) {
+    pub(super) fn apply_status(
+        &mut self,
+        status: Arc<PreparedStatus>,
+        sync_viewer: bool,
+        cx: &mut Context<Self>,
+    ) {
         if let Body::Root(state) = &mut self.body {
             self.status_error = None;
-            state.tree.set_status(status);
-            self.note_ignored_tabs();
+            self.status_stale = false;
+            let root_path = state.root.path.clone();
+            state.tree.set_status(status.clone());
+            if sync_viewer {
+                self.viewer.update(cx, |viewer, cx| {
+                    viewer.set_status_snapshot(&root_path, status, cx)
+                });
+            }
             cx.notify();
         }
     }
@@ -123,11 +149,10 @@ impl FilesView {
                     state.tree.listed(&changed.folders)
                 };
                 self.load(folders, cx);
-                self.reload_changed(Some(changed), cx);
             }
             FilesEvent::Status { root, status } => {
                 if self.shown && self.root_path() == Some(root.as_path()) {
-                    self.apply_status(status.clone(), cx);
+                    self.apply_status(status.clone(), true, cx);
                 }
             }
             FilesEvent::Resync { rewatch } => {
@@ -153,13 +178,18 @@ impl FilesView {
                         move |client| client.files_status(&root).map(PreparedStatus::new),
                         |this, result, cx| {
                             if let Ok(status) = result {
-                                this.apply_status(status, cx);
+                                this.apply_status(status, true, cx);
                             }
                         },
                     );
                 }
                 self.load(folders, cx);
-                self.reload_changed(None, cx);
+            }
+            FilesEvent::Viewed(_) => {}
+            FilesEvent::RootChanged { subject, origin } => {
+                if &self.context.subject == subject && cx.entity_id() != *origin {
+                    self.resolve(cx);
+                }
             }
         }
     }

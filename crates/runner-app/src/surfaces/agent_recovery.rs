@@ -7,6 +7,18 @@ use super::front_page::{FrontPageClient, FrontPageTarget};
 use crate::i18n::{text, tf};
 use crate::NativeRoot;
 
+pub(crate) fn runtime_updatable_for_version(runtime: Runtime, installed: Option<&str>) -> bool {
+    runner_core::protocol::runtime_metadata::runtime_updatable_for_version(runtime, installed)
+}
+
+pub(crate) fn installed_runtime_name(runtime: Runtime) -> &'static str {
+    if runtime == Runtime::OpenCode {
+        "OpenCode"
+    } else {
+        runtime.display_name()
+    }
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum RecoveryAction {
     #[default]
@@ -55,6 +67,40 @@ impl NativeRoot {
             .retain(|(host, _), entry| host != target || !supported.contains(&entry.gate.runtime));
     }
 
+    pub(crate) fn retire_obsolete_startup_errors(
+        &mut self,
+        target: &FrontPageTarget,
+        verified_supported: &[Runtime],
+        cx: &mut Context<Self>,
+    ) {
+        if *target != FrontPageTarget::Local || verified_supported.is_empty() {
+            return;
+        }
+        let changed = self.app_store.update(cx, |store, cx| {
+            let mut cleared = false;
+            for status in store.session_statuses.values_mut() {
+                let obsolete = status.startup_error.as_ref().is_some_and(|error| {
+                    verified_supported.contains(&error.runtime)
+                        && runner_core::protocol::runtime_metadata::withhold_below_version(
+                            error.runtime,
+                        )
+                        .is_some()
+                });
+                if obsolete {
+                    status.startup_error = None;
+                    cleared = true;
+                }
+            }
+            if cleared {
+                cx.notify();
+            }
+            cleared
+        });
+        if changed {
+            cx.notify();
+        }
+    }
+
     pub(crate) fn agent_recovery_overlay(
         &self,
         pane: &str,
@@ -87,7 +133,16 @@ impl NativeRoot {
         if gate.is_none() && startup.is_none() {
             return None;
         }
-        let task = self.target_task(&client.target, runtime);
+        let updatable = startup.as_ref().is_none_or(|err| {
+            runner_core::protocol::runtime_metadata::withhold_below_version(err.runtime).is_none()
+        }) && runtime_updatable_for_version(
+            runtime,
+            gate.map(|g| g.installed_version.as_str()),
+        );
+        let remote = client.is_remote();
+        let task = updatable
+            .then(|| self.target_task(&client.target, runtime))
+            .flatten();
         let answer = task.is_some_and(|task| {
             task.state == runner_core::protocol::RuntimeUpdateState::MayNeedInput
         });
@@ -110,7 +165,7 @@ impl NativeRoot {
                         "agent_updates.minimum_reason",
                         &[
                             ("minimum", gate.min_version.clone()),
-                            ("runtime", gate.runtime.display_name().into()),
+                            ("runtime", installed_runtime_name(gate.runtime).into()),
                             ("installed", gate.installed_version.clone()),
                         ],
                     )
@@ -121,13 +176,24 @@ impl NativeRoot {
         let pane = pane.to_owned();
         let id = session.to_owned();
         let cause_selector = format!("AGENT_RECOVERY_CAUSE:{reason}");
+        let primary_selector = if updatable {
+            format!("AGENT_RECOVERY_UPDATE:{session}")
+        } else {
+            format!("AGENT_RECOVERY_OPEN_SETTINGS:{session}")
+        };
         Some(
             SessionOverlay::ended(
                 format!("agent-recovery-{session}"),
                 reason,
                 move |window, cx| {
                     let _ = owner.update(cx, |root, cx| {
-                        if answer {
+                        if !updatable {
+                            if remote {
+                                return;
+                            }
+                            root.start_chat_modal = None;
+                            root.enter_settings_route(Some("agents"), window, cx);
+                        } else if answer {
                             if let Some(task) = &output_task {
                                 root.show_target_task(
                                     task.clone(),
@@ -144,14 +210,23 @@ impl NativeRoot {
                 |_, _| {},
             )
             .title(title)
-            .label(if answer {
+            .label(if !updatable {
+                text("ui.open_settings").into()
+            } else if answer {
                 text("agent_updates.answer").into()
             } else {
                 tf("agent_updates.update_action", &[("runtime", name.into())])
             })
-            .primary_debug_selector(format!("AGENT_RECOVERY_UPDATE:{session}"))
+            .primary_debug_selector(primary_selector)
             .subtitle_debug_selector(cause_selector)
-            .actions_visible(!waiting || answer, false),
+            .actions_visible(
+                if updatable {
+                    !waiting || answer
+                } else {
+                    !remote
+                },
+                false,
+            ),
         )
     }
 
@@ -164,6 +239,21 @@ impl NativeRoot {
         cx: &mut Context<Self>,
     ) {
         let client = self.front_page_client(cx);
+        let key = (client.target.clone(), session.into());
+        let installed = self
+            .agent_tasks
+            .gates
+            .get(&key)
+            .map(|entry| entry.gate.installed_version.as_str())
+            .or_else(|| {
+                (!client.is_remote())
+                    .then(|| self.agent_tasks.minimums.get(&runtime))
+                    .flatten()
+                    .map(|gate| gate.installed_version.as_str())
+            });
+        if !runtime_updatable_for_version(runtime, installed) {
+            return;
+        }
         let size = self
             .attached
             .get(session)
@@ -173,7 +263,6 @@ impl NativeRoot {
                     .map(|layout| self.estimated_terminal_size(layout, pane, window, cx))
             })
             .unwrap_or((80, 24));
-        let key = (client.target.clone(), session.into());
         let action = self
             .agent_tasks
             .gates
@@ -450,5 +539,333 @@ mod tests {
             assert!(harness.bounds(&format!("AGENT_RECOVERY_CAUSE:{message}")).is_some(), "{message}");
             assert!(harness.bounds("AGENT_RECOVERY_UPDATE:failed-start").is_some());
         }
+    }
+
+    #[test]
+    fn non_updatable_runtime_recovery_offers_open_settings_without_starting_update() {
+        let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+        harness.act(|root, _, cx| {
+            root.start_chat_modal = None;
+            let core = root.app_store.read(cx).test_core.clone();
+            core.db
+                .get()
+                .unwrap()
+                .execute(
+                    "INSERT INTO sessions(id, status, agent_runtime, agent_command) VALUES ('opencode-v1', 'stopped', 'opencode', 'opencode')",
+                    [],
+                )
+                .unwrap();
+            let mut layout =
+                crate::PaneLayout::single(Some("opencode-v1"), &["opencode-v1".into()]);
+            layout.id = runner_core::event_log::UlidGen::new().next().unwrap();
+            root.front_page_client(cx)
+                .launcher_layout(&layout, None)
+                .unwrap();
+            root.refresh_sessions(cx);
+            root.reload_tabs(cx).unwrap();
+            root.tabs.activate_session("opencode-v1");
+            root.set_route(crate::AppRoute::Chat, cx);
+            root.record_session_gate(
+                &FrontPageTarget::Local,
+                "opencode-v1",
+                Some(RuntimeVersionGate {
+                    runtime: Runtime::OpenCode,
+                    installed_version: "1.19.5".into(),
+                    min_version: "2.0.0".into(),
+                }),
+                RecoveryAction::Resume,
+                false,
+            );
+            cx.notify();
+        });
+        assert!(harness
+            .bounds(
+                "AGENT_RECOVERY_CAUSE:Runner needs 2.0.0 or newer. OpenCode 1.19.5 is installed."
+            )
+            .is_some());
+        assert!(harness
+            .bounds("AGENT_RECOVERY_UPDATE:opencode-v1")
+            .is_none());
+        let button = harness
+            .bounds("AGENT_RECOVERY_OPEN_SETTINGS:opencode-v1")
+            .expect("expected Open Settings action");
+        harness
+            .visual
+            .simulate_click(button.center(), gpui::Modifiers::default());
+        harness.visual.run_until_parked();
+        harness.read_root(|root, _| {
+            assert_eq!(root.route, crate::AppRoute::Settings);
+            assert_eq!(
+                root.settings_page.pane,
+                crate::surfaces::settings::page::SettingsPane::Agents
+            );
+            assert!(root.agent_tasks.tasks.is_empty());
+            assert!(root.agent_tasks.waiting_sessions.is_empty());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_startup_error_retires_on_supported_refresh_and_allows_resume() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let log = dir.path().join("resumed-args");
+        std::fs::create_dir_all(&bin).unwrap();
+        let opencode = bin.join("opencode");
+        // Phase 1: unknown-version wrapper that fails on --standalone with CLI help.
+        std::fs::write(
+            &opencode,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'opencode dev'; exit 0; fi\necho 'Commands:'\necho 'Options:'\necho '  -h, --help'\necho 'Unknown argument: standalone'\nsleep 0.05\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+        harness.act(|root, _, cx| {
+            root.start_chat_modal = None;
+            let core = root.app_store.read(cx).test_core.clone();
+            core.runtime_shell_env.write().unwrap().path = Some(bin.display().to_string());
+            {
+                let mut discovery = core.runtime_discovery.write().unwrap();
+                discovery.checking = false;
+                discovery.result = Some(runner_daemon::shell_path::DiscoveryResult {
+                    shell: Some("/bin/zsh".into()),
+                    outcome: runner_daemon::shell_path::DiscoveryOutcome::Ok,
+                    duration_ms: 10,
+                    env: runner_daemon::shell_path::LoginShellEnv::default(),
+                });
+            }
+            let started = runner_daemon::ops::session::session_start_direct(
+                &core,
+                runner_daemon::ops::session::DirectLaunch {
+                    runtime: Some("opencode".into()),
+                    scope: runner_core::protocol::ProjectScope::Root,
+                    cwd: Some(dir.path().to_str().unwrap().to_owned()),
+                    cols: Some(80),
+                    rows: Some(24),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let id = started.session.id;
+            let mut layout = crate::PaneLayout::single(Some(&id), std::slice::from_ref(&id));
+            layout.id = runner_core::event_log::UlidGen::new().next().unwrap();
+            root.front_page_client(cx)
+                .launcher_layout(&layout, None)
+                .unwrap();
+            root.refresh_sessions(cx);
+            root.reload_tabs(cx).unwrap();
+            root.tabs.activate_session(&id);
+            root.set_route(crate::AppRoute::Chat, cx);
+            cx.notify();
+        });
+        let session_id = harness.read_root(|root, cx| {
+            root.app_store
+                .read(cx)
+                .test_core
+                .db
+                .get()
+                .unwrap()
+                .query_row("SELECT id FROM sessions LIMIT 1", [], |row| {
+                    row.get::<_, String>(0)
+                })
+                .unwrap()
+        });
+
+        let open_settings_selector = format!("AGENT_RECOVERY_OPEN_SETTINGS:{session_id}");
+        let update_selector = format!("AGENT_RECOVERY_UPDATE:{session_id}");
+        let resume_selector = format!("BUTTON:ended-{session_id}-resume");
+
+        // Waiting for the early --standalone failure populates StartupError -> Open Settings.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while harness.bounds(&open_settings_selector).is_none()
+            && std::time::Instant::now() < deadline
+        {
+            harness.visual.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        assert!(
+            harness.bounds(&open_settings_selector).is_some(),
+            "expected Open Settings recovery card after classified --standalone exit"
+        );
+        assert!(harness.bounds(&update_selector).is_none());
+        assert!(harness.bounds(&resume_selector).is_none());
+
+        // Phase 2: upgrade the executable to OpenCode v2 and refresh runtime discovery.
+        std::fs::write(
+            &opencode,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.0'; exit 0; fi\nprintf '%s\\n' \"$@\" > \"{}\"\nsleep 2\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        harness.act(|root, _, cx| {
+            let core = root.app_store.read(cx).test_core.clone();
+            assert_eq!(
+                runner_daemon::ops::runtime::runtime_probe_version(&core, Runtime::OpenCode)
+                    .as_deref(),
+                Some("2.1.0")
+            );
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while harness.bounds(&resume_selector).is_none() && std::time::Instant::now() < deadline {
+            harness.visual.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        assert!(harness.bounds(&open_settings_selector).is_none());
+        let resume = harness
+            .bounds(&resume_selector)
+            .expect("supported refresh should retire OpenCode StartupError and restore Resume");
+        harness
+            .visual
+            .simulate_click(resume.center(), gpui::Modifiers::default());
+        harness.visual.run_until_parked();
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while !log.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            log.exists(),
+            "resuming {session_id} did not launch OpenCode v2"
+        );
+        let args = std::fs::read_to_string(&log).unwrap();
+        assert!(args.lines().any(|line| line == "--standalone"), "{args}");
+        harness.read_root(|root, cx| {
+            let status = &root.app_store.read(cx).test_core.sessions.status_snapshot()[&session_id];
+            assert_eq!(status.startup_error, None);
+            assert!(root.agent_tasks.tasks.is_empty());
+            assert!(root.agent_tasks.waiting_sessions.is_empty());
+        });
+    }
+
+    #[test]
+    fn antigravity_grok_and_opencode_v2_below_minimum_offer_update_recovery_action() {
+        for (runtime, session_id, installed, min_version, expected_cause) in [
+            (
+                Runtime::Antigravity,
+                "antigravity-old",
+                "1.4.7",
+                "1.5.8",
+                "AGENT_RECOVERY_CAUSE:Runner needs 1.5.8 or newer. Antigravity CLI 1.4.7 is installed.",
+            ),
+            (
+                Runtime::Grok,
+                "grok-old",
+                "1.0.88",
+                "1.0.89",
+                "AGENT_RECOVERY_CAUSE:Runner needs 1.0.89 or newer. Grok 1.0.88 is installed.",
+            ),
+            (
+                Runtime::OpenCode,
+                "opencode-20",
+                "2.0.29",
+                "2.1.0",
+                "AGENT_RECOVERY_CAUSE:Runner needs 2.1.0 or newer. OpenCode 2.0.29 is installed.",
+            ),
+        ] {
+            let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+            harness.act(|root, _, cx| {
+                root.start_chat_modal = None;
+                let core = root.app_store.read(cx).test_core.clone();
+                core.db
+                    .get()
+                    .unwrap()
+                    .execute(
+                        "INSERT INTO sessions(id, status, agent_runtime, agent_command) VALUES (?1, 'stopped', ?2, ?2)",
+                        [session_id, runtime.key()],
+                    )
+                    .unwrap();
+                let mut layout =
+                    crate::PaneLayout::single(Some(session_id), &[session_id.to_owned()]);
+                layout.id = runner_core::event_log::UlidGen::new().next().unwrap();
+                root.front_page_client(cx)
+                    .launcher_layout(&layout, None)
+                    .unwrap();
+                root.refresh_sessions(cx);
+                root.reload_tabs(cx).unwrap();
+                root.tabs.activate_session(session_id);
+                root.set_route(crate::AppRoute::Chat, cx);
+                root.record_session_gate(
+                    &FrontPageTarget::Local,
+                    session_id,
+                    Some(RuntimeVersionGate {
+                        runtime,
+                        installed_version: installed.into(),
+                        min_version: min_version.into(),
+                    }),
+                    RecoveryAction::Resume,
+                    false,
+                );
+                cx.notify();
+            });
+            assert!(
+                harness.bounds(expected_cause).is_some(),
+                "{runtime:?}: missing {expected_cause}"
+            );
+            assert!(
+                harness
+                    .bounds(&format!("AGENT_RECOVERY_UPDATE:{session_id}"))
+                    .is_some(),
+                "{runtime:?} {installed} must offer Update action"
+            );
+            assert!(
+                harness
+                    .bounds(&format!("AGENT_RECOVERY_OPEN_SETTINGS:{session_id}"))
+                    .is_none(),
+                "{runtime:?} {installed} must not fall back to Open Settings"
+            );
+        }
+
+        // OpenCode prerelease below 2.0.0 (2.0.0-rc.1) matches the daemon's semver rule
+        // and stays withheld behind Open Settings instead of offering an update that fails.
+        let mut harness = modal_harness(1200., 900., Vec::new(), Vec::new(), ChatMode::Runtime);
+        harness.act(|root, _, cx| {
+            root.start_chat_modal = None;
+            let core = root.app_store.read(cx).test_core.clone();
+            core.db
+                .get()
+                .unwrap()
+                .execute(
+                    "INSERT INTO sessions(id, status, agent_runtime, agent_command) VALUES ('opencode-rc', 'stopped', 'opencode', 'opencode')",
+                    [],
+                )
+                .unwrap();
+            let mut layout =
+                crate::PaneLayout::single(Some("opencode-rc"), &["opencode-rc".into()]);
+            layout.id = runner_core::event_log::UlidGen::new().next().unwrap();
+            root.front_page_client(cx)
+                .launcher_layout(&layout, None)
+                .unwrap();
+            root.refresh_sessions(cx);
+            root.reload_tabs(cx).unwrap();
+            root.tabs.activate_session("opencode-rc");
+            root.set_route(crate::AppRoute::Chat, cx);
+            root.record_session_gate(
+                &FrontPageTarget::Local,
+                "opencode-rc",
+                Some(RuntimeVersionGate {
+                    runtime: Runtime::OpenCode,
+                    installed_version: "2.0.0-rc.1".into(),
+                    min_version: "2.1.0".into(),
+                }),
+                RecoveryAction::Resume,
+                false,
+            );
+            cx.notify();
+        });
+        assert!(harness
+            .bounds("AGENT_RECOVERY_UPDATE:opencode-rc")
+            .is_none());
+        assert!(harness
+            .bounds("AGENT_RECOVERY_OPEN_SETTINGS:opencode-rc")
+            .is_some());
     }
 }

@@ -43,17 +43,14 @@ fn direct_chat_persona_lands_as_trailing_positional_argv_without_worker_preamble
     let spawned = mgr
         .spawn_direct(
             &role,
-            None,
-            None,
-            None,
-            None,
-            Some("/tmp"),
-            None,
-            None,
+            DirectLaunch {
+                cwd: Some("/tmp".into()),
+                first_turn: Some(body.clone()),
+                ..Default::default()
+            },
             std::path::Path::new("/tmp"),
             Arc::clone(&pool),
             capture(),
-            Some(body.clone()),
         )
         .unwrap();
 
@@ -499,17 +496,13 @@ fn direct_spawn_strips_permission_flags() {
     let spawned = mgr
         .spawn_direct(
             &role,
-            None,
-            None,
-            None,
-            None,
-            Some(fixture_tmp_dir().to_str().unwrap()),
-            None,
-            None,
+            DirectLaunch {
+                cwd: Some(fixture_tmp_dir().to_str().unwrap().into()),
+                ..Default::default()
+            },
             fixture_tmp_dir(),
             Arc::clone(&pool),
             capture(),
-            None,
         )
         .unwrap();
     let args = fake.last_spawn_spec().unwrap().args;
@@ -603,17 +596,13 @@ fn direct_chat_spawn_and_resume_strip_permission_flags_and_preserve_row_args() {
         let spawned = mgr
             .spawn_direct(
                 &role,
-                None,
-                None,
-                None,
-                None,
-                Some(app_data.path().to_str().unwrap()),
-                None,
-                None,
+                DirectLaunch {
+                    cwd: Some(app_data.path().to_str().unwrap().into()),
+                    ..Default::default()
+                },
                 app_data.path(),
                 Arc::clone(&pool),
                 capture(),
-                None,
             )
             .unwrap();
         let args = fake.last_spawn_spec().unwrap().args;
@@ -670,12 +659,13 @@ fn runtime_only_chat_spawn_and_resume_assert_no_permission_posture() {
         let fake = fake_runtime();
         let mgr = mgr_with_fake(None, Arc::clone(&fake));
         let spawned = mgr
-            .spawn_runtime_direct(
+            .spawn_direct(
                 &role,
-                None,
-                Some(app_data.path().to_str().unwrap()),
-                None,
-                None,
+                DirectLaunch {
+                    cwd: Some(app_data.path().to_str().unwrap().into()),
+                    runtime_direct: true,
+                    ..Default::default()
+                },
                 app_data.path(),
                 Arc::clone(&pool),
                 capture(),
@@ -746,7 +736,7 @@ fn launch_switches_cover_chat_resume_mission_and_role_permissions() {
             for mission in [false, true] {
                 let plan = crate::runtimes::adapter(runtime)
                     .resume_plan(resuming.then_some("eec53725-8f5d-428a-8afb-46510ddfb000"));
-                let compose = |bypass, catalog, hooks| {
+                let compose = |bypass, catalog, tui_workspace, hooks| {
                     crate::db::set_runtime_launch_option(&pool, runtime, OptionKey::Bypass, bypass)
                         .unwrap();
                     crate::db::set_runtime_launch_option(
@@ -754,6 +744,13 @@ fn launch_switches_cover_chat_resume_mission_and_role_permissions() {
                         runtime,
                         OptionKey::RemotePluginCatalog,
                         catalog,
+                    )
+                    .unwrap();
+                    crate::db::set_runtime_launch_option(
+                        &pool,
+                        runtime,
+                        OptionKey::TuiWorkspace,
+                        tui_workspace,
                     )
                     .unwrap();
                     crate::db::set_runtime_launch_option(
@@ -789,8 +786,29 @@ fn launch_switches_cover_chat_resume_mission_and_role_permissions() {
                     );
                     spec
                 };
-                let baseline = compose(false, true, true);
-                let bypass = compose(true, true, true);
+                let baseline = compose(false, true, false, true);
+                assert_eq!(
+                    baseline
+                        .args
+                        .windows(2)
+                        .any(|pair| pair == ["-c", "features.tui_workspace=false"]),
+                    runtime == Runtime::Codex,
+                    "default tui_workspace=false for {runtime} mission={mission} resuming={resuming}"
+                );
+                let tui_workspace_on = compose(false, true, true, true);
+                assert!(
+                    !tui_workspace_on
+                        .args
+                        .iter()
+                        .any(|arg| arg.contains("features.tui_workspace")),
+                    "tui_workspace=true must omit flag for {runtime} mission={mission} resuming={resuming}"
+                );
+                assert_eq!(
+                    baseline.env.keys().collect::<Vec<_>>(),
+                    tui_workspace_on.env.keys().collect::<Vec<_>>(),
+                    "tui_workspace switch must not add child env keys"
+                );
+                let bypass = compose(true, true, false, true);
                 if mission
                     || !matches!(
                         runtime,
@@ -812,7 +830,7 @@ fn launch_switches_cover_chat_resume_mission_and_role_permissions() {
                             .any(|arg| arg.contains("\"skipDangerousModePermissionPrompt\":true")));
                     }
                 }
-                let catalog = compose(false, false, true);
+                let catalog = compose(false, false, false, true);
                 assert_eq!(
                     catalog
                         .args
@@ -820,7 +838,7 @@ fn launch_switches_cover_chat_resume_mission_and_role_permissions() {
                         .any(|arg| arg == "features.remote_plugin=false"),
                     runtime == Runtime::Codex
                 );
-                let no_hooks = compose(false, true, false);
+                let no_hooks = compose(false, true, false, false);
                 if runtime == Runtime::Antigravity {
                     assert!(!baseline
                         .args
@@ -853,14 +871,14 @@ fn launch_switches_cover_chat_resume_mission_and_role_permissions() {
                                 .unwrap();
                             let settings: serde_json::Value =
                                 serde_json::from_str(&value[1]).unwrap();
-                            assert_eq!(
-                                settings["hooks"]
-                                    .as_object()
-                                    .unwrap()
-                                    .keys()
-                                    .collect::<Vec<_>>(),
-                                ["SessionStart"]
-                            );
+                            let mut keys: Vec<_> = settings["hooks"]
+                                .as_object()
+                                .unwrap()
+                                .keys()
+                                .map(String::as_str)
+                                .collect();
+                            keys.sort_unstable();
+                            assert_eq!(keys, ["SessionStart", "UserPromptSubmit"]);
                         }
                         Runtime::Pi | Runtime::OpenCode | Runtime::Copilot => {
                             assert!(
@@ -943,12 +961,16 @@ fn launch_options_persist_under_one_key_and_publish_in_status() {
             false,
         )
         .unwrap();
+        crate::db::set_runtime_launch_option(&pool, Runtime::Codex, OptionKey::TuiWorkspace, true)
+            .unwrap();
     }
     let pool = crate::db::open_pool(&path).unwrap();
     let options = crate::db::runtime_launch_options(&pool).unwrap();
     assert!(options["codex"].bypass);
     assert!(!options["codex"].remote_plugin_catalog);
+    assert!(options["codex"].tui_workspace);
     assert!(options["codex"].status_hooks);
+    assert!(!options["claude-code"].tui_workspace);
     assert!(!options["claude-code"].status_hooks);
     let count: i64 = pool
         .get()
@@ -999,6 +1021,28 @@ fn launch_options_persist_under_one_key_and_publish_in_status() {
         false
     )
     .is_err());
+    assert!(
+        crate::ops::runtime::runtime_set_launch_option(
+            &core,
+            Runtime::Codex,
+            OptionKey::TuiWorkspace,
+            true,
+        )
+        .unwrap()
+        .runtimes
+        .iter()
+        .find(|row| row.name == Runtime::Codex)
+        .unwrap()
+        .launch_options
+        .tui_workspace
+    );
+    assert!(crate::ops::runtime::runtime_set_launch_option(
+        &core,
+        Runtime::ClaudeCode,
+        OptionKey::TuiWorkspace,
+        true
+    )
+    .is_err());
 }
 
 #[test]
@@ -1006,7 +1050,7 @@ fn claude_account_metadata_records_effective_chat_bypass() {
     use runner_core::protocol::runtime::RuntimeLaunchOption;
     let pool = pool_with_schema();
     let root = tempfile::tempdir().unwrap();
-    let mut accounts = crate::claude_accounts::load(&pool).unwrap();
+    let mut accounts = crate::runtimes::claude_code::accounts::load(&pool).unwrap();
     accounts
         .accounts
         .push(runner_core::protocol::ClaudeAccount {
@@ -1036,17 +1080,13 @@ fn claude_account_metadata_records_effective_chat_bypass() {
     let session = manager
         .spawn_direct(
             &configured,
-            None,
-            None,
-            None,
-            None,
-            root.path().to_str(),
-            None,
-            None,
+            DirectLaunch {
+                cwd: root.path().to_str().map(str::to_owned),
+                ..Default::default()
+            },
             root.path(),
             pool.clone(),
             capture(),
-            None,
         )
         .unwrap();
     let saved = crate::repo::session::get_row(&pool.get().unwrap(), &session.id)
@@ -1088,24 +1128,21 @@ fn chat_bypass_switch_applies_to_roles_with_stored_permission_modes() {
             let session = manager
                 .spawn_direct(
                     &configured,
-                    None,
-                    None,
-                    None,
-                    None,
-                    root.path().to_str(),
-                    None,
-                    None,
+                    DirectLaunch {
+                        cwd: root.path().to_str().map(str::to_owned),
+                        ..Default::default()
+                    },
                     root.path(),
                     pool.clone(),
                     capture(),
-                    None,
                 )
                 .unwrap();
             let check = |args: &[String]| {
                 for pair in crate::runtimes::adapter(runtime)
                     .permissions()
                     .mission_args()
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
                 {
                     assert!(
                         has_arg_pair(args, &pair[0], &pair[1]),
@@ -1173,17 +1210,13 @@ fn antigravity_chat_bypass_switch_applies_and_strips_conflicting_mode_flags() {
         let session = manager
             .spawn_direct(
                 &configured,
-                None,
-                None,
-                None,
-                None,
-                root.path().to_str(),
-                None,
-                None,
+                DirectLaunch {
+                    cwd: root.path().to_str().map(str::to_owned),
+                    ..Default::default()
+                },
                 root.path(),
                 pool.clone(),
                 capture(),
-                None,
             )
             .unwrap();
         let check = |args: &[String]| {

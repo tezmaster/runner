@@ -38,10 +38,10 @@ use runner_core::protocol::session::SessionRow;
 
 use super::front_page::client::is_concurrent_resume_error;
 use super::*;
-use crate::surfaces::mission_markdown::{FeedMarkdown, FeedSelection};
 use crate::surfaces::mission_workspace::composer_model::ComposerState;
 use crate::surfaces::mission_workspace::feed_model::{message_text, FeedBlock};
 use crate::surfaces::side_panel::PanelViewId;
+use crate::ui::markdown::{FeedMarkdown, FeedSelection};
 use crate::*;
 
 const WORKSPACE_TABS_HEIGHT: f32 = 38.;
@@ -313,6 +313,7 @@ fn drawer_session_should_take_focus(layout: &MissionLayout, session_id: &str) ->
 enum MissionMenuAction {
     Pin,
     Rename,
+    StopAll,
     Archive,
 }
 
@@ -325,6 +326,12 @@ pub(crate) struct MissionRenameModal {
     submit_focus: FocusHandle,
     submitting: bool,
     error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct MissionRestoreFallback {
+    pub(crate) slot_session_id: Option<String>,
+    pub(crate) prompt: crate::surfaces::worktree_restore::RestoreFallbackPrompt,
 }
 
 #[derive(Clone, Debug)]
@@ -345,7 +352,12 @@ pub(crate) struct MissionWorkspace {
     mission_node_id: Option<String>,
     layout: MissionLayout,
     drawer_focus: FocusHandle,
+    drawer_was_focused: bool,
     _drawer_focus_subscriptions: Vec<gpui::Subscription>,
+    drawer_close_focus_token: u64,
+    drawer_close_focus_subscription: Option<gpui::Subscription>,
+    #[cfg(test)]
+    drawer_close_gates: std::collections::VecDeque<crate::test_support::StagedReplyGate>,
     drawer_resizing: bool,
     closing_drawer_shells: HashSet<String>,
     drawer_exit_codes: HashMap<String, Option<i32>>,
@@ -389,16 +401,18 @@ pub(crate) struct MissionWorkspace {
     feed_empty_panel_min_height: std::cell::Cell<Pixels>,
     feed_was_near_bottom: bool,
     feed_has_new_messages: bool,
+    remote_feed_history_loaded: bool,
     roster: Vec<SlotWithRole>,
     composer: ComposerState,
     composer_input: Entity<TextField>,
     composer_posting: bool,
     composer_anchor: Option<Bounds<Pixels>>,
     _composer_subscription: Subscription,
-    loading: bool,
+    pub(crate) loading: bool,
     loading_overlay_visible: bool,
     error: Option<crate::i18n::Text>,
     warning: Option<crate::i18n::Text>,
+    pub(crate) restore_fallback: Option<MissionRestoreFallback>,
     active_tab: MissionTab,
     open_tabs: Vec<String>,
     last_measured_terminal_size: Option<CachedTerminalSize>,
@@ -420,7 +434,13 @@ pub(crate) struct MissionWorkspace {
     primary_label: Option<String>,
     rail_surfaces: crate::surfaces::side_panel::PanelSurfaces,
     rail_open: Option<bool>,
+    pub(crate) rail_maximized: bool,
+    pub(crate) rail_focus: FocusHandle,
     rail_switched: bool,
+    rail_resizing: bool,
+    rail_width_anim: SidebarVisibilityTransition,
+    rail_width_mode: Option<(bool, bool)>,
+    rail_sheet_anim: SidebarVisibilityTransition,
     rails_by_mission: HashMap<String, crate::surfaces::side_panel::SavedPanel>,
     rail_files: crate::surfaces::files::FilesPanel,
     action_menu: Entity<PopoverMenu>,
@@ -430,7 +450,11 @@ pub(crate) struct MissionWorkspace {
     menu_pinned: bool,
     pub(crate) rename_modal: Option<MissionRenameModal>,
     mission_id_copy: Entity<CopyValueButton>,
+    mission_worktree_copy: Entity<CopyValueButton>,
     session_key_copies: HashMap<String, Entity<CopyValueButton>>,
+    mark_viewed_in_flight: bool,
+    pending_mark_viewed_session: Option<String>,
+    mark_viewed_task: Option<gpui::Task<()>>,
     _store_subscription: Subscription,
 }
 
@@ -469,20 +493,6 @@ fn action_failure(
         "format.couldn_t",
         &[("action", action.into()), ("detail", detail.into())],
     )
-}
-
-fn selectable_event_text(event: &Event) -> String {
-    let message = message_text(event);
-    if !message.is_empty() {
-        message
-    } else {
-        event
-            .payload
-            .get("prompt")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .to_owned()
-    }
 }
 
 fn mission_notice(
@@ -577,6 +587,7 @@ fn mission_tab_in_direction(
 
 impl Render for MissionWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let _turn = crate::stall_watchdog::enter_turn("mission_workspace.render");
         self.render_mission_workspace(window, cx)
     }
 }

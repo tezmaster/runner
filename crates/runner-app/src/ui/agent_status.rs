@@ -41,6 +41,7 @@ pub struct StatusPresentation {
     pub detail: Option<WorkDetail>,
     pub message: Option<SharedString>,
     pub program_status: bool,
+    pub background_tasks: usize,
     /// When runnerd stopped, for an interrupted mission member.
     pub interrupted_since: Option<i64>,
 }
@@ -91,6 +92,7 @@ impl StatusPresentation {
             kind,
             estimated: observation.source == ObservationSource::Baseline
                 && observation.program_status.is_none()
+                && observation.outcome.is_none()
                 && matches!(kind, StatusKind::Working | StatusKind::Idle),
             exit_code: status.exit_code,
             outcome: observation.outcome,
@@ -102,6 +104,10 @@ impl StatusPresentation {
                 .and_then(|evidence| evidence.message.clone())
                 .map(Into::into),
             program_status: observation.program_status.is_some(),
+            background_tasks: observation
+                .program_status
+                .as_ref()
+                .map_or(0, |evidence| evidence.background_tasks),
             interrupted_since: status
                 .interrupted_since
                 .filter(|_| kind == StatusKind::Interrupted),
@@ -210,6 +216,11 @@ impl StatusPresentation {
                 return format!("{tooltip} · {}", format_elapsed(now.saturating_sub(since)));
             }
         }
+        if matches!(self.kind, StatusKind::Working | StatusKind::Idle) {
+            if let Some(bg) = background_tasks_label(self.background_tasks) {
+                return format!("{tooltip} · {bg}");
+            }
+        }
         tooltip
     }
 
@@ -219,9 +230,13 @@ impl StatusPresentation {
         } else if self.estimated {
             None
         } else if self.kind == StatusKind::Working {
-            self.detail.map(|detail| work_detail_label(detail).into())
+            self.detail
+                .map(|detail| work_detail_label(detail).into())
+                .or_else(|| background_tasks_label(self.background_tasks))
         } else if self.kind == StatusKind::Idle && self.outcome == Some(TurnOutcome::Interrupted) {
             Some(crate::i18n::text("ui.interrupted").into())
+        } else if self.kind == StatusKind::Idle {
+            background_tasks_label(self.background_tasks)
         } else if matches!(
             self.kind,
             StatusKind::Approval | StatusKind::Answer | StatusKind::NeedsYou
@@ -266,7 +281,8 @@ impl StatusPresentation {
     pub fn shows_detail(&self, width: f32) -> bool {
         let can_have_detail = self.kind == StatusKind::Working
             || self.needs_you()
-            || (self.kind == StatusKind::Idle && self.outcome == Some(TurnOutcome::Interrupted));
+            || (self.kind == StatusKind::Idle
+                && (self.outcome == Some(TurnOutcome::Interrupted) || self.background_tasks > 0));
         can_have_detail && width >= if self.needs_you() { 400. } else { 560. }
     }
 
@@ -296,6 +312,17 @@ fn work_detail_label(detail: WorkDetail) -> &'static str {
     match detail {
         WorkDetail::UsingTools => crate::i18n::text("ui.using_tools"),
         WorkDetail::CompactingContext => crate::i18n::text("ui.compacting_context"),
+    }
+}
+
+fn background_tasks_label(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some(crate::i18n::text("ui.background_task_one").into()),
+        count => Some(crate::i18n::tf(
+            "format.background_tasks",
+            &[("count", count.to_string())],
+        )),
     }
 }
 
@@ -388,7 +415,6 @@ pub fn status_indicator(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StatusIndicatorStyle {
     List,
-    PaneHeader,
     IslandHeader,
 }
 
@@ -436,25 +462,6 @@ struct MinuteTicker {
     _refresh_task: Task<()>,
 }
 
-pub fn pane_status_indicator(
-    status: StatusPresentation,
-    label: bool,
-    detail: bool,
-    id: impl Into<ElementId>,
-    window: &mut Window,
-    cx: &mut App,
-) -> AnyElement {
-    timed_status_indicator(
-        status,
-        label,
-        detail,
-        id.into(),
-        StatusIndicatorStyle::PaneHeader,
-        window,
-        cx,
-    )
-}
-
 fn island_status_indicator(
     status: StatusPresentation,
     label: bool,
@@ -474,16 +481,6 @@ fn island_status_indicator(
     )
 }
 
-fn header_status_width(label: bool, detail: bool) -> f32 {
-    if !label {
-        16.
-    } else if detail {
-        180.
-    } else {
-        108.
-    }
-}
-
 fn render_status_indicator(
     status: StatusPresentation,
     label: bool,
@@ -492,7 +489,6 @@ fn render_status_indicator(
     style: StatusIndicatorStyle,
     now: i64,
 ) -> AnyElement {
-    let header = style != StatusIndicatorStyle::List;
     let island = style == StatusIndicatorStyle::IslandHeader;
     let color = if status.warns() {
         theme::warning()
@@ -505,23 +501,14 @@ fn render_status_indicator(
     let text_size = if island {
         theme::text_ui()
     } else {
-        rems(
-            if header && !status.needs_you() && !status.is_error() {
-                10.
-            } else {
-                11.
-            } / 16.,
-        )
+        rems(11. / 16.)
     };
     let row = div()
         .flex_none()
         .flex()
-        .when(!header, |row| row.w_full().min_w(px(0.)))
-        .when(header && !island && label && !detail, |row| {
-            row.min_w(rems(header_status_width(label, detail) / 16.))
-        })
-        .when(header && ((!island && !label) || detail), |row| {
-            row.w(rems(header_status_width(label, detail) / 16.))
+        .when(!island, |row| row.w_full().min_w(px(0.)).overflow_hidden())
+        .when(island && detail, |row| {
+            row.w(rems(if label { 180. } else { 16. } / 16.))
         })
         .items_center()
         .gap(rems(if island { 6. / 16. } else { 5. / 16. }))
@@ -530,22 +517,23 @@ fn render_status_indicator(
         })
         .child(status_glyph(status.clone(), (id.clone(), "glyph")))
         .when(label, |row| {
-            row.child(
-                div()
-                    .flex_none()
-                    .text_size(text_size)
-                    .when(island, |label| {
-                        label
-                            .font_weight(FontWeight::MEDIUM)
-                            .debug_selector(|| "ISLAND_STATUS_LABEL".into())
-                    })
-                    .text_color(color)
-                    .whitespace_nowrap()
-                    .child(short_label.base),
-            )
+            let label_el = div()
+                .text_size(text_size)
+                .when(island, |label| {
+                    label
+                        .font_weight(FontWeight::MEDIUM)
+                        .debug_selector(|| "ISLAND_STATUS_LABEL".into())
+                })
+                .text_color(color);
+            let label_el = if !island && short_label.detail.is_none() {
+                label_el.min_w(px(0.)).flex_initial().truncate()
+            } else {
+                label_el.flex_none().whitespace_nowrap()
+            };
+            row.child(label_el.child(short_label.base))
         })
         .children(
-            (label && (!header || detail))
+            (label && (!island || detail))
                 .then_some(short_label.detail)
                 .flatten()
                 .into_iter()
@@ -619,295 +607,8 @@ fn status_tooltip_with_unread(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use runner_core::protocol::status::{AgentObservation, HumanInteraction};
-
-    fn presentation(
-        kind: StatusKind,
-        outcome: Option<TurnOutcome>,
-        waiting_since: Option<i64>,
-    ) -> StatusPresentation {
-        StatusPresentation {
-            kind,
-            estimated: false,
-            exit_code: None,
-            outcome,
-            waiting_since,
-            detail: None,
-            message: None,
-            program_status: false,
-            interrupted_since: None,
-        }
-    }
-
-    #[test]
-    fn elapsed_time_uses_seconds_then_minutes_then_hours() {
-        assert_eq!(format_elapsed(0), "0s");
-        assert_eq!(format_elapsed(59_000), "59s");
-        assert_eq!(format_elapsed(60_000), "1m");
-        assert_eq!(format_elapsed(3_599_000), "59m");
-        assert_eq!(format_elapsed(3_600_000), "1h 0m");
-        assert_eq!(format_elapsed(4_320_000), "1h 12m");
-        assert_eq!(format_elapsed(86_400_000), "24h 0m");
-    }
-
-    #[test]
-    fn program_status_is_exact_and_blocked_message_uses_the_existing_detail_label() {
-        let mut status = AgentStatus {
-            lifecycle: Lifecycle::Running,
-            observation: AgentObservation {
-                activity: Activity::Working,
-                source: ObservationSource::Baseline,
-                program_status: Some(runner_core::protocol::status::ProgramStatusEvidence {
-                    message: Some("Allow this command?".into()),
-                }),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let working = StatusPresentation::new(&status);
-        assert!(!working.estimated);
-        assert!(working.program_status);
-        status.observation.interactions.push(HumanInteraction {
-            id: "program-status:1".into(),
-            reason: WaitReason::Approval,
-            owners: Vec::new(),
-            since: 0,
-        });
-        let blocked = StatusPresentation::new(&status);
-        assert_eq!(
-            blocked.visible_short_label_at(480., 120_000).as_deref(),
-            Some("Approval needed · Allow this command?")
-        );
-        assert!(blocked.tooltip_at(120_000).contains("Allow this command?"));
-        assert!(blocked.tooltip_at(120_000).ends_with("2m"));
-    }
-
-    #[test]
-    fn idle_tooltip_distinguishes_only_an_interrupted_outcome() {
-        for outcome in [
-            None,
-            Some(TurnOutcome::Completed),
-            Some(TurnOutcome::Failed),
-        ] {
-            assert_eq!(
-                presentation(StatusKind::Idle, outcome, None).tooltip_at(0),
-                "Idle"
-            );
-        }
-        let interrupted = presentation(StatusKind::Idle, Some(TurnOutcome::Interrupted), None);
-        assert_eq!(
-            interrupted.tooltip_at(0),
-            "Idle · Last response interrupted"
-        );
-        assert_eq!(interrupted.short_label_at(0).text(), "Idle · Interrupted");
-        assert_eq!(
-            StatusPresentation {
-                estimated: true,
-                ..interrupted
-            }
-            .tooltip_at(0),
-            "Idle · estimated from terminal activity"
-        );
-    }
-
-    #[test]
-    fn an_interrupted_member_reads_interrupted_in_place_of_idle_until_it_works() {
-        let mut status = AgentStatus {
-            lifecycle: Lifecycle::Running,
-            observation: AgentObservation {
-                activity: Activity::Idle,
-                source: ObservationSource::Hook,
-                ..Default::default()
-            },
-            interrupted_since: Some(1_767_225_600_000),
-            ..Default::default()
-        };
-        let interrupted = StatusPresentation::new(&status);
-        assert_eq!(interrupted.kind, StatusKind::Interrupted);
-        assert_eq!(interrupted.label(), "Interrupted");
-        assert!(interrupted.warns());
-        let time = chrono::Local
-            .timestamp_millis_opt(1_767_225_600_000)
-            .unwrap()
-            .format("%-I:%M %p");
-        assert_eq!(
-            interrupted.tooltip_at(0),
-            format!("Interrupted by a Runner restart at {time}; message it to continue.")
-        );
-        status.observation.activity = Activity::Working;
-        assert_eq!(StatusPresentation::new(&status).kind, StatusKind::Working);
-        status.observation.activity = Activity::Idle;
-        status.lifecycle = Lifecycle::Stopped;
-        assert_eq!(StatusPresentation::new(&status).kind, StatusKind::Stopped);
-    }
-
-    #[test]
-    fn wait_tooltips_and_card_subtitles_use_the_oldest_interaction() {
-        let mut status = AgentStatus {
-            lifecycle: Lifecycle::Running,
-            observation: AgentObservation {
-                activity: Activity::Working,
-                source: ObservationSource::Hook,
-                interactions: vec![
-                    HumanInteraction {
-                        id: "oldest".into(),
-                        reason: WaitReason::Approval,
-                        owners: vec![],
-                        since: 0,
-                    },
-                    HumanInteraction {
-                        id: "newer".into(),
-                        reason: WaitReason::Answer,
-                        owners: vec![],
-                        since: 30_000,
-                    },
-                ],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let approval = StatusPresentation::new(&status);
-        for (now, elapsed) in [
-            (0, "0s"),
-            (59_000, "59s"),
-            (60_000, "1m"),
-            (3_599_000, "59m"),
-            (3_600_000, "1h 0m"),
-            (4_320_000, "1h 12m"),
-            (86_400_000, "24h 0m"),
-        ] {
-            assert_eq!(
-                approval.tooltip_at(now),
-                format!("Waiting for you to approve a command or plan · {elapsed}")
-            );
-        }
-        assert_eq!(approval.short_label_at(59_999).text(), "Approval needed");
-        assert_eq!(
-            approval.short_label_at(120_000).text(),
-            "Approval needed · 2m"
-        );
-
-        status.observation.interactions[0].reason = WaitReason::Answer;
-        let answer = StatusPresentation::new(&status);
-        assert_eq!(answer.tooltip_at(45_000), "Waiting for your answer · 45s");
-        assert_eq!(
-            answer.short_label_at(4_320_000).text(),
-            "Answer needed · 1h 12m"
-        );
-
-        status.observation.interactions[0].reason = WaitReason::Unknown;
-        let needs_you = StatusPresentation::new(&status);
-        assert_eq!(
-            needs_you.tooltip_at(120_000),
-            "Waiting for your input in the terminal · 2m"
-        );
-        assert_eq!(needs_you.short_label_at(120_000).text(), "Needs you · 2m");
-    }
-
-    #[test]
-    fn working_detail_uses_shared_short_labels_and_full_tooltips() {
-        let plain = presentation(StatusKind::Working, None, None);
-        assert_eq!(plain.tooltip_at(0), "Working");
-        assert_eq!(plain.short_label_at(0).text(), "Working");
-
-        for (detail, label) in [
-            (WorkDetail::UsingTools, "Using tools"),
-            (WorkDetail::CompactingContext, "Compacting context"),
-        ] {
-            let detailed = StatusPresentation {
-                detail: Some(detail),
-                ..plain.clone()
-            };
-            assert_eq!(detailed.label(), "Working");
-            assert_eq!(detailed.tooltip_at(0), format!("Working · {label}"));
-            assert_eq!(
-                detailed.short_label_at(0).text(),
-                format!("Working · {label}")
-            );
-            let estimated = StatusPresentation {
-                estimated: true,
-                ..detailed
-            };
-            assert_eq!(
-                estimated.tooltip_at(0),
-                "Working · estimated from terminal activity"
-            );
-            assert_eq!(estimated.short_label_at(0).text(), "Working");
-        }
-    }
-
-    #[test]
-    fn header_uses_the_shared_short_label_and_drops_detail_first() {
-        let working = StatusPresentation {
-            detail: Some(WorkDetail::CompactingContext),
-            ..presentation(StatusKind::Working, None, None)
-        };
-        assert_eq!(
-            working.visible_short_label_at(560., 0),
-            Some("Working · Compacting context".into())
-        );
-        assert_eq!(
-            working.visible_short_label_at(559., 0),
-            Some("Working".into())
-        );
-        assert_eq!(working.visible_short_label_at(479., 0), None);
-
-        let approval = presentation(StatusKind::Approval, None, Some(0));
-        assert_eq!(
-            approval.visible_short_label_at(400., 120_000),
-            Some("Approval needed · 2m".into())
-        );
-        assert_eq!(
-            approval.visible_short_label_at(399., 120_000),
-            Some("Approval needed".into())
-        );
-        assert_eq!(approval.visible_short_label_at(319., 120_000), None);
-    }
-
-    #[test]
-    fn idle_shares_one_label_and_narrow_labels_preserve_attention() {
-        let mut status = AgentStatus {
-            lifecycle: Lifecycle::Running,
-            observation: AgentObservation {
-                activity: Activity::Idle,
-                source: ObservationSource::Baseline,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let presentation = StatusPresentation::new(&status);
-        assert_eq!(presentation.kind, StatusKind::Idle);
-        assert_eq!(presentation.label(), "Idle");
-        assert!(presentation.estimated);
-        assert_eq!(
-            presentation.tooltip(),
-            "Idle · estimated from terminal activity"
-        );
-        assert!(!presentation.shows_label(360.));
-        status.observation.activity = Activity::Ready;
-        status.observation.source = ObservationSource::Hook;
-        let confirmed = StatusPresentation::new(&status);
-        assert_eq!(confirmed.kind, presentation.kind);
-        assert_eq!(confirmed.label(), presentation.label());
-        assert!(!confirmed.estimated);
-        assert_eq!(confirmed.tooltip(), "Idle");
-        let approval = StatusPresentation {
-            kind: StatusKind::Approval,
-            estimated: false,
-            exit_code: None,
-            outcome: None,
-            waiting_since: None,
-            detail: None,
-            message: None,
-            program_status: false,
-            interrupted_since: None,
-        };
-        assert!(approval.shows_label(360.));
-        assert!(!approval.shows_label(296.));
-    }
-}
+#[path = "agent_status_tests.rs"]
+mod tests;
 
 #[derive(Clone, Debug, Default)]
 pub struct StatusRollup {
@@ -1841,6 +1542,110 @@ mod pane_control_tests {
                 );
                 assert!((label.left() - row.left() - px(18. * zoom)).abs() < px(0.5));
             }
+        }
+    }
+
+    #[test]
+    fn transcript_interrupted_outcome_renders_interrupted_with_or_without_program_status() {
+        use runner_core::protocol::status::{
+            Activity, AgentObservation, AgentStatus, Lifecycle, ObservationSource,
+            ProgramStatusEvidence, TurnOutcome,
+        };
+        for program_status in [
+            Some(ProgramStatusEvidence {
+                message: None,
+                background_tasks: 0,
+            }),
+            None,
+        ] {
+            let status = AgentStatus {
+                lifecycle: Lifecycle::Running,
+                observation: AgentObservation {
+                    activity: Activity::Idle,
+                    source: ObservationSource::Baseline,
+                    outcome: Some(TurnOutcome::Interrupted),
+                    program_status,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let presentation = StatusPresentation::new(&status);
+            assert_eq!(presentation.kind, StatusKind::Idle);
+            assert!(!presentation.estimated);
+            assert_eq!(
+                presentation.short_label_at(0).text(),
+                format!(
+                    "{} · {}",
+                    crate::i18n::text("ui.idle"),
+                    crate::i18n::text("ui.interrupted")
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn background_tasks_add_detail_text_without_changing_root_status() {
+        use runner_core::protocol::status::{
+            Activity, AgentObservation, AgentStatus, Lifecycle, ObservationSource,
+            ProgramStatusEvidence, TurnOutcome,
+        };
+        for (activity, outcome, count, expected_short, expected_tooltip) in [
+            (
+                Activity::Idle,
+                Some(TurnOutcome::Completed),
+                1,
+                "Idle · 1 background task",
+                "Idle · 1 background task",
+            ),
+            (
+                Activity::Idle,
+                None,
+                2,
+                "Idle · 2 background tasks",
+                "Idle · 2 background tasks",
+            ),
+            (
+                Activity::Working,
+                None,
+                2,
+                "Working · 2 background tasks",
+                "Working · 2 background tasks",
+            ),
+        ] {
+            let status = AgentStatus {
+                lifecycle: Lifecycle::Running,
+                observation: AgentObservation {
+                    activity,
+                    source: ObservationSource::Baseline,
+                    outcome,
+                    program_status: Some(ProgramStatusEvidence {
+                        message: None,
+                        background_tasks: count,
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let presentation = StatusPresentation::new(&status);
+            assert_eq!(
+                presentation.kind,
+                if activity == Activity::Working {
+                    StatusKind::Working
+                } else {
+                    StatusKind::Idle
+                }
+            );
+            assert!(!presentation.estimated);
+            assert_eq!(presentation.short_label_at(0).text(), expected_short);
+            assert_eq!(presentation.tooltip_at(0), expected_tooltip);
+            assert_eq!(
+                presentation.visible_short_label_at(560., 0).as_deref(),
+                Some(expected_short)
+            );
+            assert_eq!(
+                presentation.visible_short_label_at(559., 0).as_deref(),
+                Some(presentation.label())
+            );
         }
     }
 }

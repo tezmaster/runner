@@ -105,6 +105,10 @@ impl FrontPageClient {
         self.access.is_some()
     }
 
+    pub(crate) fn local_daemon(&self) -> &DaemonClient {
+        &self.daemon
+    }
+
     pub(crate) fn supports(&self, features: &[&str]) -> bool {
         self.access
             .as_ref()
@@ -251,10 +255,12 @@ impl FrontPageClient {
             speed,
             project,
             cwd,
+            worktree,
             size,
+            initial_prompt,
         } = input;
         if !self.is_remote() {
-            let scope = runner_core::protocol::project::ProjectScope::or_root(project);
+            let scope = runner_core::protocol::project::ProjectScope::or_root(project.clone());
             let speed = speed.map(|s| {
                 if s == "fast" {
                     runner_core::protocol::model::CodexSpeed::Fast
@@ -262,6 +268,27 @@ impl FrontPageClient {
                     runner_core::protocol::model::CodexSpeed::Standard
                 }
             });
+            if initial_prompt.is_some() || worktree.is_some() {
+                let output = self.daemon.session_start_chat(
+                    runner_core::protocol::StartDirectSessionArgs {
+                        role_id: role,
+                        runtime: runtime
+                            .as_deref()
+                            .and_then(runner_core::protocol::model::Runtime::parse),
+                        model,
+                        effort,
+                        speed,
+                        project_id: project,
+                        cwd,
+                        worktree,
+                        scope: Some(scope),
+                        cols: Some(size.0),
+                        rows: Some(size.1),
+                        initial_prompt,
+                    },
+                )?;
+                return Ok(output.session.id);
+            }
             return if let Some(role) = role {
                 self.daemon
                     .session_start_direct_with_speed(
@@ -291,6 +318,33 @@ impl FrontPageClient {
                     .map(|s| s.session.id)
             };
         }
+        self.start_chat_remote(ChatStart {
+            role,
+            runtime,
+            model,
+            effort,
+            speed,
+            project,
+            cwd,
+            worktree: None,
+            size,
+            initial_prompt: None,
+        })
+    }
+
+    fn start_chat_remote(&self, input: ChatStart) -> ClientResult<String> {
+        let ChatStart {
+            role,
+            runtime,
+            model,
+            effort,
+            speed,
+            project,
+            cwd,
+            worktree: _,
+            size,
+            initial_prompt: _,
+        } = input;
         self.action::<SessionResult>(
             "startChat",
             ActionRequest::StartChat {
@@ -388,6 +442,7 @@ impl FrontPageClient {
         &self,
         project: Option<String>,
         cwd: Option<String>,
+        worktree: Option<runner_core::protocol::worktree::WorktreeSpec>,
         size: (u16, u16),
     ) -> ClientResult<String> {
         if !self.is_remote() {
@@ -398,6 +453,7 @@ impl FrontPageClient {
                     cwd,
                     Some(size.0),
                     Some(size.1),
+                    worktree,
                 )
                 .map(|s| s.id);
         }
@@ -443,7 +499,9 @@ impl FrontPageClient {
             speed: None,
             project: None,
             cwd,
+            worktree: None,
             size,
+            initial_prompt: None,
         })
     }
 
@@ -498,13 +556,23 @@ impl FrontPageClient {
         size: (u16, u16),
         launch_claim: bool,
     ) -> ClientResult<String> {
+        self.resume_session_with_options(session, size, launch_claim, false)
+    }
+
+    pub(crate) fn resume_session_with_options(
+        &self,
+        session: &str,
+        size: (u16, u16),
+        launch_claim: bool,
+        restore_in_main: bool,
+    ) -> ClientResult<String> {
         if !self.is_remote() {
             return if launch_claim {
                 self.daemon
                     .session_resume_on_launch(session, Some(size.0), Some(size.1))
             } else {
                 self.daemon
-                    .session_resume(session, Some(size.0), Some(size.1))
+                    .session_resume(session, Some(size.0), Some(size.1), restore_in_main)
             }
             .map(|session| session.id);
         }
@@ -800,6 +868,84 @@ impl FrontPageClient {
         .map(|()| None)
     }
 
+    pub(crate) fn mission_add_role(
+        &self,
+        input: runner_core::protocol::mission::MissionAddRoleInput,
+        size: Option<(u16, u16)>,
+    ) -> ClientResult<runner_core::protocol::mission::MissionRoleChange> {
+        if !self.is_remote() {
+            return self.daemon.mission_add_role(input);
+        }
+        if !self.supports(&["catalog", "addMissionRole"]) {
+            return Err(ClientError::msg(
+                "This action is unavailable on the selected computer.",
+            ));
+        }
+        #[derive(serde::Deserialize)]
+        struct RoleChangeResult {
+            mission: String,
+            handle: String,
+            session: String,
+        }
+        let (cols, rows) = size.unwrap_or((80, 24));
+        self.action::<RoleChangeResult>(
+            "addMissionRole",
+            ActionRequest::AddMissionRole {
+                id: 0,
+                mission: input.mission_id,
+                role: input.role_id,
+                handle: input.handle,
+                runtime: input.runtime.map(|runtime| runtime.key().into()),
+                model: input.model,
+                effort: input.effort,
+                speed: input.speed.map(|speed| {
+                    match speed {
+                        runner_core::protocol::model::CodexSpeed::Standard => "standard",
+                        runner_core::protocol::model::CodexSpeed::Fast => "fast",
+                    }
+                    .into()
+                }),
+                task: input.task,
+                cols,
+                rows,
+            },
+        )
+        .map(|result| runner_core::protocol::mission::MissionRoleChange {
+            mission_id: result.mission,
+            handle: result.handle,
+            session_id: result.session,
+        })
+    }
+
+    pub(crate) fn mission_remove_role(
+        &self,
+        mission_id: &str,
+        handle: &str,
+    ) -> ClientResult<runner_core::protocol::mission::MissionRoleChange> {
+        if !self.is_remote() {
+            return self.daemon.mission_remove_role(mission_id, handle);
+        }
+        #[derive(serde::Deserialize)]
+        struct RoleChangeResult {
+            mission: String,
+            handle: String,
+            session: String,
+        }
+        self.action::<RoleChangeResult>(
+            "removeMissionRole",
+            ActionRequest::RemoveMissionRole {
+                id: 0,
+                mission: mission_id.into(),
+                handle: handle.into(),
+            },
+        )
+        .map(|result| runner_core::protocol::mission::MissionRoleChange {
+            mission_id: result.mission,
+            handle: result.handle,
+            session_id: result.session,
+        })
+    }
+
     pub(crate) fn archive_mission_state(
         &self,
         mission: String,
@@ -954,8 +1100,22 @@ impl FrontPageClient {
         mission: String,
         size: (u16, u16),
     ) -> ClientResult<MissionResume> {
+        self.resume_mission_state_with_options(mission, size, false)
+    }
+
+    pub(crate) fn resume_mission_state_with_options(
+        &self,
+        mission: String,
+        size: (u16, u16),
+        restore_in_main: bool,
+    ) -> ClientResult<MissionResume> {
         if !self.is_remote() {
-            return super::local::resume_mission(&self.daemon, &mission, size);
+            return super::local::resume_mission_with_options(
+                &self.daemon,
+                &mission,
+                size,
+                restore_in_main,
+            );
         }
         #[derive(serde::Deserialize)]
         struct Resumed {
@@ -996,6 +1156,7 @@ impl FrontPageClient {
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn start_mission(
         &self,
         crew: String,
@@ -1003,6 +1164,7 @@ impl FrontPageClient {
         goal: Option<String>,
         project: Option<String>,
         cwd: Option<String>,
+        worktree: Option<runner_core::protocol::worktree::WorktreeSpec>,
         size: (u16, u16),
     ) -> ClientResult<String> {
         if !self.is_remote() {
@@ -1015,6 +1177,7 @@ impl FrontPageClient {
                         title,
                         goal_override: goal,
                         cwd,
+                        worktree,
                         started_by_session_id: None,
                         no_report: false,
                     },
@@ -1229,7 +1392,9 @@ pub(crate) struct ChatStart {
     pub(crate) speed: Option<String>,
     pub(crate) project: Option<String>,
     pub(crate) cwd: Option<String>,
+    pub(crate) worktree: Option<runner_core::protocol::worktree::WorktreeSpec>,
     pub(crate) size: (u16, u16),
+    pub(crate) initial_prompt: Option<String>,
 }
 
 pub(crate) struct MissionResume {

@@ -34,6 +34,26 @@ impl Runtime {
         Self::Shell,
     ];
 
+    /// Priority order used in onboarding and starter-crew ranking.
+    pub const SETUP_ORDER: [Self; 9] = [
+        Self::ClaudeCode,
+        Self::Codex,
+        Self::Antigravity,
+        Self::Pi,
+        Self::Copilot,
+        Self::Cursor,
+        Self::OpenCode,
+        Self::Grok,
+        Self::Trae,
+    ];
+
+    pub fn setup_rank(self) -> usize {
+        Self::SETUP_ORDER
+            .iter()
+            .position(|candidate| *candidate == self)
+            .unwrap_or(Self::SETUP_ORDER.len())
+    }
+
     pub fn key(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-code",
@@ -60,7 +80,7 @@ impl Runtime {
             Self::Trae => "TRAE CLI",
             Self::Cursor => "Cursor",
             Self::Grok => "Grok",
-            Self::OpenCode => "OpenCode",
+            Self::OpenCode => "OpenCode v2",
             Self::Muse => "Muse Code",
             Self::Shell => "Shell",
         }
@@ -143,5 +163,83 @@ mod tests {
         assert_eq!(roots.len(), crate::RUNNER_SKILL_ROOTS.len());
         assert_eq!(Runtime::parse("aider-future"), None);
         assert!(serde_json::from_str::<Runtime>("\"aider-future\"").is_err());
+    }
+
+    #[test]
+    fn opencode_v2_display_and_catalog_metadata_keep_wire_ids_intact() {
+        assert_eq!(Runtime::OpenCode.display_name(), "OpenCode v2");
+        assert_eq!(Runtime::OpenCode.key(), "opencode");
+        let catalog = crate::protocol::runtime_metadata::opencode::catalog().unwrap();
+        assert_eq!(catalog.display_name, "OpenCode v2");
+        assert_eq!(catalog.min_version, Some("2.1.0"));
+        assert_eq!(catalog.install_url, "https://opencode.ai/v2/docs");
+        assert_eq!(catalog.update_args, &["upgrade"]);
+        assert!(
+            !crate::protocol::runtime_metadata::runtime_updatable_for_version(
+                Runtime::OpenCode,
+                Some("1.19.5")
+            )
+        );
+        assert!(
+            !crate::protocol::runtime_metadata::runtime_updatable_for_version(
+                Runtime::OpenCode,
+                Some("2.0.0-rc.1")
+            )
+        );
+        assert!(
+            crate::protocol::runtime_metadata::runtime_updatable_for_version(
+                Runtime::OpenCode,
+                Some("2.0.0")
+            )
+        );
+        assert!(
+            crate::protocol::runtime_metadata::runtime_updatable_for_version(
+                Runtime::OpenCode,
+                Some("2.1.0-rc.1")
+            )
+        );
+        assert!(
+            crate::protocol::runtime_metadata::runtime_updatable_for_version(
+                Runtime::OpenCode,
+                Some("2.0.29")
+            )
+        );
+        let grok = crate::protocol::runtime_metadata::grok::catalog().unwrap();
+        assert_eq!(grok.min_version, Some("1.0.89"));
+        assert_eq!(grok.update_args, &["update"]);
+        assert!(
+            crate::protocol::runtime_metadata::runtime_updatable_for_version(
+                Runtime::Grok,
+                Some("1.0.88")
+            )
+        );
+        let agy = crate::protocol::runtime_metadata::antigravity::catalog().unwrap();
+        assert_eq!(agy.min_version, Some("1.5.8"));
+        assert_eq!(agy.update_args, &["update"]);
+        assert_eq!(agy.npm_package, None);
+        assert_eq!(
+            crate::protocol::runtime_metadata::withhold_below_version(Runtime::Antigravity),
+            None
+        );
+        assert!(
+            crate::protocol::runtime_metadata::runtime_updatable_for_version(
+                Runtime::Antigravity,
+                Some("1.4.7")
+            )
+        );
+        assert!(
+            crate::protocol::runtime_metadata::runtime_updatable_for_version(
+                Runtime::Antigravity,
+                Some("1.5.8")
+            )
+        );
+        assert_eq!(
+            crate::protocol::runtime::npm_install_command(Runtime::Antigravity),
+            None
+        );
+        let client = crate::protocol::McpClientId::OpenCode;
+        assert_eq!(client.key(), "opencode");
+        assert_eq!(client.label(), "OpenCode v2");
+        assert_eq!(serde_json::to_string(&client).unwrap(), "\"OpenCode\"");
     }
 }

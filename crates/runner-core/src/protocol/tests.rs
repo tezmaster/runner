@@ -122,7 +122,10 @@ record!(AgentObservation {
     program_status,
     background
 });
-record!(ProgramStatusEvidence { message });
+record!(ProgramStatusEvidence {
+    message,
+    background_tasks
+});
 record!(StartupError {
     runtime,
     message,
@@ -450,7 +453,8 @@ record!(MissionStatusSnapshot {
     recent_warnings,
     last_event_id,
     last_event_offset,
-    skipped_event_count
+    skipped_event_count,
+    removed_handles
 });
 record!(SessionStatusSnapshot {
     state,
@@ -515,6 +519,7 @@ record!(MissionStart {
     title,
     goal_override,
     cwd,
+    worktree,
     started_by_session_id,
     no_report
 });
@@ -632,6 +637,8 @@ record!(RuntimeCatalogOption {
     supported_efforts
 });
 variant!(RuntimeCommandSource => Self::Override);
+variant!(RuntimeSignInStatus => Self::SignedIn);
+variant!(RuntimeTaskKind => Self::Install);
 record!(RuntimeExecutableStatus {
     launch_options,
     name,
@@ -648,10 +655,15 @@ record!(RuntimeExecutableStatus {
     installed_version,
     available_version,
     min_version,
-    below_minimum
+    below_minimum,
+    sign_in
 });
 variant!(RuntimeRowState => Self::Detected);
-record!(RuntimeStatusResponse { shell, runtimes });
+record!(RuntimeStatusResponse {
+    shell,
+    runtimes,
+    npm_available
+});
 record!(RuntimeUsage { value, error });
 record!(Session {
     id,
@@ -671,6 +683,8 @@ record!(SessionRow {
     live_title,
     handle,
     runtime,
+    agent_model,
+    agent_effort,
     lead,
     agent_session_key
 });
@@ -741,10 +755,40 @@ record!(StartDirectSessionArgs {
     effort,
     speed,
     project_id,
-    cwd
+    cwd,
+    worktree,
+    scope,
+    cols,
+    rows,
+    initial_prompt
+});
+record!(OnboardingStatus {
+    completed,
+    completed_at,
+    has_crews
+});
+record!(TelemetryStatus {
+    enabled,
+    stored_enabled,
+    env_override,
+    dev_build,
+    install_id,
+    payload_preview,
+    endpoint,
+    last_sent_at
+});
+record!(StarterCrewSlotProposal {
+    handle,
+    display_name,
+    runtime
+});
+record!(StarterCrewProposal { name, slots });
+record!(CreateStarterCrewArgs {
+    default_runtime,
+    enabled_runtimes
 });
 record!(StartMissionOutput { mission, goal });
-variant!(Subject => Self::Mission(Sample::sample()));
+variant!(Subject => Self::RemoteChat { computer: Sample::sample(), session: Sample::sample() });
 variant!(TurnOutcome => Self::Completed);
 variant!(UnavailableReason => Self::SignIn);
 record!(UpdateCrewInput {
@@ -837,6 +881,49 @@ record!(WindowEntry {
     focused
 });
 variant!(WorkDetail => Self::UsingTools);
+impl Sample for files::WorktreeKind {
+    fn sample() -> Self {
+        Self::Linked
+    }
+}
+record!(WorktreeSpec { branch, base });
+record!(WorktreeDefaultBase {
+    branch,
+    main_checkout
+});
+variant!(WorktreeNameCheck => Self::NewBranch { base: Sample::sample(), path: Sample::sample() });
+record!(WorktreeItem {
+    path,
+    branch,
+    commit,
+    kind,
+    locked,
+    prunable,
+    managed
+});
+record!(WorktreeList {
+    main_checkout,
+    worktrees
+});
+record!(WorktreeCreated {
+    path,
+    branch,
+    main_checkout,
+    created
+});
+record!(WorktreeRemoved { path, branch });
+variant!(MissingWorktreeBranchState => Self::Surviving);
+variant!(WorktreeCheckout => Self::Git {
+    top: Sample::sample(),
+    main_checkout: Sample::sample(),
+    kind: files::WorktreeKind::sample(),
+    managed: Sample::sample(),
+    branch: Sample::sample(),
+    commit: Sample::sample(),
+    missing: Sample::sample(),
+    missing_branch: Sample::sample(),
+    candidate_branches: Sample::sample(),
+});
 #[test]
 fn a_full_file_index_of_the_costliest_paths_fits_a_frame() {
     for piece in ["\u{1}", "\"", "\\", "a"] {
@@ -892,6 +979,71 @@ impl Sample for MissionRoleChange {
             mission_id: "mission".into(),
             handle: "worker-2".into(),
             session_id: "session".into(),
+        }
+    }
+}
+impl Sample for ExportedTemplate {
+    fn sample() -> Self {
+        Self {
+            filename: "codex-trio.crew.toml".into(),
+            toml: "version = 1\nkind = \"crew\"\n".into(),
+        }
+    }
+}
+impl Sample for TemplatePreview {
+    fn sample() -> Self {
+        Self::Valid(Box::new(TemplatePreviewPlan {
+            version: 1,
+            template: Template::Role(crate::template::StandaloneRoleTemplate {
+                meta: TemplateMeta::default(),
+                role: crate::template::RoleTemplate {
+                    handle: "coder".into(),
+                    display_name: "Coder".into(),
+                    runtime: Runtime::Codex,
+                    model: Some("gpt-6.2-astra".into()),
+                    effort: Some("high".into()),
+                    codex_speed: Some(CodexSpeed::Fast),
+                    system_prompt: Some("Write code.".into()),
+                },
+            }),
+            suggested_crew_name: None,
+            planned_roles: vec![PlannedRole {
+                template_handle: "coder".into(),
+                planned_handle: "coder-2".into(),
+                auto_suffixed: true,
+                display_name: "Coder".into(),
+                runtime: Runtime::Codex,
+                runtime_installed: true,
+                model: Some("gpt-6.2-astra".into()),
+                effort: Some("high".into()),
+                codex_speed: Some(CodexSpeed::Fast),
+                prompt_bytes: 11,
+                prompt_lines: 1,
+            }],
+            planned_slots: Vec::new(),
+            installed_runtimes: vec![Runtime::Codex, Runtime::ClaudeCode],
+        }))
+    }
+}
+impl Sample for TemplateImportInput {
+    fn sample() -> Self {
+        Self {
+            toml: "version = 1\nkind = \"role\"\n".into(),
+            crew_name: Some("My Crew".into()),
+            role_display_name: Some("Coder".into()),
+            role_handle: Some("coder-2".into()),
+            runtime_overrides: BTreeMap::from([("coder".into(), Runtime::ClaudeCode)]),
+        }
+    }
+}
+impl Sample for TemplateImportResult {
+    fn sample() -> Self {
+        Self {
+            kind: TemplateKind::Crew,
+            crew: Some(Crew::sample()),
+            roles: vec![Role::sample()],
+            slots: vec![Slot::sample()],
+            uninstalled_runtimes: vec![Runtime::Pi],
         }
     }
 }
@@ -1045,9 +1197,12 @@ impl Sample for files::FilesRootOutcome {
                 worktree: files::WorktreeKind::Linked,
                 branch: Some("feat/634".into()),
                 commit: None,
+                worktrees: Sample::sample(),
             }),
             cwd: Some("src/deep".into()),
             source: files::FilesRootSource::Saved,
+            own_checkout_top: Some(PathBuf::sample()),
+            removed_checkout: Some("feat/1345".into()),
         })
     }
 }
@@ -1083,6 +1238,7 @@ impl Sample for files::WorktreeEntry {
             kind: files::WorktreeKind::Main,
             locked: true,
             prunable: true,
+            uncommitted: Some(2),
         }
     }
 }
@@ -1091,6 +1247,14 @@ impl Sample for files::FileIndex {
         Self {
             paths: vec!["src/样例.rs".into()],
             truncated: true,
+        }
+    }
+}
+impl Sample for files::FileStamp {
+    fn sample() -> Self {
+        Self {
+            size: 3,
+            modified: Some(Sample::sample()),
         }
     }
 }
@@ -1128,8 +1292,28 @@ impl Sample for changes::ChangesCommits {
             branch: Sample::sample(),
             head_commit: Sample::sample(),
             base: Sample::sample(),
+            auto_base: Some("origin/main".into()),
+            base_missing: true,
             commits: Sample::sample(),
             total: Sample::sample(),
+            worktrees: Sample::sample(),
+        }
+    }
+}
+impl Sample for changes::RemoteBranches {
+    fn sample() -> Self {
+        Self {
+            remote: "origin".into(),
+            branches: vec!["origin/main".into(), "origin/feat/1345".into()],
+        }
+    }
+}
+impl Sample for changes::ChangesBranches {
+    fn sample() -> Self {
+        Self {
+            local: vec!["main".into(), "feat/1345".into()],
+            remotes: Sample::sample(),
+            upstream: Some("refs/remotes/origin/feat/1345".into()),
         }
     }
 }
@@ -1244,12 +1428,45 @@ impl Sample for changes::ChangesViewed {
 #[test]
 fn changes_variants_cross_json() {
     round_trip(changes::ChangesTarget::Uncommitted);
+    round_trip(changes::ChangesTarget::Branch);
     round_trip(changes::ChangesTarget::Commit("deadbeef".into()));
     round_trip(changes::DiffCounts::Binary);
     round_trip(changes::DiffBody::Binary {
         old_size: Some(12),
         new_size: None,
+        old: None,
+        new: None,
     });
+    round_trip(changes::DiffBody::Binary {
+        old_size: Some(4),
+        new_size: Some(5),
+        old: Some(crate::companion::TerminalBytes(vec![1, 2, 3, 4])),
+        new: Some(crate::companion::TerminalBytes(vec![5, 6, 7, 8, 9])),
+    });
+    let binary_without_bytes = serde_json::to_value(changes::DiffBody::Binary {
+        old_size: Some(12),
+        new_size: Some(24),
+        old: None,
+        new: None,
+    })
+    .unwrap();
+    assert!(binary_without_bytes.get("old").is_none());
+    assert!(binary_without_bytes.get("new").is_none());
+    let legacy_binary: changes::DiffBody = serde_json::from_value(serde_json::json!({
+        "kind": "binary",
+        "old_size": 12,
+        "new_size": 24
+    }))
+    .unwrap();
+    assert_eq!(
+        legacy_binary,
+        changes::DiffBody::Binary {
+            old_size: Some(12),
+            new_size: Some(24),
+            old: None,
+            new: None,
+        }
+    );
     round_trip(changes::DiffBody::TooLarge {
         old_size: Some(11_000_000),
         new_size: Some(20),
@@ -1263,6 +1480,77 @@ fn changes_variants_cross_json() {
         new_commit: Some("def".into()),
     });
     round_trip(changes::ChangesViewed::sample());
+    round_trip(changes::ChangesBranches::sample());
+
+    let legacy_commits_req: Request = serde_json::from_value(serde_json::json!({
+        "changes_commits": { "root": "/repo" }
+    }))
+    .unwrap();
+    assert!(matches!(
+        legacy_commits_req,
+        Request::changes_commits { base: None, .. }
+    ));
+    let legacy_files_req: Request = serde_json::from_value(serde_json::json!({
+        "changes_files": { "root": "/repo", "target": { "kind": "branch" } }
+    }))
+    .unwrap();
+    assert!(matches!(
+        legacy_files_req,
+        Request::changes_files { base: None, .. }
+    ));
+    let legacy_diff_req: Request = serde_json::from_value(serde_json::json!({
+        "changes_diff": { "root": "/repo", "target": { "kind": "branch" }, "path": "a.rs" }
+    }))
+    .unwrap();
+    assert!(matches!(
+        legacy_diff_req,
+        Request::changes_diff {
+            base: None,
+            want_bytes: None,
+            ..
+        }
+    ));
+
+    let legacy_commits: changes::ChangesCommits = serde_json::from_value(serde_json::json!({
+        "checkout_top": "/repo",
+        "branch": "main",
+        "head_commit": "abc1234",
+        "base": "origin/main",
+        "commits": [],
+        "total": 0
+    }))
+    .unwrap();
+    assert_eq!(legacy_commits.auto_base, None);
+    assert!(!legacy_commits.base_missing);
+    assert!(legacy_commits.worktrees.is_empty());
+
+    let legacy_worktree: files::WorktreeEntry = serde_json::from_value(serde_json::json!({
+        "path": "/repo",
+        "branch": "main",
+        "commit": "abc1234",
+        "kind": "main",
+        "locked": false,
+        "prunable": false
+    }))
+    .unwrap();
+    assert_eq!(legacy_worktree.uncommitted, None);
+
+    let legacy_root: files::FilesRoot = serde_json::from_value(serde_json::json!({
+        "path": "/repo",
+        "name": "repo",
+        "git": {
+            "top": "/repo",
+            "worktree": "main",
+            "branch": "main",
+            "commit": "abc1234"
+        },
+        "cwd": null,
+        "source": "own"
+    }))
+    .unwrap();
+    assert_eq!(legacy_root.own_checkout_top, None);
+    assert_eq!(legacy_root.removed_checkout, None);
+    assert!(legacy_root.git.unwrap().worktrees.is_empty());
 }
 
 impl Sample for RuntimeLaunchOptions {
@@ -1309,6 +1597,23 @@ fn optional_catalog_account_preserves_older_requests() {
     assert_eq!(old_options.custom_flags, "");
     assert!(old_options.bypass);
     assert!(!old_options.remote_plugin_catalog);
+    assert!(!old_options.tui_workspace);
+    let mut options = RuntimeLaunchOptions::default();
+    assert!(!options.tui_workspace);
+    assert!(!options.get(RuntimeLaunchOption::TuiWorkspace));
+    options.set(RuntimeLaunchOption::TuiWorkspace, true);
+    assert!(options.tui_workspace);
+    assert!(options.get(RuntimeLaunchOption::TuiWorkspace));
+    round_trip(options);
+    round_trip(RuntimeLaunchOption::TuiWorkspace);
+    round_trip(RuntimeCommandNote::TuiWorkspaceOff);
+    for runtime in Runtime::ALL {
+        assert_eq!(
+            RuntimeLaunchOption::TuiWorkspace.supported(runtime),
+            runtime == Runtime::Codex,
+            "{runtime:?}"
+        );
+    }
     let old_preview: RuntimeCommandPreview =
         serde_json::from_value(serde_json::json!({"lines": []})).unwrap();
     assert_eq!(old_preview.custom_flags_warning, None);
@@ -1322,6 +1627,7 @@ variant!(RuntimeUpdateState => Self::Running);
 record!(RuntimeUpdateTask {
     id,
     runtime,
+    kind,
     from_version,
     to_version,
     state,
@@ -1331,3 +1637,201 @@ record!(RuntimeUpdateTask {
     installed_version,
     running_sessions
 });
+
+#[test]
+fn onboarding_and_install_protocol_fields_default_on_older_payloads() {
+    let legacy_task: RuntimeUpdateTask = serde_json::from_value(serde_json::json!({
+        "id": "task-1",
+        "runtime": "codex",
+        "from_version": "0.1.0",
+        "to_version": "0.2.0",
+        "state": "running",
+        "step": "Updating",
+        "message": null,
+        "exit_code": null,
+        "installed_version": null,
+        "running_sessions": 0
+    }))
+    .unwrap();
+    assert_eq!(legacy_task.kind, RuntimeTaskKind::Update);
+
+    let legacy_status: RuntimeStatusResponse = serde_json::from_value(serde_json::json!({
+        "shell": ShellDiscoveryStatus::sample(),
+        "runtimes": [{
+            "name": "claude-code",
+            "display_name": "Claude Code",
+            "command": "claude",
+            "default_model": null,
+            "default_effort": null,
+            "detected_path": null,
+            "override_path": null,
+            "effective_command": null,
+            "effective_source": null,
+            "state": "not_found",
+            "invalid_reason": null,
+            "installed_version": null,
+            "available_version": null
+        }]
+    }))
+    .unwrap();
+    assert!(!legacy_status.npm_available);
+    assert_eq!(
+        legacy_status.runtimes[0].sign_in,
+        RuntimeSignInStatus::Unknown
+    );
+
+    let legacy_direct: StartDirectSessionArgs =
+        serde_json::from_value(serde_json::json!({"runtime": "codex"})).unwrap();
+    assert_eq!(legacy_direct.scope, None);
+    assert_eq!(legacy_direct.worktree, None);
+    assert_eq!(legacy_direct.cols, None);
+    assert_eq!(legacy_direct.rows, None);
+    assert_eq!(legacy_direct.initial_prompt, None);
+
+    let legacy_mission_input: StartMissionInput = serde_json::from_value(serde_json::json!({
+        "crew_id": "c1",
+        "title": "legacy mission"
+    }))
+    .unwrap();
+    assert_eq!(legacy_mission_input.worktree, None);
+    assert_eq!(MissionStart::from(legacy_mission_input).worktree, None);
+
+    let legacy_shell: Request = serde_json::from_value(serde_json::json!({
+        "session_start_shell_in": {
+            "scope": "Infer",
+            "cwd": null,
+            "cols": null,
+            "rows": null
+        }
+    }))
+    .unwrap();
+    assert!(matches!(
+        legacy_shell,
+        Request::session_start_shell_in { worktree: None, .. }
+    ));
+
+    let legacy_session_unarchive: Request = serde_json::from_value(serde_json::json!({
+        "session_unarchive": { "session_id": "s1" }
+    }))
+    .unwrap();
+    assert!(matches!(
+        legacy_session_unarchive,
+        Request::session_unarchive {
+            restore_in_main: None,
+            ..
+        }
+    ));
+
+    let legacy_mission_unarchive: Request = serde_json::from_value(serde_json::json!({
+        "mission_unarchive": { "id": "m1" }
+    }))
+    .unwrap();
+    assert!(matches!(
+        legacy_mission_unarchive,
+        Request::mission_unarchive {
+            restore_in_main: None,
+            ..
+        }
+    ));
+
+    let legacy_mission_unarchive_impl: Request = serde_json::from_value(serde_json::json!({
+        "mission_unarchive_impl": { "id": "m1" }
+    }))
+    .unwrap();
+    assert!(matches!(
+        legacy_mission_unarchive_impl,
+        Request::mission_unarchive_impl {
+            restore_in_main: None,
+            ..
+        }
+    ));
+
+    let legacy_session_resume: Request = serde_json::from_value(serde_json::json!({
+        "session_resume": { "session_id": "s1", "cols": 80, "rows": 24 }
+    }))
+    .unwrap();
+    assert!(matches!(
+        legacy_session_resume,
+        Request::session_resume {
+            restore_in_main: None,
+            ..
+        }
+    ));
+
+    round_trip(Request::session_unarchive {
+        session_id: "s1".into(),
+        restore_in_main: Some(true),
+    });
+    round_trip(Request::mission_unarchive {
+        id: "m1".into(),
+        restore_in_main: Some(true),
+    });
+    round_trip(Request::mission_unarchive_impl {
+        id: "m1".into(),
+        restore_in_main: Some(true),
+    });
+    round_trip(Request::session_resume {
+        session_id: "s1".into(),
+        cols: Some(80),
+        rows: Some(24),
+        restore_in_main: Some(true),
+    });
+}
+
+#[test]
+fn window_subjects_preserve_adjacently_tagged_shapes_across_local_and_remote_variants() {
+    for (subject, expected) in [
+        (
+            Subject::Mission("m1".into()),
+            serde_json::json!({"type": "Mission", "value": "m1"}),
+        ),
+        (
+            Subject::DirectChat("s1".into()),
+            serde_json::json!({"type": "DirectChat", "value": "s1"}),
+        ),
+        (
+            Subject::RemoteChat {
+                computer: "host-a".into(),
+                session: "s1".into(),
+            },
+            serde_json::json!({
+                "type": "RemoteChat",
+                "value": {"computer": "host-a", "session": "s1"}
+            }),
+        ),
+    ] {
+        assert_eq!(serde_json::to_value(&subject).unwrap(), expected);
+        round_trip(subject);
+    }
+}
+
+#[test]
+fn session_row_round_trips_and_defaults_missing_model_and_effort() {
+    let mut full = SessionRow::sample();
+    full.agent_model = Some("gpt-6-astra".into());
+    full.agent_effort = Some("xhigh".into());
+    round_trip(full.clone());
+
+    let mut value = serde_json::to_value(&full).unwrap();
+    let object = value.as_object_mut().unwrap();
+    assert_eq!(object["agent_model"], "gpt-6-astra");
+    assert_eq!(object["agent_effort"], "xhigh");
+    object.remove("agent_model");
+    object.remove("agent_effort");
+    let decoded: SessionRow = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.agent_model, None);
+    assert_eq!(decoded.agent_effort, None);
+    assert_eq!(decoded.runtime, full.runtime);
+    assert_eq!(decoded.handle, full.handle);
+
+    let mut unset = full;
+    unset.agent_model = None;
+    unset.agent_effort = None;
+    let unset_value = serde_json::to_value(&unset).unwrap();
+    let unset_object = unset_value.as_object().unwrap();
+    assert!(unset_object.get("agent_model").is_none());
+    assert!(unset_object.get("agent_effort").is_none());
+    let decoded_unset: SessionRow = serde_json::from_value(unset_value).unwrap();
+    assert_eq!(decoded_unset.agent_model, None);
+    assert_eq!(decoded_unset.agent_effort, None);
+}

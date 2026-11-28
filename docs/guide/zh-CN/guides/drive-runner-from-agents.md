@@ -24,19 +24,19 @@ runner role list --json
 编写 UTF-8 编码的 `brief.md`，包含任务、目录假设、验证要求与授权的 Git 操作。在 macOS Shell 中运行：
 
 ```sh
-mission=$(runner mission start --crew "Pair coding crew" --title "Fix the login bug" --cwd /absolute/path/to/project --goal-file brief.md -q)
+mission=$(runner mission start --crew "Pair coding" --title "Fix the login bug" --cwd /absolute/path/to/project --goal-file brief.md -q)
 runner mission feed "$mission" --follow --json
 ```
 
 Windows PowerShell：
 
 ```powershell
-$mission = runner mission start --crew "Pair coding crew" --title "Fix the login bug" --cwd 'C:\Users\you\src\project' --goal-file brief.md -q
+$mission = runner mission start --crew "Pair coding" --title "Fix the login bug" --cwd 'C:\Users\you\src\project' --goal-file brief.md -q
 if ($LASTEXITCODE -ne 0) { throw 'Mission start failed' }
 runner mission feed $mission --follow --json
 ```
 
-将小队名、标题和目录替换为自己的值。`--goal-file -` 从标准输入读取；使用文件路径可避免不同 Shell 的输入重定向差异。如果项目已指定文件夹，可用 `--project "My app"` 替代 `--cwd`。
+将小队名、标题和目录替换为自己的值。`--goal-file -` 从标准输入读取；使用文件路径可避免不同 Shell 的输入重定向差异。如果项目已指定文件夹，可用 `--project "My app"` 替代 `--cwd`。在 `runner mission start` 或 `runner chat start` 时传入 `--worktree <branch>`（可选 `--base <ref>`），可在 `.worktrees/` 下为本次启动创建或复用链接工作树；也可以通过 `runner worktree create|list|remove` 单独管理工作树（见 [CLI 参考](../reference/cli.md#runner-worktree)）。若未在首次引导中取消勾选，引导会创建 **Pair coding** 起步小队；如果尚未存在任何小队，省略 `--crew` 时会提示如何创建。
 
 跟随命令会显示新事件，直到任务结束或所有会话退出。按 **Ctrl+C** 只结束跟随，不会停止任务。可以在一个终端中保持跟随，另开终端运行其他命令。
 
@@ -74,7 +74,7 @@ runner mission archive <mission-id>
 
 如果回答需要附带选项无法表达的条件，请添加 `--note <text>` 或 `--note-file <path>`（`-` 表示从标准输入读取）。提问的成员会在同一条收件箱消息中收到选项和备注。空白备注会被拒绝。备注只发送给提问的成员：应用的任务消息流只显示所选选项。
 
-在任务内，成员可以使用 `runner msg post --to reviewer "Ready for review"` 和 `runner msg read`，无需任务 ID。任务外的写操作需要 `--mission`。外部调用者未使用 `--as` 时以操作者身份发言；不要用 `--as` 冒充其他成员。
+在任务内，成员可以使用 `runner msg post --to reviewer "Ready for review"` 和 `runner msg read`，无需任务 ID。在任务内，`msg post`、`signal` 和 `ask` 只作用于调用者所在的任务；传入其他任务的 `--mission` 会被拒绝。任务外的写操作需要 `--mission`。外部调用者未使用 `--as` 时以操作者身份发言；不要用 `--as` 冒充其他成员。
 
 Runner 向每个成员推送收件箱通知。等待队友且没有独立工作时，请结束当前轮次。不要启动消息流监控、轮询或睡眠循环来等待消息。团队协作通过后续轮次迭代。有限诊断检查、独立工作，以及为已授权 PR 等待 CI 仍可进行。
 

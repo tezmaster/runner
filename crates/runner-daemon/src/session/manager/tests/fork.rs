@@ -136,6 +136,7 @@ fn claude_direct_chat_fork_spawns_tui_directly_with_copied_row() {
         row.launch_definition.as_mut().unwrap().model = Some("opus".into());
         row.launch_definition.as_mut().unwrap().effort = Some("max".into());
         row.title = Some("Source".into());
+        row.live_title = Some("Inherited topic".into());
         row.last_cols = Some(90);
         row.last_rows = Some(30);
         crate::test_support::insert_session_row(&conn, &row).unwrap();
@@ -179,6 +180,7 @@ fn claude_direct_chat_fork_spawns_tui_directly_with_copied_row() {
     assert_eq!(fork.agent_command.as_deref(), Some(command.as_str()));
     assert_eq!(fork.launch_definition, source_before.launch_definition);
     assert_eq!(fork.title.as_deref(), Some("Source (fork)"));
+    assert_eq!(fork.live_title.as_deref(), Some("Inherited topic"));
     assert_eq!(fork.last_cols, Some(120));
     assert_eq!(fork.last_rows, Some(40));
     assert!(fork.agent_session_key.is_some());
@@ -440,6 +442,7 @@ fn headless_fork_rejects_nonzero_exit_and_kills_timed_out_process_group() {
         command,
         args: Vec::new(),
         env,
+        env_remove: Vec::new(),
         mission: false,
         shim_dir: None,
         bundled_bin_dir: None,
@@ -466,6 +469,7 @@ fn headless_fork_rejects_nonzero_exit_and_kills_timed_out_process_group() {
         command,
         args: Vec::new(),
         env,
+        env_remove: Vec::new(),
         mission: false,
         shim_dir: None,
         bundled_bin_dir: None,
@@ -610,6 +614,7 @@ fn headless_fork_timeout_kills_batch_descendant_and_closes_pipes() {
                     .into_owned(),
             ),
         ]),
+        env_remove: Vec::new(),
         cwd: Some(dir.path().to_path_buf()),
         mission: false,
         shim_dir: None,
@@ -666,11 +671,14 @@ fn codex_headless_fork_honors_catalog_switch() {
             super::super::fork::run_headless_fork(&spec, &plan, Duration::from_secs(5)).unwrap(),
             fork
         );
+        let captured = std::fs::read_to_string(capture).unwrap();
         assert_eq!(
-            std::fs::read_to_string(capture)
-                .unwrap()
-                .contains("arg=features.remote_plugin=false"),
+            captured.contains("arg=features.remote_plugin=false"),
             !enabled
+        );
+        assert!(
+            !captured.contains("features.tui_workspace"),
+            "headless codex exec fork must not pass features.tui_workspace: {captured}"
         );
     }
 }

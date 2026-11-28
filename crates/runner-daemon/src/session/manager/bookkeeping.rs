@@ -7,6 +7,25 @@ impl SessionManager {
         (!key_only).then_some(session)
     }
 
+    #[cfg(test)]
+    pub(crate) fn lock_session_state_for_test(
+        &self,
+        session_id: &str,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let state = self
+            .session_state(session_id)
+            .expect("session state exists");
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (unlock_tx, unlock_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _guard = state.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = unlock_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        (unlock_tx, holder)
+    }
+
     pub(super) fn raw_session_state(&self, session_id: &str) -> Option<Arc<Mutex<SessionState>>> {
         self.sessions.lock().unwrap().get(session_id).cloned()
     }
@@ -66,10 +85,30 @@ impl SessionManager {
             .unwrap();
         let written = persist(&effect);
         if matches!(written, Ok(true)) {
-            session.lock().unwrap().model.apply(
-                SessionEvent::KeyPersisted(effect),
-                super::super::clock::state_now(),
-            );
+            let tracker = {
+                let mut session = session.lock().unwrap();
+                let tracker = match &session.osc_title_tracker {
+                    Some((generation, tracker)) if generation == &effect.generation => {
+                        Some(Arc::clone(tracker))
+                    }
+                    Some(_) => {
+                        session.osc_title_tracker = None;
+                        None
+                    }
+                    None => None,
+                };
+                session.model.apply(
+                    SessionEvent::KeyPersisted(effect.clone()),
+                    super::super::clock::state_now(),
+                );
+                tracker
+            };
+            if let Some(tracker) = tracker {
+                tracker
+                    .lock()
+                    .unwrap()
+                    .note_conversation_key(effect.key.as_deref());
+            }
         } else {
             self.prune_key_only_session_state(session_id);
         }
@@ -116,7 +155,7 @@ impl SessionManager {
     #[cfg(test)]
     pub(crate) fn key_test_manager() -> Arc<Self> {
         Self::new(
-            Arc::new(RwLock::new(crate::shell_path::LoginShellEnv::default())),
+            Arc::new(RwLock::new(crate::test_support::isolated_shell_env(None))),
             Arc::new(RwLock::new(crate::shell_path::DiscoveryState::pending())),
             Arc::new(super::super::pty_runtime::PtyRuntime::new()),
         )
@@ -197,11 +236,40 @@ impl SessionManager {
             .iter()
             .map(|(id, session)| (id.clone(), Arc::clone(session)))
             .collect();
+        #[cfg(test)]
+        self.live_session_scan_count
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         sessions
             .into_iter()
             .filter(|(_, session)| session.lock().unwrap().handle.is_some())
             .map(|(id, _)| id)
             .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn live_session_scan_count(&self) -> usize {
+        self.live_session_scan_count
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_agy_summary_poll(&self) {
+        self.agy_summary_poll_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn agy_summary_poll_count(&self) -> u64 {
+        self.agy_summary_poll_count.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn record_agy_capture_exit(&self) {
+        self.agy_capture_exit_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn agy_capture_exit_count(&self) -> u64 {
+        self.agy_capture_exit_count.load(Ordering::Acquire)
     }
 
     pub fn session_live(&self, session_id: &str) -> bool {
@@ -267,14 +335,20 @@ impl SessionManager {
         let Some(terminal) = session.terminal.clone() else {
             return Ok(false);
         };
-        let runtime_session = handle.runtime_session.clone();
+        let input = self.input_writer(handle);
         drop(session);
-        terminal
-            .with_unchanged_input(snapshot.input_revision.1, probe, || {
-                self.write_stdin_bytes(&runtime_session, b"\r")
-            })
-            .transpose()
-            .map(|written| written.is_some())
+        // Only an idle writer takes the Enter, so it reaches the PTY while the checked input still
+        // holds; a busy one leaves the resubmit to a later turn of delivery.
+        let write = terminal.with_unchanged_input(snapshot.input_revision.1, probe, || {
+            input.push_when_idle(b"\r").transpose()
+        });
+        drop(delivery);
+        let Some(write) = write else {
+            return Ok(false);
+        };
+        let written = write?.wait()?;
+        self.report_overdue(session_id, written);
+        Ok(true)
     }
 
     pub fn confirm_delivery(&self, session_id: &str, snapshot: &router::DeliverySnapshot) {
@@ -474,6 +548,7 @@ impl SessionManager {
     pub(super) fn release_resume_claim(&self, session_id: &str) {
         if let Some(state) = self.session_state(session_id) {
             state.lock().unwrap().resuming = false;
+            Self::rearm_deferred_resize_after_rollback(session_id, &state);
         }
         self.prune_empty_session_state(session_id);
     }
@@ -496,6 +571,7 @@ impl SessionManager {
     pub(super) fn clear_killed(&self, session_id: &str) {
         if let Some(state) = self.session_state(session_id) {
             state.lock().unwrap().killed = false;
+            Self::rearm_deferred_resize_after_rollback(session_id, &state);
         }
         self.prune_empty_session_state(session_id);
     }

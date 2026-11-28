@@ -98,6 +98,11 @@ fn work_card_insets_every_route_and_contains_chat_and_mission_columns() {
             );
             root.set_sidebar_collapsed(false, false, cx);
             root.sidebar_visibility = SidebarVisibilityTransition::new(true);
+            if path.starts_with("/chats/") {
+                assert!(!root.chat_panel_is_open(cx));
+                root.set_chat_panel_open(true, cx);
+                root.side_panel.visibility = SidebarVisibilityTransition::new(true);
+            }
             root
         });
         let mut visual = VisualTestContext::from_window(host.into(), &cx);
@@ -121,21 +126,42 @@ fn work_card_insets_every_route_and_contains_chat_and_mission_columns() {
             let second = visual.debug_bounds("PANE_ISLAND:p3").unwrap();
             let third = visual.debug_bounds("PANE_ISLAND:p5").unwrap();
             let panel = visual.debug_bounds("CHAT_SIDE_PANEL").unwrap();
-            assert_eq!(third.top() - second.bottom(), px(6.));
-            assert_eq!(second.left() - first.right(), px(6.));
-            assert_eq!(panel.left() - second.right(), px(6.));
+            assert_eq!(
+                third.top() - second.bottom(),
+                px(runner_app::ui::work_card::ISLAND_GAP)
+            );
+            assert_eq!(
+                second.left() - first.right(),
+                px(runner_app::ui::work_card::ISLAND_GAP)
+            );
+            assert_eq!(
+                panel.left() - second.right(),
+                px(runner_app::ui::work_card::ISLAND_GAP)
+            );
         }
-        let top_inset = if cfg!(target_os = "linux") { 0. } else { 8. };
+        let top_inset = if cfg!(target_os = "linux") {
+            0.
+        } else {
+            runner_app::ui::work_card::ISLAND_TOP_MARGIN
+        };
         assert_eq!(card.top(), chrome.top() + px(top_inset), "{path}");
-        assert_eq!(card.right(), chrome.right() - px(8.), "{path}");
-        assert_eq!(card.bottom(), chrome.bottom() - px(8.), "{path}");
+        assert_eq!(
+            card.right(),
+            chrome.right() - px(runner_app::ui::work_card::ISLAND_MARGIN),
+            "{path}"
+        );
+        assert_eq!(
+            card.bottom(),
+            chrome.bottom() - px(runner_app::ui::work_card::ISLAND_MARGIN),
+            "{path}"
+        );
         assert_eq!(
             card.left(),
             chrome.left()
                 + px(store.read_with(&visual, |store, _| store.settings.sidebar_width))
                 + px(
                     if path.starts_with("/chats/") || path.starts_with("/missions/") {
-                        6.
+                        runner_app::ui::work_card::ISLAND_GAP
                     } else {
                         0.
                     }
@@ -184,7 +210,7 @@ fn work_card_insets_every_route_and_contains_chat_and_mission_columns() {
             visual.run_until_parked();
             assert_eq!(
                 visual.debug_bounds("APP_CONTENT_COLUMN").unwrap().left(),
-                px(8.)
+                px(runner_app::ui::work_card::ISLAND_MARGIN)
             );
         }
         host.update(&mut visual, |_, window, _| window.remove_window())
@@ -708,6 +734,8 @@ fn capped_banner_stays_in_each_windows_main_content() {
         assert!(root.tabs.activate_session("direct-agent"));
         root.route = AppRoute::Chat;
         root.sync_active_chat_detail(cx);
+        root.set_chat_panel_open(true, cx);
+        root.side_panel.visibility = SidebarVisibilityTransition::new(true);
         root
     });
     let other = cx.add_window(|window, cx| {
@@ -737,8 +765,14 @@ fn capped_banner_stays_in_each_windows_main_content() {
     let sidebar = chat_visual.debug_bounds("APP_SIDEBAR").unwrap();
     let panel = chat_visual.debug_bounds("CHAT_SIDE_PANEL").unwrap();
     assert_eq!(banner.top(), area.top());
-    assert_eq!(banner.left(), sidebar.right() + px(6.));
-    assert_eq!(banner.right(), panel.left() - px(6.));
+    assert_eq!(
+        banner.left(),
+        sidebar.right() + px(runner_app::ui::work_card::ISLAND_GAP)
+    );
+    assert_eq!(
+        banner.right(),
+        panel.left() - px(runner_app::ui::work_card::ISLAND_GAP)
+    );
     assert_eq!(banner.size.height, px(41.));
     let text = chat_visual.debug_bounds("DAEMON_CRASH_MESSAGE").unwrap();
     let log = chat_visual.debug_bounds("DAEMON_OPEN_LOG").unwrap();
@@ -913,7 +947,7 @@ fn sidebar_footer_fits_weekly_values_and_settings_in_one_row() {
                         window,
                         cx,
                     );
-                    root.usage_installed = vec![Runtime::Codex, Runtime::ClaudeCode];
+                    root.usage.installed = vec![Runtime::Codex, Runtime::ClaudeCode];
                     root
                 });
                 let mut visual = VisualTestContext::from_window(host.into(), &cx);
@@ -931,10 +965,10 @@ fn sidebar_footer_fits_weekly_values_and_settings_in_one_row() {
                 );
                 let gear = visual.debug_bounds("SIDEBAR_SETTINGS").unwrap();
                 let host_button = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
-                assert!((gear.left() - host_button.right() - px(8. * zoom)).abs() < px(1.));
+                assert!((gear.left() - host_button.right() - px(4. * zoom)).abs() < px(1.));
                 let row = visual.debug_bounds("SIDEBAR_FOOTER_ROW").unwrap();
-                assert!((usage.size.height - px(32. * zoom)).abs() <= px(1.));
-                assert!((gear.size.width - px(32. * zoom)).abs() <= px(1.));
+                assert!((usage.size.height - px(28. * zoom)).abs() <= px(1.));
+                assert!((gear.size.width - px(28. * zoom)).abs() <= px(1.));
                 assert_eq!(usage.size.height, gear.size.height);
                 assert_eq!(usage.top(), gear.top());
                 assert!(usage.top() >= row.top() && usage.bottom() <= row.bottom());
@@ -942,36 +976,56 @@ fn sidebar_footer_fits_weekly_values_and_settings_in_one_row() {
                 assert!(usage.left() >= footer.left());
                 assert!(usage.right() <= gear.left());
                 assert!(gear.right() <= footer.right());
+                assert!(usage.right() <= host_button.left());
                 assert!(usage.size.width <= px(176. * zoom + 1.));
                 if width >= app_settings::SIDEBAR_DEFAULT {
                     assert!(gear.left() - usage.right() >= px(8. * zoom - 1.));
-                }
-                let entries = [
-                    "SIDEBAR_USAGE_ENTRY_codex",
-                    "SIDEBAR_USAGE_ENTRY_claude-code",
-                ]
-                .map(|id| visual.debug_bounds(id).unwrap());
-                assert!(
-                    (entries[0].left() - usage.left() - px(6. * zoom + 1.)).abs() <= px(0.5),
-                    "{width} {zoom}: {usage:?} {entries:?}"
-                );
-                assert!(
-                    (entries[1].left() - entries[0].right() - px(8. * zoom)).abs() <= px(0.5),
-                    "{width} {zoom}: {entries:?}"
-                );
-                for pair in entries.windows(2) {
+                    assert!(visual.debug_bounds("SIDEBAR_USAGE_OVERFLOW").is_none());
+                    let entries = [
+                        "SIDEBAR_USAGE_ENTRY_codex",
+                        "SIDEBAR_USAGE_ENTRY_claude-code",
+                    ]
+                    .map(|id| visual.debug_bounds(id).unwrap());
                     assert!(
-                        pair[0].right() <= pair[1].left(),
-                        "{width} {zoom}: {pair:?}"
+                        (entries[0].left() - usage.left() - px(6. * zoom + 1.)).abs() <= px(0.5),
+                        "{width} {zoom}: {usage:?} {entries:?}"
+                    );
+                    assert!(
+                        (entries[1].left() - entries[0].right() - px(8. * zoom)).abs() <= px(0.5),
+                        "{width} {zoom}: {entries:?}"
+                    );
+                    for pair in entries.windows(2) {
+                        assert!(
+                            pair[0].right() <= pair[1].left(),
+                            "{width} {zoom}: {pair:?}"
+                        );
+                    }
+                    let last = visual
+                        .debug_bounds("SIDEBAR_USAGE_VALUE_claude-code")
+                        .unwrap();
+                    assert!(
+                        last.right() <= usage.right() - px(6. * zoom - 0.5),
+                        "{width} {zoom}: {usage:?} {last:?}"
+                    );
+                } else {
+                    let codex = visual.debug_bounds("SIDEBAR_USAGE_ENTRY_codex").unwrap();
+                    let overflow = visual.debug_bounds("SIDEBAR_USAGE_OVERFLOW").unwrap();
+                    assert!(visual
+                        .debug_bounds("SIDEBAR_USAGE_ENTRY_claude-code")
+                        .is_none());
+                    assert!(
+                        (codex.left() - usage.left() - px(6. * zoom + 1.)).abs() <= px(0.5),
+                        "{width} {zoom}: {usage:?} {codex:?}"
+                    );
+                    assert!(
+                        (overflow.left() - codex.right() - px(8. * zoom)).abs() <= px(0.5),
+                        "{width} {zoom}: {codex:?} {overflow:?}"
+                    );
+                    assert!(
+                        overflow.right() <= usage.right() - px(6. * zoom - 0.5),
+                        "{width} {zoom}: {usage:?} {overflow:?}"
                     );
                 }
-                let last = visual
-                    .debug_bounds("SIDEBAR_USAGE_VALUE_claude-code")
-                    .unwrap();
-                assert!(
-                    last.right() <= usage.right() - px(6. * zoom - 0.5),
-                    "{width} {zoom}: {usage:?} {last:?}"
-                );
                 visual.simulate_mouse_move(usage.center(), None, gpui::Modifiers::default());
                 visual.run_until_parked();
                 assert_eq!(visual.debug_bounds("SIDEBAR_USAGE"), Some(usage));
@@ -1004,7 +1058,7 @@ fn sidebar_footer_opens_usage_and_settings_and_hides_usage_in_collapsed_preview(
             window,
             cx,
         );
-        root.usage_installed = vec![Runtime::Codex];
+        root.usage.installed = vec![Runtime::Codex];
         root
     });
     let mut visual = VisualTestContext::from_window(host.into(), &cx);
@@ -1013,7 +1067,7 @@ fn sidebar_footer_opens_usage_and_settings_and_hides_usage_in_collapsed_preview(
     let usage = visual.debug_bounds("SIDEBAR_USAGE").unwrap();
     visual.simulate_click(usage.center(), Modifiers::default());
     visual.run_until_parked();
-    assert!(host.read_with(&visual, |root, _| root.usage_open).unwrap());
+    assert!(host.read_with(&visual, |root, _| root.usage.open).unwrap());
     assert!(visual.debug_bounds("USAGE_POPOVER_PANEL").is_some());
     visual.simulate_click(usage.center(), Modifiers::default());
     visual.run_until_parked();
@@ -1029,7 +1083,7 @@ fn sidebar_footer_opens_usage_and_settings_and_hides_usage_in_collapsed_preview(
     host.update(&mut visual, |root, _, cx| {
         root.route = AppRoute::Roles;
         root.sidebar_collapsed = true;
-        root.sidebar_preview_open = true;
+        root.sidebar_preview.open = true;
         cx.notify();
     })
     .unwrap();
@@ -1038,8 +1092,8 @@ fn sidebar_footer_opens_usage_and_settings_and_hides_usage_in_collapsed_preview(
     assert!(visual.debug_bounds("SIDEBAR_SETTINGS").is_some());
     host.update(&mut visual, |root, _, cx| {
         root.sidebar_collapsed = false;
-        root.sidebar_preview_open = false;
-        root.usage_installed.clear();
+        root.sidebar_preview.open = false;
+        root.usage.installed.clear();
         cx.notify();
     })
     .unwrap();
@@ -1201,7 +1255,7 @@ impl Render for UsagePopoverProbe {
 #[test]
 fn usage_popover_scrolls_all_provider_rows_in_short_window() {
     use crate::theme_snapshot::ThemeGuard;
-    use gpui::{size, ScrollDelta, ScrollWheelEvent, TestAppContext, VisualTestContext};
+    use gpui::{size, ScrollDelta, ScrollEvent, TestAppContext, VisualTestContext};
 
     let _theme = ThemeGuard::new();
     theme::set_active_variant(theme::ThemeVariant::Carbon);
@@ -1227,7 +1281,7 @@ fn usage_popover_scrolls_all_provider_rows_in_short_window() {
         assert!(header.bottom() <= body.top(), "{zoom}: {header:?} {body:?}");
         assert!(last.bottom() > body.bottom(), "{zoom}: {last:?} {body:?}");
 
-        visual.simulate_event(ScrollWheelEvent {
+        visual.simulate_event(ScrollEvent {
             position: body.center(),
             delta: ScrollDelta::Lines(point(0., -100.)),
             ..Default::default()
@@ -1253,6 +1307,11 @@ fn update_dot_counts_only_enabled_agents() {
         &[Runtime::Codex, Runtime::ClaudeCode],
         &settings
     ));
+    assert!(update_dot_visible(&[Runtime::Antigravity], &settings));
+    settings
+        .disabled_agents
+        .insert(Runtime::Antigravity.key().into());
+    assert!(!update_dot_visible(&[Runtime::Antigravity], &settings));
     let copilot_default =
         runner_core::protocol::runtime_metadata::runtime_default_enabled(Runtime::Copilot);
     assert_eq!(
@@ -1598,7 +1657,10 @@ fn sidebar_resize_strip_centres_on_the_island_border_at_each_zoom() {
         let sidebar = visual.debug_bounds("APP_SIDEBAR").unwrap();
         let island_area = visual.debug_bounds("APP_CONTENT_COLUMN").unwrap();
         let gutter = visual.debug_bounds("SIDEBAR_RESIZE_GUTTER").unwrap();
-        assert_eq!(island_area.left() - sidebar.right(), px(6. * zoom));
+        assert_eq!(
+            island_area.left() - sidebar.right(),
+            px(runner_app::ui::work_card::ISLAND_GAP * zoom)
+        );
         assert_eq!(gutter.size.width, px(6. * zoom));
         assert_eq!(gutter.left() + gutter.size.width / 2., island_area.left());
         for offset in [-2.9, 0., 2.9] {
@@ -1637,7 +1699,7 @@ fn sidebar_resize_strip_centres_on_the_island_border_at_each_zoom() {
     visual.run_until_parked();
     assert_eq!(
         visual.debug_bounds("APP_CONTENT_COLUMN").unwrap().left(),
-        px(8. * 1.5)
+        px(runner_app::ui::work_card::ISLAND_MARGIN * 1.5)
     );
     assert!(visual.debug_bounds("SIDEBAR_RESIZE_GUTTER").is_none());
 }
@@ -1948,7 +2010,7 @@ fn sidebar_footer_overflow_collapses_lowest_usage_badges_across_three_runtimes()
                 window,
                 cx,
             );
-            root.usage_installed = vec![Runtime::Codex, Runtime::ClaudeCode, Runtime::Antigravity];
+            root.usage.installed = vec![Runtime::Codex, Runtime::ClaudeCode, Runtime::Antigravity];
             root
         });
         let mut visual = VisualTestContext::from_window(host.into(), &cx);
@@ -1984,7 +2046,7 @@ fn sidebar_footer_overflow_collapses_lowest_usage_badges_across_three_runtimes()
         let usage = visual.debug_bounds("SIDEBAR_USAGE").unwrap();
         let host_btn = visual.debug_bounds("SIDEBAR_HOST_BUTTON").unwrap();
         let gear = visual.debug_bounds("SIDEBAR_SETTINGS").unwrap();
-        assert!((gear.left() - host_btn.right() - px(8. * zoom)).abs() <= px(0.5));
+        assert!((gear.left() - host_btn.right() - px(4. * zoom)).abs() <= px(0.5));
         assert!(usage.right() <= host_btn.left() - px(8. * zoom - 1.));
 
         // Narrow 200 px sidebar collapses lowest usage percentages first and preserves highest.
@@ -2060,6 +2122,7 @@ fn muse_weekly_usage_renders_in_the_sidebar_footer() {
             cx,
         );
         root.usage_installed = vec![Runtime::Muse];
+        root.usage.installed = vec![Runtime::Muse];
         root
     });
     let mut visual = VisualTestContext::from_window(host.into(), &cx);
@@ -2148,5 +2211,47 @@ fn antigravity_usage_section_renders_grouped_pools_filters_five_hour_and_shows_c
             assert!(signed_out.size.height > px(0.));
             assert!(signed_out.size.height < weekly.size.height);
         }
+    }
+}
+
+#[test]
+fn estimated_terminal_rows_fill_the_island_area_to_its_margins() {
+    use gpui::{size, TestAppContext, VisualTestContext};
+    let temp = tempfile::tempdir().unwrap();
+    let mut cx = TestAppContext::single();
+    let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
+    let host = cx.add_window(|window, cx| {
+        NativeRoot::new(
+            "terminal-estimate".into(),
+            temp.path().join("logs"),
+            Some("/roles".into()),
+            None,
+            store.clone(),
+            window,
+            cx,
+        )
+    });
+    let mut visual = VisualTestContext::from_window(host.into(), &cx);
+    let layout = runner_app::pane_layout::PaneLayout::single(Some("pane"), &["pane".into()]);
+    let settings = store.read_with(&visual, |store, _| store.settings.clone());
+    let line_height = crate::terminal::element::row_height(
+        settings.terminal_font_size as f32,
+        settings.terminal_line_height,
+    );
+    let rows = 30.;
+    let height = crate::platform_ui::ISLAND_AREA_TOP
+        + runner_app::ui::work_card::ISLAND_MARGIN
+        + crate::surfaces::root::PANE_HEADER_HEIGHT
+        + 8.
+        + rows * line_height;
+    for (window_height, expected) in [(height, 30), (height - 1., 29)] {
+        visual.simulate_resize(size(px(1200.), px(window_height)));
+        visual.run_until_parked();
+        let (_, estimated) = host
+            .update(&mut visual, |root, window, cx| {
+                root.estimated_terminal_size(&layout, "pane", window, cx)
+            })
+            .unwrap();
+        assert_eq!(estimated, expected, "window height {window_height}");
     }
 }

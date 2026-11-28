@@ -1,12 +1,12 @@
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::grid::Dimensions as _;
-use alacritty_terminal::index::{Column, Line};
-use alacritty_terminal::term::cell::Flags;
-use alacritty_terminal::term::Term;
-use alacritty_terminal::vte::ansi::Color;
 pub use runner_core::protocol::terminal::InputEvent;
 use unicode_width::UnicodeWidthStr;
+
+use crate::mappings::InputKind;
+use crate::palette::Color;
+use crate::screen::{CellView, ScreenView};
+use crate::types::{CellFlags, Column, Line};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum InputState {
@@ -25,9 +25,6 @@ pub struct InputObservation {
     pub composer_visible: bool,
 }
 
-use crate::mappings::InputKind;
-use crate::replay::row_to_string;
-
 pub const ECHO_WINDOW: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
@@ -39,6 +36,7 @@ struct Composer {
     visible: bool,
     submitted_form: Option<String>,
     placeholder_style: Option<CellStyle>,
+    draft_style: Option<CellStyle>,
     frame_border: Option<char>,
 }
 
@@ -47,6 +45,7 @@ struct Probe {
     typed: String,
     rows_before: Vec<String>,
     styles_before: Vec<Vec<CellStyle>>,
+    cursor: Option<(usize, usize)>,
     started: Instant,
     weak_match: bool,
     submitted: Option<SubmitOrigin>,
@@ -62,7 +61,7 @@ enum SubmitOrigin {
 struct CellStyle {
     fg: Color,
     bg: Color,
-    flags: Flags,
+    flags: CellFlags,
 }
 
 #[derive(Clone, Debug)]
@@ -81,6 +80,19 @@ struct ReportedState {
     composer_visible: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RecheckHoldDiagnostic {
+    composing: bool,
+    visible: bool,
+    submitted: bool,
+    content_pending: bool,
+    tracked_row: Option<usize>,
+    cursor: Option<(usize, usize)>,
+    cursor_prefix_col: bool,
+    cursor_prefix_match: bool,
+    cursor_empty: bool,
+}
+
 pub struct InputTracker {
     session_id: String,
     state: TrackerState,
@@ -95,6 +107,10 @@ pub struct InputTracker {
     /// When text was last typed or pasted since the last Enter, so an empty editor before its
     /// echo releases nothing.
     content_at: Option<Instant>,
+    /// Last learned placeholder cell style, retained across Idle transitions so a blank-composer
+    /// turn still recognizes a rotated placeholder or prompt suggestion (#1409).
+    last_placeholder_style: Option<CellStyle>,
+    last_recheck_diag: Option<RecheckHoldDiagnostic>,
 }
 
 impl InputTracker {
@@ -114,6 +130,8 @@ impl InputTracker {
             delivery_text: String::new(),
             delivery_held: false,
             content_at: None,
+            last_placeholder_style: None,
+            last_recheck_diag: None,
         }
     }
 
@@ -134,11 +152,11 @@ impl InputTracker {
         }
     }
 
-    pub fn observe_input<T>(
+    pub fn observe_input(
         &mut self,
         event: &InputEvent,
         now: Instant,
-        term: &Term<T>,
+        screen: &ScreenView<'_>,
     ) -> Option<InputObservation> {
         // The app ends a composition before every typed key and whenever the IME unmarks, as on
         // a focus change; ending one that never started changes nothing a delivery holds (#1225).
@@ -148,11 +166,11 @@ impl InputTracker {
         self.expire_probe(now);
         match event {
             InputEvent::Composing { composing } => self.composing = *composing,
-            InputEvent::Paste { text } => self.observe_content(text, true, now, term),
+            InputEvent::Paste { text } => self.observe_content(text, true, now, screen),
             InputEvent::Key { kind } => match kind {
-                InputKind::Content { text } => self.observe_content(text, false, now, term),
+                InputKind::Content { text } => self.observe_content(text, false, now, screen),
                 InputKind::Submit if !self.composing => {
-                    self.submit(now, term, SubmitOrigin::Native)
+                    self.submit(now, screen, SubmitOrigin::Native)
                 }
                 InputKind::Edit | InputKind::Cancel => {
                     if let TrackerState::Drafting(composer) = &mut self.state {
@@ -161,7 +179,7 @@ impl InputTracker {
                         }
                         // A redraw such as a Codex rollback can leave a transcript row with the
                         // prompt prefix at the tracked row; edits go to the live editor.
-                        if let Some(row) = cursor_prompt_row(term, &composer.prefix) {
+                        if let Some(row) = cursor_prompt_row(screen, &composer.prefix) {
                             composer.row = row;
                         }
                     }
@@ -185,7 +203,7 @@ impl InputTracker {
         }
     }
 
-    pub fn track_delivery_input<T>(&mut self, text: &str, now: Instant, term: &Term<T>) {
+    pub fn track_delivery_input(&mut self, text: &str, now: Instant, screen: &ScreenView<'_>) {
         self.expire_probe(now);
         self.delivery_held = false;
         if matches!(self.state, TrackerState::Idle) {
@@ -195,18 +213,18 @@ impl InputTracker {
             self.delivery_revision = Some(self.input_revision);
             self.delivery_text.push_str(text);
         }
-        self.observe_content(text, true, now, term);
+        self.observe_content(text, true, now, screen);
     }
 
     /// The composer row still reads as it did at the router's Enter.
-    pub fn unsent_notice<T>(&self, term: &Term<T>) -> bool {
+    pub fn unsent_notice(&self, screen: &ScreenView<'_>) -> bool {
         self.delivery_owned()
             && matches!(
                 &self.state,
                 TrackerState::Drafting(composer) | TrackerState::Submitted(composer)
-                    if composer.row < term.screen_lines()
+                    if composer.row < screen.rows()
                         && composer.submitted_form.as_deref()
-                            == Some(row_to_string(term, composer.row as i32).as_str())
+                            == Some(screen.row_to_string(Line(composer.row as i32)).as_str())
             )
     }
 
@@ -219,8 +237,8 @@ impl InputTracker {
             )
     }
 
-    pub fn track_delivery_submit<T>(&mut self, now: Instant, term: &Term<T>) {
-        self.submit(now, term, SubmitOrigin::Delivery);
+    pub fn track_delivery_submit(&mut self, now: Instant, screen: &ScreenView<'_>) {
+        self.submit(now, screen, SubmitOrigin::Delivery);
         self.delivery_held |= self.delivery_owned();
     }
 
@@ -251,17 +269,17 @@ impl InputTracker {
     /// With no router attempt pending, keep the notice only where the input cursor still
     /// sits on it or on the rows it wrapped onto, or once a person has used the terminal since.
     /// A notice or draft is dropped wherever the input cursor sits at an empty composer instead.
-    pub fn recheck_delivery<T>(
+    pub fn recheck_delivery(
         &mut self,
         now: Instant,
-        term: &Term<T>,
+        screen: &ScreenView<'_>,
     ) -> Option<InputObservation> {
         let (live, editor_empty) = match &self.state {
             TrackerState::Drafting(composer) | TrackerState::Submitted(composer) => (
                 composer.visible
-                    && self.unsent_notice(term)
-                    && cursor_in_notice(term, composer, &self.delivery_text),
-                composer.visible && cursor_at_empty_composer(term, composer),
+                    && self.unsent_notice(screen)
+                    && cursor_in_notice(screen, composer, &self.delivery_text),
+                cursor_at_empty_composer(screen, composer),
             ),
             _ => (false, false),
         };
@@ -271,10 +289,86 @@ impl InputTracker {
             self.state = TrackerState::Idle;
             self.delivery_revision = None;
         }
-        self.emit_if_changed(now, "re-check")
+        let observation = self.emit_if_changed(now, "re-check");
+        if observation.is_none() {
+            self.log_recheck_draft_hold(now, screen);
+        }
+        observation
     }
 
-    pub fn observe_output<T>(&mut self, now: Instant, term: &Term<T>) -> Option<InputObservation> {
+    fn log_recheck_draft_hold(&mut self, now: Instant, screen: &ScreenView<'_>) {
+        let Some(diag) = self.record_recheck_draft_hold(now, screen) else {
+            return;
+        };
+        log::info!(
+            "input tracker recheck kept drafting session={} composing={} visible={} submitted={} content_pending={} tracked_row={:?} cursor={:?} cursor_prefix_col={} cursor_prefix_match={} cursor_empty={}",
+            self.session_id,
+            diag.composing,
+            diag.visible,
+            diag.submitted,
+            diag.content_pending,
+            diag.tracked_row,
+            diag.cursor,
+            diag.cursor_prefix_col,
+            diag.cursor_prefix_match,
+            diag.cursor_empty,
+        );
+    }
+
+    fn record_recheck_draft_hold(
+        &mut self,
+        now: Instant,
+        screen: &ScreenView<'_>,
+    ) -> Option<RecheckHoldDiagnostic> {
+        if self.current_reported_state().state != InputState::Drafting {
+            self.last_recheck_diag = None;
+            return None;
+        }
+        let cursor = cursor_position(screen);
+        let (visible, submitted, tracked_row, cursor_prefix_col, cursor_prefix_match, cursor_empty) =
+            match &self.state {
+                TrackerState::Drafting(composer) | TrackerState::Submitted(composer) => {
+                    let prefix_col = cursor.is_some_and(|(_, col)| col == composer.prefix.width());
+                    let (prefix_match, empty) = cursor.map_or((false, false), |(row, _)| {
+                        let current = screen.row_to_string(Line(row as i32));
+                        let matched = row_matches_prefix(&current, &composer.prefix);
+                        let empty = matched && composer_is_empty(screen, row, &current, composer);
+                        (matched, empty)
+                    });
+                    (
+                        composer.visible,
+                        composer.submitted_form.is_some(),
+                        Some(composer.row),
+                        prefix_col,
+                        prefix_match,
+                        empty,
+                    )
+                }
+                _ => (true, false, None, false, false, false),
+            };
+        let diag = RecheckHoldDiagnostic {
+            composing: self.composing,
+            visible,
+            submitted,
+            content_pending: self.content_pending(now),
+            tracked_row,
+            cursor,
+            cursor_prefix_col,
+            cursor_prefix_match,
+            cursor_empty,
+        };
+        if self.last_recheck_diag == Some(diag) {
+            return None;
+        }
+        self.last_recheck_diag = Some(diag);
+        Some(diag)
+    }
+
+    pub fn observe_output(
+        &mut self,
+        now: Instant,
+        screen: &ScreenView<'_>,
+    ) -> Option<InputObservation> {
         let state = std::mem::replace(&mut self.state, TrackerState::Idle);
         self.state = match state {
             TrackerState::Idle => TrackerState::Idle,
@@ -282,16 +376,23 @@ impl InputTracker {
                 if now.duration_since(probe.started) > ECHO_WINDOW {
                     TrackerState::Idle
                 } else {
-                    let rows_after = visible_rows(term);
-                    match locate_echo(
-                        &probe.rows_before,
-                        &rows_after,
-                        &probe.typed,
-                        probe.weak_match,
-                        term.columns(),
-                    ) {
+                    let rows_after = visible_rows(screen);
+                    match locate_probe_echo(&probe, &rows_after, screen) {
                         Some(matched) => {
-                            let placeholder_style = probe_placeholder_style(&probe, &matched, term);
+                            let placeholder_style =
+                                probe_placeholder_style(&probe, &matched, screen);
+                            let draft_style =
+                                row_content_style(screen, matched.row, &matched.prefix);
+                            if placeholder_style.is_some() {
+                                self.last_placeholder_style = placeholder_style;
+                            } else if draft_style.is_some()
+                                && self.last_placeholder_style == draft_style
+                            {
+                                self.last_placeholder_style = None;
+                            }
+                            let cached_placeholder = self
+                                .last_placeholder_style
+                                .filter(|style| Some(*style) != draft_style);
                             let composer = Composer {
                                 row: matched.row,
                                 prefix: matched.prefix,
@@ -302,7 +403,8 @@ impl InputTracker {
                                     .submitted
                                     .is_some()
                                     .then(|| rows_after[matched.row].clone()),
-                                placeholder_style,
+                                placeholder_style: placeholder_style.or(cached_placeholder),
+                                draft_style,
                                 frame_border: composer_frame_border(
                                     &probe.rows_before,
                                     matched.before_row,
@@ -323,22 +425,30 @@ impl InputTracker {
                 probe,
                 mut composer,
             } => {
-                let rows_after = visible_rows(term);
-                if let Some(matched) = locate_echo(
-                    &probe.rows_before,
-                    &rows_after,
-                    &probe.typed,
-                    probe.weak_match,
-                    term.columns(),
-                ) {
+                let rows_after = visible_rows(screen);
+                if let Some(matched) = locate_probe_echo(&probe, &rows_after, screen) {
                     let before = &probe.rows_before[matched.before_row];
                     if composer_text_is_empty(before, &matched.prefix, &composer.empty_forms)
                         && !composer.empty_forms.contains(before)
                     {
                         composer.empty_forms.push(before.clone());
                     }
-                    if let Some(style) = probe_placeholder_style(&probe, &matched, term) {
+                    if let Some(style) = row_content_style(screen, matched.row, &matched.prefix) {
+                        composer.draft_style = Some(style);
+                        if self.last_placeholder_style == Some(style) {
+                            self.last_placeholder_style = None;
+                        }
+                        if composer.placeholder_style == Some(style) {
+                            composer.placeholder_style = None;
+                        }
+                    }
+                    if let Some(style) = probe_placeholder_style(&probe, &matched, screen) {
                         composer.placeholder_style = Some(style);
+                        self.last_placeholder_style = Some(style);
+                    } else if composer.placeholder_style.is_none() {
+                        composer.placeholder_style = self
+                            .last_placeholder_style
+                            .filter(|style| Some(*style) != composer.draft_style);
                     }
                     if let Some(border) =
                         composer_frame_border(&probe.rows_before, matched.before_row)
@@ -361,11 +471,11 @@ impl InputTracker {
                 } else if now.duration_since(probe.started) <= ECHO_WINDOW {
                     TrackerState::Reprobing { probe, composer }
                 } else {
-                    self.observe_composer(now, term, composer, true)
+                    self.observe_composer(now, screen, composer, true)
                 }
             }
-            TrackerState::Drafting(composer) => self.observe_composer(now, term, composer, false),
-            TrackerState::Submitted(composer) => self.observe_composer(now, term, composer, true),
+            TrackerState::Drafting(composer) => self.observe_composer(now, screen, composer, false),
+            TrackerState::Submitted(composer) => self.observe_composer(now, screen, composer, true),
         };
         self.delivery_held |= self.delivery_owned();
         // Submitted text can remain in history with the same prefix as the live composer; text
@@ -374,7 +484,8 @@ impl InputTracker {
             && matches!(
                 &self.state,
                 TrackerState::Submitted(composer) | TrackerState::Drafting(composer)
-                    if composer.submitted_form.is_some() && cursor_at_empty_composer(term, composer)
+                    if composer.submitted_form.is_some()
+                        && cursor_at_empty_composer(screen, composer)
             )
         {
             self.state = TrackerState::Idle;
@@ -396,14 +507,14 @@ impl InputTracker {
         self.emit_if_changed(now, "reset")
     }
 
-    fn observe_content<T>(&mut self, text: &str, pasted: bool, now: Instant, term: &Term<T>) {
+    fn observe_content(&mut self, text: &str, pasted: bool, now: Instant, screen: &ScreenView<'_>) {
         if text.is_empty() {
             return;
         }
         self.content_at = Some(now);
         let state = std::mem::replace(&mut self.state, TrackerState::Idle);
         self.state = match state {
-            TrackerState::Idle => TrackerState::Probing(new_probe(text, pasted, now, term)),
+            TrackerState::Idle => TrackerState::Probing(new_probe(text, pasted, now, screen)),
             TrackerState::Probing(mut probe) => {
                 probe.typed.push_str(&probe_text(text));
                 probe.weak_match |= pasted && weak_paste_match(text);
@@ -431,13 +542,13 @@ impl InputTracker {
                 TrackerState::Drafting(composer)
             }
             TrackerState::Submitted(composer) => TrackerState::Reprobing {
-                probe: new_probe(text, pasted, now, term),
+                probe: new_probe(text, pasted, now, screen),
                 composer,
             },
         };
     }
 
-    fn submit<T>(&mut self, _now: Instant, term: &Term<T>, origin: SubmitOrigin) {
+    fn submit(&mut self, _now: Instant, screen: &ScreenView<'_>, origin: SubmitOrigin) {
         self.content_at = None;
         if origin == SubmitOrigin::Native && !self.delivery_owned() {
             self.delivery_revision = None;
@@ -456,9 +567,9 @@ impl InputTracker {
                 self.state = TrackerState::Reprobing { probe, composer };
             }
             TrackerState::Drafting(mut composer) => {
-                if composer.row < term.screen_lines() {
-                    let current = row_to_string(term, composer.row as i32);
-                    if current.starts_with(&composer.prefix) {
+                if composer.row < screen.rows() {
+                    let current = screen.row_to_string(Line(composer.row as i32));
+                    if row_matches_nonempty_prefix(&current, &composer.prefix) {
                         composer.last_form = current;
                     }
                 }
@@ -469,34 +580,53 @@ impl InputTracker {
         }
     }
 
-    fn observe_composer<T>(
+    fn observe_composer(
         &self,
         now: Instant,
-        term: &Term<T>,
+        screen: &ScreenView<'_>,
         mut composer: Composer,
         submitted: bool,
     ) -> TrackerState {
-        // Submitted prompts can remain in history at the old row. A unique
-        // learned frame plus the input cursor distinguishes the current editor.
-        if term.grid().cursor.point.line != Line(composer.row as i32) {
+        // Submitted prompts or scrolled transcript rows can remain at the old row. A unique
+        // learned frame always identifies the current editor; without a frame, follow a non-empty
+        // prompt under the live cursor only after the tracked row no longer holds the intact draft.
+        if screen.raw_cursor_point().line != Line(composer.row as i32) {
+            let tracked_row_intact = composer.row < screen.rows() && {
+                let tracked = screen.row_to_string(Line(composer.row as i32));
+                tracked == composer.last_form
+                    || composer.submitted_form.as_deref() == Some(tracked.as_str())
+            };
             if let Some(row) = composer
                 .frame_border
-                .and_then(|border| framed_composer_row(term, &composer.prefix, border))
+                .and_then(|border| framed_composer_row(screen, &composer.prefix, border))
+                .or_else(|| {
+                    if tracked_row_intact {
+                        return None;
+                    }
+                    let row = cursor_prompt_row(screen, &composer.prefix)?;
+                    let text = screen.row_to_string(Line(row as i32));
+                    let matches_submitted = composer
+                        .submitted_form
+                        .as_deref()
+                        .is_none_or(|submitted| text == submitted);
+                    (matches_submitted && !composer_is_empty(screen, row, &text, &composer))
+                        .then_some(row)
+                })
             {
                 composer.row = row;
             }
         }
-        let mut current = if composer.row < term.screen_lines() {
-            row_to_string(term, composer.row as i32)
+        let mut current = if composer.row < screen.rows() {
+            screen.row_to_string(Line(composer.row as i32))
         } else if let Some(row) = relocate_row(
-            term,
+            screen,
             &composer.prefix,
-            composer.row.min(term.screen_lines().saturating_sub(1)),
+            composer.row.min(screen.rows().saturating_sub(1)),
             composer.frame_border,
         ) {
             composer.row = row;
             composer.visible = true;
-            row_to_string(term, row as i32)
+            screen.row_to_string(Line(row as i32))
         } else {
             composer.visible = false;
             return if submitted {
@@ -505,15 +635,15 @@ impl InputTracker {
                 TrackerState::Drafting(composer)
             };
         };
-        if composer_is_empty(term, composer.row, &current, &composer) {
-            return TrackerState::Idle;
-        }
-        if !current.starts_with(&composer.prefix) {
-            if let Some(row) =
-                relocate_row(term, &composer.prefix, composer.row, composer.frame_border)
-            {
+        if !row_matches_prefix(&current, &composer.prefix) {
+            if let Some(row) = relocate_row(
+                screen,
+                &composer.prefix,
+                composer.row,
+                composer.frame_border,
+            ) {
                 composer.row = row;
-                current = row_to_string(term, row as i32);
+                current = screen.row_to_string(Line(row as i32));
                 composer.visible = true;
             } else {
                 composer.visible = false;
@@ -527,7 +657,7 @@ impl InputTracker {
             composer.visible = true;
         }
 
-        if composer_is_empty(term, composer.row, &current, &composer) {
+        if composer_is_empty(screen, composer.row, &current, &composer) {
             return TrackerState::Idle;
         }
 
@@ -540,15 +670,21 @@ impl InputTracker {
             if self
                 .delivery_revision
                 .is_some_and(|revision| revision != self.input_revision)
-                && (self.content_pending(now) || !cursor_at_empty_composer(term, &composer))
+                && (self.content_pending(now) || !cursor_at_empty_composer(screen, &composer))
             {
                 composer.submitted_form = None;
-                composer.last_form = current;
+                if !row_has_placeholder_style(screen, composer.row, &composer) {
+                    composer.last_form = current;
+                }
                 return TrackerState::Drafting(composer);
             }
             return TrackerState::Idle;
         }
-        composer.last_form = current;
+        // Preserve the confirmed draft text while a placeholder-styled row awaits cursor
+        // confirmation, so returning the cursor to it still sees `current != last_form`.
+        if !row_has_placeholder_style(screen, composer.row, &composer) {
+            composer.last_form = current;
+        }
         TrackerState::Drafting(composer)
     }
 
@@ -565,6 +701,9 @@ impl InputTracker {
         let current = self.current_reported_state();
         if self.reported == Some(current) {
             return None;
+        }
+        if current.state != InputState::Drafting {
+            self.last_recheck_diag = None;
         }
         let was_unsent = self
             .reported
@@ -659,23 +798,20 @@ enum EchoMatchKind {
     Weak,
 }
 
-pub(crate) fn visible_rows<T>(term: &Term<T>) -> Vec<String> {
-    (0..term.screen_lines())
-        .map(|row| row_to_string(term, row as i32))
-        .collect()
+pub(crate) fn visible_rows(screen: &ScreenView<'_>) -> Vec<String> {
+    screen.visible_lines()
 }
 
-fn visible_row_styles<T>(term: &Term<T>) -> Vec<Vec<CellStyle>> {
-    (0..term.screen_lines())
+fn visible_row_styles(screen: &ScreenView<'_>) -> Vec<Vec<CellStyle>> {
+    (0..screen.rows())
         .map(|row| {
-            let grid = term.grid();
-            let row = &grid[Line(row as i32)];
-            (0..grid.columns())
+            let line = Line(row as i32);
+            (0..screen.cols())
                 .filter_map(|column| {
-                    let cell = &row[Column(column)];
-                    (!cell
-                        .flags
-                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER))
+                    let cell = screen.row_cell(line, Column(column))?;
+                    (!cell.flags().intersects(
+                        CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER,
+                    ))
                     .then(|| {
                         std::iter::repeat_n(
                             cell_style(cell),
@@ -689,48 +825,74 @@ fn visible_row_styles<T>(term: &Term<T>) -> Vec<Vec<CellStyle>> {
         .collect()
 }
 
-fn new_probe<T>(text: &str, pasted: bool, now: Instant, term: &Term<T>) -> Probe {
+fn cursor_position(screen: &ScreenView<'_>) -> Option<(usize, usize)> {
+    let cursor = screen.raw_cursor_point();
+    Some((usize::try_from(cursor.line.0).ok()?, cursor.column.0))
+}
+
+fn new_probe(text: &str, pasted: bool, now: Instant, screen: &ScreenView<'_>) -> Probe {
     Probe {
         typed: probe_text(text),
-        rows_before: visible_rows(term),
-        styles_before: visible_row_styles(term),
+        rows_before: visible_rows(screen),
+        styles_before: visible_row_styles(screen),
+        cursor: cursor_position(screen),
         started: now,
         weak_match: pasted && weak_paste_match(text),
         submitted: None,
     }
 }
 
-fn cell_style(cell: &alacritty_terminal::term::cell::Cell) -> CellStyle {
-    let mut flags = cell.flags;
+fn cell_style(cell: CellView<'_>) -> CellStyle {
+    let mut flags = cell.flags();
     flags.remove(
-        Flags::WIDE_CHAR
-            | Flags::WIDE_CHAR_SPACER
-            | Flags::LEADING_WIDE_CHAR_SPACER
-            | Flags::WRAPLINE,
+        CellFlags::WIDE_CHAR
+            | CellFlags::WIDE_CHAR_SPACER
+            | CellFlags::LEADING_WIDE_CHAR_SPACER
+            | CellFlags::WRAPLINE,
     );
     CellStyle {
-        fg: cell.fg,
-        bg: cell.bg,
+        fg: cell.fg(),
+        bg: cell.bg(),
         flags,
     }
 }
 
-fn snapshot_content_style(text: &str, styles: &[CellStyle], prefix: &str) -> Option<CellStyle> {
-    text.chars()
-        .zip(styles)
-        .skip(prefix.chars().count())
-        .find_map(|(character, style)| (!character.is_whitespace()).then_some(*style))
+/// A fake inverse cursor on cell 0 can mask a placeholder's or draft's actual style on that cell
+/// alone, so prefer the second non-whitespace cell when cell 0 is inverted.
+fn effective_content_style(styles: &[CellStyle]) -> Option<CellStyle> {
+    let &first = styles.first()?;
+    if first.flags.contains(CellFlags::INVERSE) {
+        styles
+            .get(1)
+            .copied()
+            .or_else(|| first.flags.contains(CellFlags::DIM).then_some(first))
+    } else {
+        Some(first)
+    }
 }
 
-fn row_content_style<T>(term: &Term<T>, row: usize, prefix: &str) -> Option<CellStyle> {
-    let grid = term.grid();
-    let row = &grid[Line(row as i32)];
+fn snapshot_content_style(text: &str, styles: &[CellStyle], prefix: &str) -> Option<CellStyle> {
+    let content: Vec<CellStyle> = text
+        .chars()
+        .zip(styles)
+        .skip(prefix.chars().count())
+        .filter_map(|(character, style)| (!character.is_whitespace()).then_some(*style))
+        .take(2)
+        .collect();
+    effective_content_style(&content)
+}
+
+fn row_content_styles(screen: &ScreenView<'_>, row: usize, prefix: &str) -> Vec<CellStyle> {
+    let line = Line(row as i32);
     let mut prefix_characters = prefix.chars().count();
-    for column in 0..grid.columns() {
-        let cell = &row[Column(column)];
+    let mut styles = Vec::new();
+    for column in 0..screen.cols() {
+        let Some(cell) = screen.row_cell(line, Column(column)) else {
+            continue;
+        };
         if cell
-            .flags
-            .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            .flags()
+            .intersects(CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER)
         {
             continue;
         }
@@ -739,27 +901,73 @@ fn row_content_style<T>(term: &Term<T>, row: usize, prefix: &str) -> Option<Cell
                 prefix_characters.saturating_sub(1 + cell.zerowidth().map_or(0, <[_]>::len));
             continue;
         }
-        if !cell.c.is_whitespace() {
-            return Some(cell_style(cell));
+        if !cell.c().is_whitespace() {
+            styles.push(cell_style(cell));
+            if styles.len() >= 2 {
+                break;
+            }
         }
     }
-    None
+    styles
 }
 
-fn probe_placeholder_style<T>(
+fn row_content_style(screen: &ScreenView<'_>, row: usize, prefix: &str) -> Option<CellStyle> {
+    effective_content_style(&row_content_styles(screen, row, prefix))
+}
+
+fn row_has_placeholder_style(screen: &ScreenView<'_>, row: usize, composer: &Composer) -> bool {
+    let Some(style) = row_content_style(screen, row, &composer.prefix) else {
+        return false;
+    };
+    if composer.draft_style == Some(style) {
+        return false;
+    }
+    if composer.placeholder_style == Some(style) {
+        return true;
+    }
+    style.flags.contains(CellFlags::DIM)
+        && !composer
+            .draft_style
+            .is_some_and(|draft| draft.flags.contains(CellFlags::DIM))
+}
+
+fn is_placeholder_style(screen: &ScreenView<'_>, row: usize, composer: &Composer) -> bool {
+    screen.raw_cursor_point().line == Line(row as i32)
+        && row_has_placeholder_style(screen, row, composer)
+}
+
+fn probe_placeholder_style(
     probe: &Probe,
     matched: &EchoMatch,
-    term: &Term<T>,
+    screen: &ScreenView<'_>,
 ) -> Option<CellStyle> {
     let placeholder = snapshot_content_style(
         &probe.rows_before[matched.before_row],
         &probe.styles_before[matched.before_row],
         &matched.prefix,
-    );
-    let draft = row_content_style(term, matched.row, &matched.prefix);
-    placeholder.filter(|style| Some(*style) != draft)
+    )?;
+    let draft = row_content_style(screen, matched.row, &matched.prefix)?;
+    (placeholder != draft).then_some(placeholder)
 }
 
+fn locate_probe_echo(
+    probe: &Probe,
+    after: &[String],
+    screen: &ScreenView<'_>,
+) -> Option<EchoMatch> {
+    let submitted_cursor = probe.submitted.and_then(|_| cursor_position(screen));
+    locate_echo_with_cursors(
+        &probe.rows_before,
+        after,
+        &probe.typed,
+        probe.weak_match,
+        screen.cols(),
+        probe.cursor,
+        submitted_cursor,
+    )
+}
+
+#[cfg(test)]
 fn locate_echo(
     before: &[String],
     after: &[String],
@@ -767,6 +975,59 @@ fn locate_echo(
     weak_match: bool,
     columns: usize,
 ) -> Option<EchoMatch> {
+    locate_echo_with_cursors(before, after, typed, weak_match, columns, None, None)
+}
+
+fn count_row(rows: &[String], target: &str) -> usize {
+    rows.iter().filter(|row| row.as_str() == target).count()
+}
+
+fn looks_like_collapsed_paste(remainder: &str) -> bool {
+    let trimmed = remainder.trim();
+    trimmed.starts_with('[')
+        && trimmed.ends_with(']')
+        && trimmed.to_ascii_lowercase().contains("pasted")
+}
+
+fn submitted_transcript_matches(
+    text: &str,
+    prefix: &str,
+    typed: &str,
+    kind: EchoMatchKind,
+    weak_match: bool,
+    columns: usize,
+) -> bool {
+    if kind != EchoMatchKind::Weak {
+        return true;
+    }
+    let remainder = text[prefix.len()..].trim_end();
+    if weak_match && looks_like_collapsed_paste(remainder) {
+        return true;
+    }
+    let stem = remainder.strip_suffix('…').unwrap_or(remainder).trim_end();
+    let max_cell_fit = columns.saturating_sub(prefix.width() + 1).max(1);
+    let min_wrapped_width = typed
+        .split_whitespace()
+        .next()
+        .map_or(1, UnicodeWidthStr::width)
+        .min(max_cell_fit);
+    stem.width() >= min_wrapped_width && typed.starts_with(stem)
+}
+
+fn locate_echo_with_cursors(
+    before: &[String],
+    after: &[String],
+    typed: &str,
+    weak_match: bool,
+    columns: usize,
+    cursor_before: Option<(usize, usize)>,
+    submitted_cursor: Option<(usize, usize)>,
+) -> Option<EchoMatch> {
+    let prompt_at_cursor_before = |prefix: &str| {
+        let (line, col) = cursor_before?;
+        let text = before.get(line)?;
+        (row_matches_prefix(text, prefix) && col >= prefix.width()).then_some(line)
+    };
     after
         .iter()
         .enumerate()
@@ -775,22 +1036,36 @@ fn locate_echo(
             before
                 .iter()
                 .enumerate()
-                .filter(move |(before_row, before)| after.get(*before_row) != Some(*before))
-                .filter_map(move |(before_row, before)| {
-                    match_prompt_prefix(before, text, typed, weak_match, columns).map(
-                        |(prefix, kind)| EchoMatch {
-                            row,
-                            before_row,
-                            empty_before: before.trim_end() == prefix.trim_end(),
-                            prefix,
-                            kind,
-                        },
-                    )
+                .filter_map(move |(before_row, before_text)| {
+                    let before_changed = after.get(before_row) != Some(before_text);
+                    let (prefix, kind) =
+                        match_prompt_prefix(before_text, text, typed, weak_match, columns)?;
+                    let cursor_prompt = prompt_at_cursor_before(&prefix);
+                    if cursor_prompt.is_some_and(|cursor_row| cursor_row != before_row) {
+                        return None;
+                    }
+                    // A submit resolved in one frame leaves a pinned bottom composer back at its
+                    // pre-input row while moving the submitted prompt into transcript history.
+                    let cleared_at_cursor = !before_changed
+                        && cursor_prompt == Some(before_row)
+                        && submitted_cursor == Some((before_row, prefix.width()))
+                        && count_row(after, text) > count_row(before, text)
+                        && submitted_transcript_matches(
+                            text, &prefix, typed, kind, weak_match, columns,
+                        );
+                    (before_changed || cleared_at_cursor).then_some(EchoMatch {
+                        row,
+                        before_row,
+                        empty_before: before_text.trim_end() == prefix.trim_end(),
+                        prefix,
+                        kind,
+                    })
                 })
         })
         .min_by_key(|matched| {
             (
                 matched.kind,
+                prompt_at_cursor_before(&matched.prefix) != Some(matched.before_row),
                 matched.row != matched.before_row,
                 !matched.empty_before,
                 matched.prefix.chars().count(),
@@ -815,9 +1090,7 @@ fn match_prompt_prefix(
         for (index, _) in after.match_indices(typed) {
             let prefix = &after[..index];
             let remainder = &after[index..];
-            if !(before.starts_with(prefix) || before.trim_end() == prefix.trim_end())
-                || !looks_like_prompt_prefix(prefix)
-            {
+            if !row_matches_prefix(before, prefix) || !looks_like_prompt_prefix(prefix) {
                 continue;
             }
             let Some(suffix) = remainder.strip_prefix(typed) else {
@@ -882,37 +1155,61 @@ fn looks_like_prompt_prefix(prefix: &str) -> bool {
     prefix.chars().last().is_some_and(char::is_whitespace) && !last.is_alphanumeric()
 }
 
+/// Matches a prompt row against a learned prefix, treating trailing whitespace variants (such as
+/// Claude Code's NBSP `\u{a0}` in its live composer vs ASCII space in its transcript) as equivalent
+/// and accepting trimmed empty prompt rows whose trailing whitespace `row_to_string` stripped.
+fn row_matches_prefix(text: &str, prefix: &str) -> bool {
+    row_matches_nonempty_prefix(text, prefix) || text.trim_end() == prefix.trim_end()
+}
+
+/// Like `row_matches_prefix`, but requires content after the prompt's trailing whitespace so an
+/// unframed fallback scan without cursor confirmation cannot jump onto a bare prompt glyph in output.
+fn row_matches_nonempty_prefix(text: &str, prefix: &str) -> bool {
+    let stem = prefix.trim_end();
+    let Some(rest) = text.strip_prefix(stem) else {
+        return false;
+    };
+    let trailing_ws = prefix[stem.len()..].chars().count();
+    let mut chars = rest.chars();
+    (0..trailing_ws).all(|_| chars.next().is_some_and(char::is_whitespace))
+        && !chars.as_str().trim().is_empty()
+}
+
 fn composer_text_is_empty(current: &str, prefix: &str, empty_forms: &[String]) -> bool {
     empty_forms.iter().any(|form| current == form) || current.trim_end() == prefix.trim_end()
 }
 
-fn composer_is_empty<T>(term: &Term<T>, row: usize, current: &str, composer: &Composer) -> bool {
+fn composer_is_empty(
+    screen: &ScreenView<'_>,
+    row: usize,
+    current: &str,
+    composer: &Composer,
+) -> bool {
     composer_text_is_empty(current, &composer.prefix, &composer.empty_forms)
-        || (current != composer.last_form
-            && composer.placeholder_style.is_some_and(|placeholder| {
-                row_content_style(term, row, &composer.prefix) == Some(placeholder)
-            }))
+        || (row_matches_prefix(current, &composer.prefix)
+            && current != composer.last_form
+            && is_placeholder_style(screen, row, composer))
 }
 
-fn cursor_at_empty_composer<T>(term: &Term<T>, composer: &Composer) -> bool {
-    let cursor = term.grid().cursor.point;
+fn cursor_at_empty_composer(screen: &ScreenView<'_>, composer: &Composer) -> bool {
+    let cursor = screen.raw_cursor_point();
     if cursor.line.0 < 0 || cursor.column.0 != composer.prefix.width() {
         return false;
     }
     let row = cursor.line.0 as usize;
-    let current = row_to_string(term, cursor.line.0);
-    (current.starts_with(&composer.prefix) || current.trim_end() == composer.prefix.trim_end())
-        && composer_is_empty(term, row, &current, composer)
+    let current = screen.row_to_string(cursor.line);
+    row_matches_prefix(&current, &composer.prefix)
+        && composer_is_empty(screen, row, &current, composer)
 }
 
 /// The cursor is on the composer row, or below it on rows that only continue the notice.
-fn cursor_in_notice<T>(term: &Term<T>, composer: &Composer, notice: &str) -> bool {
-    let Ok(cursor) = usize::try_from(term.grid().cursor.point.line.0) else {
+fn cursor_in_notice(screen: &ScreenView<'_>, composer: &Composer, notice: &str) -> bool {
+    let Ok(cursor) = usize::try_from(screen.raw_cursor_point().line.0) else {
         return false;
     };
     cursor >= composer.row
         && (composer.row + 1..=cursor).all(|row| {
-            let text = row_to_string(term, row as i32);
+            let text = screen.row_to_string(Line(row as i32));
             let text = text.trim();
             !text.is_empty() && notice.contains(text)
         })
@@ -928,32 +1225,29 @@ fn composer_frame_border(rows: &[String], row: usize) -> Option<char> {
     .then_some(glyph)
 }
 
-fn framed_composer_row<T>(term: &Term<T>, prefix: &str, border: char) -> Option<usize> {
-    let rows = visible_rows(term);
+fn framed_composer_row(screen: &ScreenView<'_>, prefix: &str, border: char) -> Option<usize> {
+    let rows = visible_rows(screen);
     let mut candidates = rows.iter().enumerate().filter_map(|(row, text)| {
-        ((text.starts_with(prefix) || text.trim_end() == prefix.trim_end())
-            && composer_frame_border(&rows, row) == Some(border))
-        .then_some(row)
+        (row_matches_prefix(text, prefix) && composer_frame_border(&rows, row) == Some(border))
+            .then_some(row)
     });
     let row = candidates.next()?;
-    let cursor = term.grid().cursor.point;
+    let cursor = screen.raw_cursor_point();
     (candidates.next().is_none()
         && cursor.line == Line(row as i32)
         && cursor.column.0 >= prefix.width())
     .then_some(row)
 }
 
-fn cursor_prompt_row<T>(term: &Term<T>, prefix: &str) -> Option<usize> {
-    let cursor = term.grid().cursor.point;
+fn cursor_prompt_row(screen: &ScreenView<'_>, prefix: &str) -> Option<usize> {
+    let cursor = screen.raw_cursor_point();
     let row = usize::try_from(cursor.line.0).ok()?;
-    let text = row_to_string(term, cursor.line.0);
-    ((text.starts_with(prefix) || text.trim_end() == prefix.trim_end())
-        && cursor.column.0 >= prefix.width())
-    .then_some(row)
+    let text = screen.row_to_string(cursor.line);
+    (row_matches_prefix(&text, prefix) && cursor.column.0 >= prefix.width()).then_some(row)
 }
 
-fn relocate_row<T>(
-    term: &Term<T>,
+fn relocate_row(
+    screen: &ScreenView<'_>,
     prefix: &str,
     old_row: usize,
     frame_border: Option<char>,
@@ -961,12 +1255,16 @@ fn relocate_row<T>(
     if let Some(border) = frame_border {
         // The frame can change shape after a resize or mode switch; the input
         // cursor still marks the live editor where a history row cannot.
-        return framed_composer_row(term, prefix, border)
-            .or_else(|| cursor_prompt_row(term, prefix));
+        return framed_composer_row(screen, prefix, border)
+            .or_else(|| cursor_prompt_row(screen, prefix));
     }
-    (0..term.screen_lines())
-        .filter(|row| row_to_string(term, *row as i32).starts_with(prefix))
-        .min_by_key(|row| row.abs_diff(old_row))
+    cursor_prompt_row(screen, prefix).or_else(|| {
+        (0..screen.rows())
+            .filter(|row| {
+                row_matches_nonempty_prefix(&screen.row_to_string(Line(*row as i32)), prefix)
+            })
+            .min_by_key(|row| row.abs_diff(old_row))
+    })
 }
 
 fn probe_text(text: &str) -> String {

@@ -13,7 +13,7 @@ fn subject(context: &PanelContext) -> FilesSubject {
 
 /// The last two parts of a missing path, so the message names the folder
 /// without the whole path: `…/.worktrees/fix-1116`.
-fn compact_missing_path(path: &Path) -> String {
+pub(crate) fn compact_missing_path(path: &Path) -> String {
     let parts = path
         .components()
         .map(|part| part.as_os_str().to_string_lossy().into_owned())
@@ -29,7 +29,7 @@ fn compact_missing_path(path: &Path) -> String {
 }
 
 impl FilesView {
-    pub(in super::super) fn root_path(&self) -> Option<&Path> {
+    pub(crate) fn root_path(&self) -> Option<&Path> {
         match &self.body {
             Body::Root(state) => Some(&state.root.path),
             _ => None,
@@ -38,6 +38,19 @@ impl FilesView {
 
     pub(in super::super) fn generation(&self) -> u64 {
         self.generation
+    }
+
+    pub(in super::super) fn is_remote(&self) -> bool {
+        self.context.remote
+    }
+
+    pub(crate) fn changes_root_is_git(&self) -> Option<bool> {
+        match &self.body {
+            Body::Loading => None,
+            Body::Remote => Some(true),
+            Body::Root(state) => Some(state.root.git.is_some()),
+            Body::Choose | Body::Missing { .. } | Body::Failed(_) => Some(false),
+        }
     }
 
     pub(in super::super) fn link_root(&self) -> LinkRoot {
@@ -58,6 +71,25 @@ impl FilesView {
             return;
         }
         let subject = subject(&self.context);
+        #[cfg(test)]
+        if let Some(gate) = self.resolve_gate.take() {
+            let client = self.client.clone();
+            let generation = self.generation;
+            let task = cx.background_spawn(async move {
+                let _ = gate.await;
+                client.files_root(&subject)
+            });
+            cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    if this.generation == generation {
+                        this.apply_outcome(result, cx);
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
         self.request(
             cx,
             move |client| client.files_root(&subject),
@@ -67,7 +99,7 @@ impl FilesView {
 
     /// Saves `path` as the root. A path the daemon refuses leaves the view as
     /// it was, with the error shown, so another path can be tried.
-    pub(in super::super) fn set_root(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
+    pub(crate) fn set_root(&mut self, path: Option<PathBuf>, cx: &mut Context<Self>) {
         if self.context.remote {
             return;
         }
@@ -97,7 +129,18 @@ impl FilesView {
                     return;
                 }
                 match result {
-                    Ok(outcome) => this.apply_outcome(Ok(outcome), cx),
+                    Ok(outcome) => {
+                        let panel_subject = this.context.subject.clone();
+                        let origin = cx.entity_id();
+                        let client = this.client.clone();
+                        this.apply_outcome(Ok(outcome), cx);
+                        crate::surfaces::files::hub(&client, cx).update(cx, |_, cx| {
+                            cx.emit(FilesEvent::RootChanged {
+                                subject: panel_subject,
+                                origin,
+                            });
+                        });
+                    }
                     Err(error) => {
                         this.error = Some(error.to_string().into());
                         cx.notify();
@@ -121,13 +164,20 @@ impl FilesView {
         if !same {
             self.generation += 1;
         }
+        let sync_outcome = outcome.as_ref().ok().cloned();
         self.error = None;
         self.status_error = None;
         match outcome {
             Ok(FilesRootOutcome::Root(root)) => match &mut self.body {
-                Body::Root(state) if same => state.root = root,
+                Body::Root(state) if same => {
+                    let git_changed = state.root.git.is_some() != root.git.is_some();
+                    state.root = root;
+                    if git_changed {
+                        self.notify_owner(cx);
+                    }
+                }
                 _ => {
-                    self.reset_viewer();
+                    self.reveal = None;
                     self.finder_root_changed();
                     let tree = FileTree::new(root.cwd.clone());
                     let loads = tree.initial_loads();
@@ -142,24 +192,35 @@ impl FilesView {
                     let base = self.scroll.0.borrow().base_handle.clone();
                     self.scrollbar = cx.new(|_| Scrollbar::app(base, owner));
                     self.load(loads, cx);
+                    if let Some(saved) = self.pending_restore.take() {
+                        self.apply_saved_files(saved, cx);
+                    }
+                    self.notify_owner(cx);
                 }
             },
             Ok(FilesRootOutcome::ChooseFolder) => {
-                self.reset_viewer();
+                self.pending_restore = None;
+                self.reveal = None;
                 self.body = Body::Choose;
                 self.load_recent(cx);
+                self.notify_owner(cx);
             }
             Ok(FilesRootOutcome::Missing { path }) => {
-                self.reset_viewer();
+                self.pending_restore = None;
+                self.reveal = None;
                 self.body = Body::Missing { path };
+                self.notify_owner(cx);
             }
             Err(error) => {
-                self.reset_viewer();
+                self.pending_restore = None;
+                self.reveal = None;
                 self.body = Body::Failed(error.to_string().into());
+                self.notify_owner(cx);
             }
         }
-        if same {
-            self.read_again_after_resolve(cx);
+        if let Some(root_outcome) = sync_outcome {
+            self.viewer
+                .update(cx, |viewer, cx| viewer.sync_root(root_outcome, cx));
         }
         if !self.searchable() {
             self.finder = None;
@@ -302,11 +363,20 @@ impl FilesView {
                 }
             }
         });
+        let initial_worktrees = match &self.body {
+            Body::Root(state) => state
+                .root
+                .git
+                .as_ref()
+                .map(|git| git.worktrees.clone())
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
         field.read(cx).focus_handle().focus(window, cx);
         self.picker = Some(Picker {
             field,
             query: String::new(),
-            worktrees: Vec::new(),
+            worktrees: initial_worktrees,
             items: Vec::new(),
             highlighted: 0,
             moved: false,
@@ -333,10 +403,10 @@ impl FilesView {
     }
 
     fn rebuild_picker(&mut self, cx: &mut Context<Self>) {
-        let current = match &self.body {
-            Body::Root(state) => state.root.path.clone(),
-            Body::Missing { path } => path.clone(),
-            _ => PathBuf::new(),
+        let (current, own_checkout_top) = match &self.body {
+            Body::Root(state) => (state.root.path.clone(), state.root.own_checkout_top.clone()),
+            Body::Missing { path } => (path.clone(), None),
+            _ => (PathBuf::new(), None),
         };
         let projects = if self.context.project.is_none() {
             self.projects(cx)
@@ -344,12 +414,20 @@ impl FilesView {
             Vec::new()
         };
         let home = Self::home(cx);
+        let context = self.context.clone();
         let Some(picker) = &mut self.picker else {
             return;
         };
+        let session_labels = picker::collect_checkout_session_labels(
+            &context,
+            own_checkout_top.as_deref(),
+            &picker.worktrees,
+            cx,
+        );
         picker.items = picker::picker_items(PickerSources {
             current: &current,
             worktrees: &picker.worktrees,
+            session_labels: &session_labels,
             recent: &self.recent,
             projects: &projects,
             home: home.as_deref(),
@@ -425,11 +503,98 @@ impl FilesView {
         };
         match item.path {
             Some(path) => {
-                self.set_root(Some(path), cx);
+                let is_own_worktree = matches!(item.kind, PickerKind::Worktree(_))
+                    && matches!(
+                        &self.body,
+                        Body::Root(state)
+                            if state
+                                .root
+                                .own_checkout_top
+                                .as_deref()
+                                .is_some_and(|own| picker::same_checkout_path(own, &path))
+                    );
+                self.set_root((!is_own_worktree).then_some(path), cx);
                 self.focus.focus(window, cx);
             }
             None => self.browse(cx),
         }
+    }
+
+    fn open_root_overflow_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(root_path) = self.root_path().map(Path::to_path_buf) else {
+            return;
+        };
+        type RootMenuAction = Box<dyn Fn(&mut FilesView, &mut Window, &mut Context<FilesView>)>;
+        let mut items = Vec::new();
+        let mut actions: Vec<RootMenuAction> = Vec::new();
+        items.push(MenuItem::new(crate::i18n::message("ui.copy_path")).icon("copy.svg"));
+        let copied = root_path.clone();
+        actions.push(Box::new(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                copied.to_string_lossy().into_owned(),
+            ));
+        }));
+        items.push(MenuItem::new(reveal_label()).icon("app-window.svg"));
+        let reveal_path = root_path;
+        actions.push(Box::new(move |_, _, cx| {
+            #[cfg(windows)]
+            reveal_in_explorer(&reveal_path, cx);
+            #[cfg(not(windows))]
+            {
+                let path = reveal_path.clone();
+                let task = cx.background_spawn(async move { reveal(path) });
+                cx.spawn(async move |this, cx| {
+                    if let Err(error) = task.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.error = Some(error.into());
+                            cx.notify();
+                        });
+                    }
+                })
+                .detach();
+            }
+        }));
+        items.push(
+            MenuItem::new(crate::i18n::message("ui.choose_another_folder")).icon("folder.svg"),
+        );
+        actions.push(Box::new(|this, _, cx| {
+            this.browse(cx);
+        }));
+        let actions = Rc::new(actions);
+        let root = cx.weak_entity();
+        let dismiss_root = root.clone();
+        let return_focus = self.focus.clone();
+        let menu = cx.new(move |menu_cx| {
+            ContextMenu::new(
+                "files-root-overflow-menu",
+                menu_cx.focus_handle(),
+                event.position,
+                items,
+                Rc::new(move |index, window, cx| {
+                    let actions = actions.clone();
+                    let _ = root.update(cx, |this, cx| {
+                        if let Some(action) = actions.get(index) {
+                            action(this, window, cx);
+                        }
+                    });
+                }),
+                Rc::new(move |_, cx| {
+                    let _ = dismiss_root.update(cx, |this, cx| {
+                        this.menu = None;
+                        cx.notify();
+                    });
+                }),
+            )
+            .return_focus(Some(return_focus))
+        });
+        menu.read(cx).focus_handle().focus(window, cx);
+        self.menu = Some(menu);
+        cx.notify();
     }
 
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -461,7 +626,7 @@ impl FilesView {
             .relative()
             .min_w(px(0.))
             .h(px(28.))
-            .px(px(8.))
+            .px(px(6.))
             .flex()
             .items_center()
             .gap(px(6.))
@@ -494,93 +659,316 @@ impl FilesView {
                     .path("chevron-down.svg")
                     .text_color(theme::muted()),
             );
-        let status = match self.tree_ref() {
-            Some(tree) if self.root_is_git() => Some(match tree.status() {
-                None => div()
-                    .when(cfg!(test), |element| {
-                        element.debug_selector(|| "FILES_STATUS_READING".into())
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_color(theme::faint())
-                    .child(
-                        svg()
-                            .size(px(12.))
-                            .path("loader.svg")
-                            .text_color(theme::faint()),
-                    )
-                    .child(crate::i18n::text("ui.reading_status"))
-                    .into_any_element(),
-                Some(status) if status.changed > 0 => div()
-                    .when(cfg!(test), |element| {
-                        let count = status.changed;
-                        element.debug_selector(move || format!("FILES_CHANGED {count}"))
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .text_color(theme::muted())
-                    .child(div().size(px(6.)).rounded_full().bg(theme::warning()))
-                    .child(crate::i18n::tn("count.changed", status.changed))
-                    .into_any_element(),
-                Some(_) => div().into_any_element(),
-            }),
-            _ => None,
+
+        let action_btn = |id: &'static str,
+                          selector: &'static str,
+                          icon_path: &'static str,
+                          tip_key: &'static str| {
+            div()
+                .id(id)
+                .when(cfg!(test), move |element| {
+                    element.debug_selector(move || selector.into())
+                })
+                .flex_none()
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|element| element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                .tooltip(move |_, cx| {
+                    runner_app::ui::tooltip::tooltip_view(crate::i18n::t(tip_key), cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(
+                    svg()
+                        .size(px(13.))
+                        .path(icon_path)
+                        .text_color(theme::muted()),
+                )
         };
-        div()
+
+        let top_row = div()
             .when(cfg!(test), |element| {
                 element.debug_selector(|| "FILES_ROOT_HEADER".into())
             })
             .flex_none()
-            .h(px(44.))
-            .pl(px(10.))
-            .pr(px(16.))
+            .h(px(38.))
+            .pl(px(8.))
+            .pr(px(8.))
             .flex()
             .items_center()
-            .gap_2()
-            .border_b_1()
-            .border_color(theme::border())
+            .gap_1()
             .text_size(theme::text_meta())
             .child(div().min_w(px(0.)).flex_shrink(1.).child(trigger))
             .child(div().flex_1())
-            .children(status)
             .when(!missing, |element| {
-                element.child(
+                element
+                    .child(
+                        action_btn(
+                            "files-collapse-all",
+                            "FILES_COLLAPSE_ALL",
+                            "chevrons-down-up.svg",
+                            "ui.collapse_all_folders",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.collapse_all_folders(cx))),
+                    )
+                    .child(
+                        action_btn(
+                            "files-refresh",
+                            "FILES_REFRESH",
+                            "refresh-cw.svg",
+                            "ui.refresh",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_tree(cx))),
+                    )
+                    .child(
+                        div()
+                            .id("files-root-more")
+                            .when(cfg!(test), |el| {
+                                el.debug_selector(|| "FILES_ROOT_MORE".into())
+                            })
+                            .flex_none()
+                            .size(px(24.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|el| el.bg(theme::with_alpha(theme::sidebar_selected(), 0.6)))
+                            .tooltip(|_, cx| {
+                                runner_app::ui::tooltip::tooltip_view(
+                                    crate::i18n::t("ui.more_actions"),
+                                    cx,
+                                )
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_root_overflow_menu(event, window, cx);
+                                }),
+                            )
+                            .child(
+                                svg()
+                                    .size(px(13.))
+                                    .path("more-horizontal.svg")
+                                    .text_color(theme::muted()),
+                            ),
+                    )
+            });
+
+        let following_bar = self.context.following.clone().map(|following| {
+            div()
+                .when(cfg!(test), |el| {
+                    el.debug_selector(|| "FILES_FOLLOWING_BADGE".into())
+                })
+                .flex_none()
+                .px(px(10.))
+                .py(px(4.))
+                .bg(theme::with_alpha(theme::raised(), 0.45))
+                .border_t_1()
+                .border_color(theme::border())
+                .text_size(theme::text_caption())
+                .text_color(theme::muted())
+                .truncate()
+                .child(following)
+        });
+
+        let controls = (!missing).then(|| {
+            let is_git = self.root_is_git();
+            let status = self.tree_ref().and_then(|tree| tree.status());
+            let changed_count = status.map_or(0, |s| s.changed);
+            let reading_status = is_git && status.is_none();
+            let active_filter = if is_git { self.filter } else { TreeFilter::All };
+
+            let segmented = is_git.then(|| {
+                let seg = |id: &'static str,
+                           selector: &'static str,
+                           active: bool,
+                           target: TreeFilter,
+                           label: AnyElement| {
                     div()
-                        .id("files-search")
-                        .when(cfg!(test), |element| {
-                            element.debug_selector(|| "FILES_SEARCH".into())
+                        .id(id)
+                        .when(cfg!(test), move |el| {
+                            el.debug_selector(move || {
+                                if active {
+                                    format!("{selector} active")
+                                } else {
+                                    selector.into()
+                                }
+                            })
                         })
-                        .flex_none()
-                        .size(px(24.))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .h(px(22.))
+                        .px(px(6.))
+                        .rounded(px(4.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .rounded_md()
+                        .gap(px(5.))
                         .cursor_pointer()
-                        .when(self.finder.is_some(), |element| {
-                            element.bg(theme::sidebar_selected())
+                        .text_size(theme::text_meta())
+                        .when(active, |el| {
+                            el.bg(theme::raised())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(theme::text())
                         })
-                        .hover(|element| {
-                            element.bg(theme::with_alpha(theme::sidebar_selected(), 0.6))
+                        .when(!active, |el| {
+                            el.text_color(theme::muted())
+                                .hover(|h| h.text_color(theme::text()))
                         })
-                        .tooltip(|_, cx| {
-                            runner_app::ui::tooltip::tooltip_view(
-                                crate::i18n::t("ui.search_files"),
-                                cx,
-                            )
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, window, cx| this.toggle_finder(window, cx)))
-                        .child(
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if this.filter != target {
+                                this.filter = target;
+                                cx.notify();
+                            }
+                        }))
+                        .child(label)
+                };
+
+                let changed_label = div()
+                    .when(cfg!(test) && changed_count > 0, |el| {
+                        el.debug_selector(move || format!("FILES_CHANGED {changed_count}"))
+                    })
+                    .when(cfg!(test) && reading_status, |el| {
+                        el.debug_selector(|| "FILES_STATUS_READING".into())
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .truncate()
+                    .when(changed_count > 0, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .size(px(5.))
+                                .rounded_full()
+                                .bg(theme::warning()),
+                        )
+                    })
+                    .when(reading_status, |el| {
+                        el.child(
                             svg()
-                                .size(px(14.))
-                                .path("search.svg")
-                                .text_color(theme::muted()),
-                        ),
+                                .flex_none()
+                                .size(px(11.))
+                                .path("loader.svg")
+                                .text_color(theme::faint()),
+                        )
+                    })
+                    .child(if changed_count > 0 {
+                        crate::i18n::tf(
+                            "files.changed_count",
+                            &[("count", changed_count.to_string())],
+                        )
+                    } else {
+                        crate::i18n::text("files.changed_tab").to_owned()
+                    })
+                    .into_any_element();
+
+                div()
+                    .when(cfg!(test), |el| {
+                        el.debug_selector(|| "FILES_FILTER_TABS".into())
+                    })
+                    .p(px(2.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(theme::border())
+                    .bg(theme::panel())
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(seg(
+                        "files-filter-all",
+                        "FILES_FILTER_ALL",
+                        active_filter == TreeFilter::All,
+                        TreeFilter::All,
+                        div()
+                            .truncate()
+                            .child(crate::i18n::text("files.all_files"))
+                            .into_any_element(),
+                    ))
+                    .child(seg(
+                        "files-filter-changed",
+                        "FILES_FILTER_CHANGED",
+                        active_filter == TreeFilter::Changed,
+                        TreeFilter::Changed,
+                        changed_label,
+                    ))
+            });
+
+            let shortcut = crate::surfaces::files::settings(cx)
+                .and_then(|s| crate::keymap::effective_binding("search-files", &s.keymap_overrides))
+                .map(|combo| crate::keymap::format_combo(&combo));
+
+            let find_bar = div()
+                .id("files-search")
+                .when(cfg!(test), |element| {
+                    element.debug_selector(|| "FILES_SEARCH".into())
+                })
+                .h(px(28.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(theme::border())
+                .bg(theme::panel())
+                .cursor_pointer()
+                .when(self.finder.is_some(), |element| {
+                    element.bg(theme::sidebar_selected())
+                })
+                .hover(|element| element.bg(theme::with_alpha(theme::raised(), 0.7)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_finder(window, cx)))
+                .child(
+                    svg()
+                        .flex_none()
+                        .size(px(13.))
+                        .path("search.svg")
+                        .text_color(theme::faint()),
                 )
-            })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(theme::text_meta())
+                        .text_color(theme::faint())
+                        .child(crate::i18n::text("ui.find_files")),
+                )
+                .children(shortcut.map(|combo| {
+                    div()
+                        .flex_none()
+                        .font_family(theme::UI_MONOSPACE_FONT)
+                        .text_size(theme::text_micro())
+                        .text_color(theme::faint())
+                        .child(combo)
+                }));
+
+            div()
+                .flex_none()
+                .px(px(8.))
+                .pb(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(segmented)
+                .child(find_bar)
+        });
+
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(theme::border())
+            .child(top_row)
+            .children(following_bar)
+            .children(controls)
             .into_any_element()
     }
 
@@ -680,25 +1068,85 @@ impl FilesView {
                     )
                     .child(
                         div()
+                            .flex_1()
                             .min_w(px(0.))
                             .flex()
                             .flex_col()
                             .child(
                                 div()
-                                    .truncate()
-                                    .text_size(theme::text_ui())
-                                    .text_color(theme::text())
-                                    .child(item.title.clone()),
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .text_size(theme::text_ui())
+                                            .text_color(theme::text())
+                                            .child(item.title.clone()),
+                                    )
+                                    .when_some(item.session_label.as_ref(), |row, label| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(theme::text_meta())
+                                                .text_color(if label.is_own {
+                                                    theme::muted()
+                                                } else {
+                                                    theme::faint()
+                                                })
+                                                .child(label.text.clone()),
+                                        )
+                                    }),
                             )
-                            .when(!item.subtitle.is_empty(), |element| {
-                                element.child(
-                                    div()
-                                        .truncate()
-                                        .text_size(theme::text_meta())
-                                        .text_color(theme::faint())
-                                        .child(item.subtitle.clone()),
-                                )
-                            }),
+                            .when(
+                                !item.subtitle.is_empty() || item.uncommitted.is_some(),
+                                |element| {
+                                    element.child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .min_w(px(0.))
+                                            .text_size(theme::text_meta())
+                                            .text_color(theme::faint())
+                                            .when(!item.subtitle.is_empty(), |sub| {
+                                                sub.child(
+                                                    div()
+                                                        .min_w(px(0.))
+                                                        .truncate()
+                                                        .child(item.subtitle.clone()),
+                                                )
+                                            })
+                                            .when_some(item.uncommitted, |sub, count| {
+                                                let (text, color) = if count == 0 {
+                                                    (
+                                                        crate::i18n::text("changes.clean")
+                                                            .to_owned(),
+                                                        theme::faint(),
+                                                    )
+                                                } else {
+                                                    (
+                                                        crate::i18n::tn(
+                                                            "changes.uncommitted_count",
+                                                            count,
+                                                        ),
+                                                        theme::warning(),
+                                                    )
+                                                };
+                                                sub.when(!item.subtitle.is_empty(), |s| {
+                                                    s.child(div().flex_none().child("·"))
+                                                })
+                                                .child(
+                                                    div().flex_none().text_color(color).child(text),
+                                                )
+                                            }),
+                                    )
+                                },
+                            ),
                     )
                     .into_any_element(),
             );

@@ -454,6 +454,16 @@ impl CommandPaletteState {
         cx.notify();
     }
 
+    pub(crate) fn dismiss_without_focus(&mut self, cx: &mut Context<Self>) {
+        if !self.open {
+            return;
+        }
+        self.selection_epoch = self.selection_epoch.wrapping_add(1);
+        self.open = false;
+        self.previous_focus = None;
+        cx.notify();
+    }
+
     pub(crate) fn new(
         shell: WeakEntity<NativeRoot>,
         app_store: Entity<AppStore>,
@@ -534,6 +544,15 @@ impl CommandPaletteState {
             })
             .unwrap_or(0);
         cx.notify();
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_item(&self, id: &str) -> bool {
+        self.items.iter().any(|item| item.id == id)
     }
 
     pub(crate) fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1105,7 +1124,11 @@ mod tests {
             root.open_sidebar_chat_modal(ProjectScope::Project(project.clone()), window, cx);
         });
         let palette = harness.read_root(|root, cx| {
-            assert_eq!(root.launcher_page_project(cx), Some(project.clone()));
+            let target = root.front_page_client(cx).target;
+            assert_eq!(
+                root.launchers.page_project(&target, cx),
+                Some(project.clone())
+            );
             root.command_palette.clone()
         });
         harness.visual.update(|window, cx| {
@@ -1122,7 +1145,8 @@ mod tests {
         harness.visual.run_until_parked();
         harness.act(|root, _, cx| {
             assert_eq!(root.route, crate::surfaces::AppRoute::Launcher);
-            assert_eq!(root.launcher_page_project(cx), None);
+            let target = root.front_page_client(cx).target;
+            assert_eq!(root.launchers.page_project(&target, cx), None);
             assert_eq!(root.active_project_id(cx), None);
         });
     }
@@ -1602,7 +1626,7 @@ mod remote_isolation_tests {
                 );
                 palette.select(0, window, cx);
             });
-            assert!(shell.read(cx).mission_launcher_open(cx));
+            assert!(shell.read(cx).launchers.any_mission_open(cx));
         });
         visual.run_until_parked();
         assert!(!palette.read_with(&visual, |palette, _| palette.open));

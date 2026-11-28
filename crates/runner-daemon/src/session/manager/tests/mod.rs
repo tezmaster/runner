@@ -115,9 +115,10 @@ fn inert_runtime() -> Arc<dyn SessionRuntime> {
 }
 
 fn manager_with_runtime(
-    shell_env: crate::shell_path::LoginShellEnv,
+    mut shell_env: crate::shell_path::LoginShellEnv,
     runtime: Arc<dyn SessionRuntime>,
 ) -> Arc<SessionManager> {
+    crate::test_support::isolate_shell_env(&mut shell_env);
     SessionManager::new(
         Arc::new(std::sync::RwLock::new(shell_env)),
         Arc::new(std::sync::RwLock::new(
@@ -233,6 +234,17 @@ impl FakeRuntime {
         self.spawns.lock().unwrap().len()
     }
 
+    /// Blocks the next `send_bytes` or `send_key`; returns its start signal and its release.
+    fn block_next_write(&self) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (entered, started) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *self.write_gate.lock().unwrap() = Some(RuntimeGate {
+            entered,
+            release: released,
+        });
+        (started, release)
+    }
+
     fn fail_stop_for(&self, session_id: &str) {
         self.stop_failures
             .lock()
@@ -345,7 +357,8 @@ impl SessionRuntime for FakeRuntime {
     }
 
     fn send_bytes(&self, session: &RuntimeSession, bytes: &[u8]) -> RuntimeResult<()> {
-        if let Some(gate) = self.write_gate.lock().unwrap().take() {
+        let gate = self.write_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
             let _ = gate.entered.send(());
             let _ = gate.release.recv();
         }
@@ -357,6 +370,11 @@ impl SessionRuntime for FakeRuntime {
     }
 
     fn send_key(&self, session: &RuntimeSession, key: &str) -> RuntimeResult<()> {
+        let gate = self.write_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            let _ = gate.entered.send(());
+            let _ = gate.release.recv();
+        }
         self.inputs.lock().unwrap().push(FakeInput::Key {
             session_id: session.session_id.clone(),
             key: key.to_string(),
@@ -401,10 +419,59 @@ struct Capture {
     output_manager: Mutex<Weak<SessionManager>>,
     exit: Mutex<Vec<ExitEvent>>,
     updated: Mutex<Vec<SessionUpdatedEvent>>,
+    #[cfg(unix)]
+    updated_notify: std::sync::Condvar,
     fork_started: Mutex<Vec<SessionForkStartedEvent>>,
     status: Mutex<Vec<SessionActivityEvent>>,
+    status_notify: std::sync::Condvar,
     activity: Mutex<Vec<RoleActivityEvent>>,
     warning: Mutex<Vec<WarningEvent>>,
+    input_errors: Mutex<Vec<(String, String)>>,
+}
+
+impl Capture {
+    #[cfg(unix)]
+    fn wait_for_updated(&self, session_id: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut guard = self.updated.lock().unwrap();
+        while !guard.iter().any(|ev| ev.session_id == session_id) {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for updated event for {session_id}; saw {:?}",
+                *guard
+            );
+            let (next, _) = self.updated_notify.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+        }
+    }
+
+    fn wait_for_status(
+        &self,
+        session_id: &str,
+        predicate: impl Fn(&SessionActivityEvent) -> bool,
+    ) -> SessionActivityEvent {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut guard = self.status.lock().unwrap();
+        loop {
+            if let Some(ev) = guard
+                .iter()
+                .rev()
+                .find(|ev| ev.session_id == session_id && predicate(ev))
+                .cloned()
+            {
+                return ev;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for status event for {session_id}; saw {:?}",
+                *guard
+            );
+            let (next, _) = self.status_notify.wait_timeout(guard, remaining).unwrap();
+            guard = next;
+        }
+    }
 }
 
 impl SessionEvents for Capture {
@@ -436,18 +503,27 @@ impl SessionEvents for Capture {
     }
     fn updated(&self, ev: &SessionUpdatedEvent) {
         self.updated.lock().unwrap().push(ev.clone());
+        #[cfg(unix)]
+        self.updated_notify.notify_all();
     }
     fn fork_started(&self, ev: &SessionForkStartedEvent) {
         self.fork_started.lock().unwrap().push(ev.clone());
     }
     fn status(&self, ev: &SessionActivityEvent) {
         self.status.lock().unwrap().push(ev.clone());
+        self.status_notify.notify_all();
     }
     fn role_activity(&self, ev: &RoleActivityEvent) {
         self.activity.lock().unwrap().push(ev.clone());
     }
     fn warning(&self, ev: &WarningEvent) {
         self.warning.lock().unwrap().push(ev.clone());
+    }
+    fn input_error(&self, id: &str, message: &str) {
+        self.input_errors
+            .lock()
+            .unwrap()
+            .push((id.to_owned(), message.to_owned()));
     }
 }
 
@@ -520,6 +596,32 @@ fn capture_for(manager: &Arc<SessionManager>) -> Arc<Capture> {
 
 fn capture() -> Arc<Capture> {
     Arc::new(Capture::default())
+}
+
+/// Whether the channel holds an input error for `session_id` saying its input is still waiting.
+fn reported_overdue(
+    events: &mut tokio::sync::broadcast::Receiver<crate::events::AppEvent>,
+    session_id: &str,
+) -> bool {
+    while let Ok(event) = events.try_recv() {
+        if event.name == "session/input-error"
+            && event.payload["session_id"] == session_id
+            && event.payload["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("arrives if the session reads again"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn eventually(what: &str, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while !done() {
+        assert!(Instant::now() < deadline, "{what}");
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 fn wait_for_session_status_event(
@@ -633,6 +735,7 @@ fn install_test_session_handle(manager: &SessionManager, session_id: &str) {
         },
         rollout_capture: None,
         forwarder: None,
+        input: Default::default(),
         stop: Arc::new(AtomicBool::new(false)),
     });
 }

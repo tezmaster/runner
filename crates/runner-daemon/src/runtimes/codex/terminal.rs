@@ -9,8 +9,7 @@ pub(crate) struct CodexTerminal {
     // Outlives the startup state so a SessionStart that reaches a recovered bridge
     // late cannot end the turn submitted during the output fallback.
     fallback_turn: bool,
-    program_status: super::program_status::ProgramStatusParser,
-    attention: Option<bool>,
+    program_status: runner_terminal::program_status::ActivityFilter,
 }
 
 impl CodexTerminal {
@@ -28,20 +27,19 @@ impl CodexTerminal {
             hook_owned: false,
             fallback_turn: false,
             program_status: Default::default(),
-            attention: None,
         }
     }
 }
 
 impl TerminalAdapter for CodexTerminal {
     fn on_output(&mut self, bytes: &[u8]) -> Option<TerminalEvent> {
-        self.attention = self.program_status.observe(bytes);
+        let activity_bytes = self.program_status.observe(bytes);
         let title_activity = (!self.hook_owned)
             .then(|| self.title.observe(bytes))
             .flatten();
         if let Some(startup) = self.startup.as_mut() {
             startup.ready |= startup.readiness.observe(bytes)[0];
-            if self.program_status.activity_bytes() > 0
+            if activity_bytes > 0
                 && !startup.submitted_input
                 && (startup.pending_turn || startup.ready)
             {
@@ -55,14 +53,11 @@ impl TerminalAdapter for CodexTerminal {
             }
         }
         title_activity
-            .filter(|_| self.program_status.activity_bytes() > 0)
+            .filter(|_| activity_bytes > 0)
             .map(TerminalEvent::Title)
     }
     fn output_activity_bytes(&self, _bytes: &[u8]) -> usize {
         self.program_status.activity_bytes()
-    }
-    fn take_attention(&mut self) -> Option<bool> {
-        self.attention.take()
     }
     fn on_input(&mut self, bytes: &[u8]) -> TerminalInput {
         let mut input = TerminalInput::default();
@@ -131,6 +126,20 @@ impl TerminalAdapter for CodexTerminal {
         }
     }
     fn accept_event(&mut self, event: &AgentEvent) -> bool {
+        if matches!(
+            event,
+            AgentEvent::ProgramSessionStarted { .. }
+                | AgentEvent::ProgramTurnConfirmed { .. }
+                | AgentEvent::ProgramTurnFinished
+                | AgentEvent::ProgramSessionFinished { .. }
+                | AgentEvent::ProgramTurnOutcome { .. }
+                | AgentEvent::ProgramSessionOutcome { .. }
+                | AgentEvent::ProgramWaitOverlay { .. }
+                | AgentEvent::ProgramIdentityUnavailable
+                | AgentEvent::ProgramOutcomeUnavailable
+        ) {
+            return true;
+        }
         if matches!(event, AgentEvent::ConversationRecovered)
             || matches!(event, AgentEvent::Batch { events, .. } if !events.is_empty() && events.iter().all(|event| matches!(event, AgentEvent::ConversationRecovered)))
         {
@@ -170,7 +179,7 @@ const CODEX_TITLE_SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼
 
 #[derive(Default)]
 struct CodexTitleHint {
-    parser: vte::Parser,
+    parser: runner_terminal::title_parser::TitleParser,
     classifier: CodexTitleClassifier,
 }
 
@@ -185,44 +194,10 @@ struct CodexTitleClassifier {
     rename_completed: bool,
 }
 
-enum TitleEvent {
-    Set(String),
-    Reset,
-}
-
-#[derive(Default)]
-struct TitleEvents(Vec<TitleEvent>);
-
-impl vte::Perform for TitleEvents {
-    fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if !matches!(params.first(), Some(selector) if *selector == b"0" || *selector == b"2") {
-            return;
-        }
-        let mut raw = Vec::new();
-        for (index, part) in params.iter().skip(1).enumerate() {
-            if index > 0 {
-                raw.push(b';');
-            }
-            raw.extend_from_slice(part);
-        }
-        match String::from_utf8(raw) {
-            Ok(title) if !title.is_empty() => self.0.push(TitleEvent::Set(title)),
-            _ => self.0.push(TitleEvent::Reset),
-        }
-    }
-
-    fn esc_dispatch(&mut self, intermediates: &[u8], ignore: bool, byte: u8) {
-        if !ignore && intermediates.is_empty() && byte == b'c' {
-            self.0.push(TitleEvent::Reset);
-        }
-    }
-}
-
 impl CodexTitleHint {
     fn observe(&mut self, bytes: &[u8]) -> Option<SessionActivityState> {
-        let mut events = TitleEvents::default();
-        self.parser.advance(&mut events, bytes);
-        for event in events.0 {
+        use runner_terminal::title_parser::TitleEvent;
+        for event in self.parser.advance(bytes) {
             match event {
                 TitleEvent::Set(title) => self.classifier.observe(&title),
                 TitleEvent::Reset => self.classifier.clear_authority(),

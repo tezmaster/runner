@@ -30,33 +30,44 @@ Team conventions apply to every member in a mission. Role prompts describe respo
 
 Start the mission with a specific outcome, the working directory, checks to run, and any permission to commit, push or publish. For example: “Add a regression test for the reported parsing bug, fix it, and have the reviewer verify both. Leave the changes uncommitted.”
 
-Runner does not isolate working directories automatically. If the team should work in a Git worktree, create it before launch and select its path. Avoid assigning overlapping edits to several workers without a clear owner.
+Each mission shares one directory across its members. To isolate a run from your main checkout, select an existing Git worktree or choose **New worktree…** in the launcher’s **Checkout** control (or `--worktree` in the CLI) rather than setting up a worktree by hand; inside a shared checkout, still avoid assigning overlapping edits to several workers without a clear owner.
+
+## Share or import a template
+
+Export an existing crew to a `.crew.toml` file from its row `⋯` menu, from the crew page `⋯` menu, or with `runner crew export <crew> -o team.crew.toml`. Exported files contain the crew's name, team conventions, slots, and referenced roles without local working directories, environment variables, custom commands, or IDs.
+
+Import a downloaded or shared `.crew.toml` file from **Crews → Import…** (drag-and-drop or file picker) to read every prompt and the team conventions in Source or Rendered view, switch any missing runtime to an installed agent, and confirm before anything is created. In the terminal, `runner crew import team.crew.toml` writes the crew and fresh roles immediately without overwriting existing roles; pass `--dry-run` first to inspect the plan without writing.
 
 ## Use the examples
 
-### Default pair-coding crew
+### Starter pair-coding crew
 
-Fresh installations seed **Pair coding crew**, a two-role loop that reviews the working-tree diff before any commit. Both slots use Codex by default; switch either slot to another installed agent if you want to mix providers. Existing installations with roles or crews may not receive the seed.
+Fresh installations no longer seed a crew blindly before any agent is installed. Instead, first-run **Setup** offers **Pair coding**, a two-role loop that pairs two distinct eligible runtimes when possible (preferring your default and signed-in agents) or falls back to one runtime for both slots. Switch either slot to another installed agent at any time in **Crews**, or reopen **Open setup** from **Settings → Agents** when no crews exist.
 
-| Role | Responsibility | System prompt |
+| Role | Responsibility | Template |
 | --- | --- | --- |
-| **@coder** | Creates the task branch, implements the change, runs checks, hands the diff to the reviewer and fixes findings. | [coder.md](https://github.com/yicheng47/runner/blob/main/examples/pair-coding/coder.md) |
-| **@reviewer** | Reviews the working-tree diff and reports must-fix issues with file and line references, without editing code. | [reviewer.md](https://github.com/yicheng47/runner/blob/main/examples/pair-coding/reviewer.md) |
+| **@coder** | Creates the task branch, implements the change, runs checks, hands the diff to the reviewer and fixes findings. | [pair-coding.crew.toml](https://github.com/yicheng47/runner/blob/main/examples/pair-coding/pair-coding.crew.toml) |
+| **@reviewer** | Reviews the working-tree diff and reports must-fix issues with file and line references, without editing code. | [pair-coding.crew.toml](https://github.com/yicheng47/runner/blob/main/examples/pair-coding/pair-coding.crew.toml) |
 
-The [team conventions](https://github.com/yicheng47/runner/blob/main/examples/pair-coding/team-conventions.md) require a task branch and a clean review before committing. Changes stay uncommitted unless the mission goal explicitly authorizes Git actions; merging always requires the person's instruction.
+The team conventions in [pair-coding.crew.toml](https://github.com/yicheng47/runner/blob/main/examples/pair-coding/pair-coding.crew.toml) require a task branch and a clean review before committing. Changes stay uncommitted unless the mission goal explicitly authorizes Git actions; merging always requires the person's instruction.
 
 ### More crews
 
-The repository includes ready-to-copy prompts and conventions:
+The repository includes curated `.crew.toml` templates grouped across Dev, Social Media, Video, and Gaming, each alongside a sample `goal.md`:
 
-- [Pair coding](https://github.com/yicheng47/runner/tree/main/examples/pair-coding): the seeded coder/reviewer loop.
-- [Codex trio](https://github.com/yicheng47/runner/tree/main/examples/codex-trio): coder, reviewer and QA; QA builds the reviewed revision and tests it in the live app.
-- [Development crew](https://github.com/yicheng47/runner/tree/main/examples/dev-crew): architect, implementer and reviewer.
-- [Documentation crew](https://github.com/yicheng47/runner/tree/main/examples/docs-crew): architect, writers and editor.
-- [Tic-tac-toe](https://github.com/yicheng47/runner/tree/main/examples/tic-tac-toe): two players and a referee.
-- [Werewolf](https://github.com/yicheng47/runner/tree/main/examples/werewolf): six players and a moderator.
-- [Tomb raid](https://github.com/yicheng47/runner/tree/main/examples/tomb-raid): a four-person heist crew run by a game master.
+- **Dev**
+  - [Neon Trio](https://github.com/yicheng47/runner/blob/main/examples/neon-trio/neon-trio.crew.toml) *(author's pick)*: Antigravity coder, Codex reviewer, and Codex live QA running a pipelined delivery loop.
+  - [Claude Duo](https://github.com/yicheng47/runner/blob/main/examples/claude-duo/claude-duo.crew.toml): Claude Code implementer and Codex reviewer for fast two-agent delivery.
+  - [Brainstorm Crew](https://github.com/yicheng47/runner/blob/main/examples/brainstorm-crew/brainstorm-crew.crew.toml): Antigravity, Claude Code, and Codex drafting independent plans and cross-validating into one converged spec.
+  - [Review Panel](https://github.com/yicheng47/runner/blob/main/examples/review-panel/review-panel.crew.toml): a review lead plus two independent reviewers on Claude Code and Codex auditing the same diff in parallel.
+  - [Pair coding](https://github.com/yicheng47/runner/blob/main/examples/pair-coding/pair-coding.crew.toml): minimal unpinned starter coder/reviewer loop.
+- **Social Media**
+  - [X Promotion Crew](https://github.com/yicheng47/runner/blob/main/examples/x-promotion/x-promotion.crew.toml): organizer, browser-only scout, and writer for finding relevant X discussions and drafting verified replies in your voice.
+- **Video**
+  - [Release Video Crew](https://github.com/yicheng47/runner/blob/main/examples/release-video/release-video.crew.toml): director, Remotion video editor, and contact-sheet visual QA reviewer for product release demos.
+- **Gaming (Fun)**
+  - [Tic-Tac-Toe](https://github.com/yicheng47/runner/blob/main/examples/tic-tac-toe/tic-tac-toe.crew.toml): two players sharing one role plus a neutral referee.
 
-Copy the role prompts into roles and the conventions into the crew. The example goals are starting points to replace with your task. The links above show the current examples on `main`; use the repository's tag selector for examples matching an older release.
+Download any `.crew.toml` file and drop it into **Crews → Import…**, or import it with `runner crew import <file>`. The example `goal.md` files are starting points to replace with your task. The links above show the current examples on `main`; use the repository's tag selector for examples matching an older release.
 
 See [Your first mission](../getting-started/first-mission.md) to launch and follow the team.

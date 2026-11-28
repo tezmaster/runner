@@ -1,4 +1,5 @@
 use super::*;
+use crate::surfaces::panes::{side_panel_available, side_panel_surface, start_surface_visible};
 
 impl NativeRoot {
     pub(crate) fn apply_pane_drop(
@@ -7,7 +8,7 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((target, side)) = self.pane_drop.take() else {
+        let Some((target, side)) = self.panes.take_drop_target() else {
             return;
         };
         cx.notify();
@@ -31,6 +32,9 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.route == AppRoute::Settings {
+            return;
+        }
         let remote = self.front_page_client(cx).is_remote();
         if !remote && self.route != AppRoute::Chat {
             return;
@@ -84,6 +88,9 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.route == AppRoute::Settings {
+            return;
+        }
         let remote = self.front_page_client(cx).is_remote();
         if !remote && self.route != AppRoute::Chat {
             return;
@@ -105,7 +112,7 @@ impl NativeRoot {
             }
             return;
         }
-        if self.maximized_panes.remove(&original.id).is_some() {
+        if self.panes.clear_maximized_tab(&original.id) {
             cx.notify();
         }
         let terminal_location = self.active_tab_is_terminal(cx).then(|| {
@@ -203,8 +210,31 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(self.route, AppRoute::Mission(_)) {
+            let mission = self.mission_workspace.clone();
+            mission.update(cx, |ws, cx| ws.toggle_maximize_rail_if_focused(window, cx));
+            return;
+        }
+        if self.route == AppRoute::ArchivedChat {
+            if self.side_panel.maximized || self.chat_panel_contains_focus(window, cx) {
+                self.toggle_chat_panel_maximized(window, cx);
+            }
+            return;
+        }
         if !self.front_page_is_chat() {
             return;
+        }
+        if self.remote_client.is_local()
+            && (self.side_panel.maximized || self.chat_panel_contains_focus(window, cx))
+        {
+            let surface = side_panel_surface(self.active_tab_is_terminal(cx));
+            if !start_surface_visible(self.tabs.active())
+                && self.chat_panel_is_open(cx)
+                && side_panel_available(self.settings(cx), surface)
+            {
+                self.toggle_chat_panel_maximized(window, cx);
+                return;
+            }
         }
         let Some(pane_id) = self
             .front_page_layout()
@@ -238,7 +268,7 @@ impl NativeRoot {
         let Some(layout) = self.front_page_layout().cloned() else {
             return;
         };
-        toggle_maximized(&mut self.maximized_panes, &layout, pane_id);
+        self.panes.toggle_maximized(&layout, pane_id);
         cx.notify();
     }
 
@@ -302,21 +332,18 @@ impl NativeRoot {
             .active_mut()
             .is_some_and(|layout| layout.set_split_sizes(split_id, [ratio, 100. - ratio]))
         {
-            self.split_sizes_dirty = true;
+            self.panes.mark_split_sizes_dirty();
             cx.notify();
         }
-        if self.resizing_split.as_deref() != Some(split_id) {
-            self.resizing_split = Some(split_id.to_owned());
+        if self.panes.begin_split_resize(split_id) {
             cx.notify();
         }
     }
 
     pub(crate) fn finish_chat_panel_resize(&mut self, cx: &mut Context<Self>) {
-        if !self.chat_panel_resizing {
-            return;
+        if self.side_panel.finish_resize() {
+            cx.notify();
         }
-        self.chat_panel_resizing = false;
-        cx.notify();
     }
 
     pub(crate) fn finish_split_resize(&mut self, cx: &mut Context<Self>) {
@@ -327,13 +354,12 @@ impl NativeRoot {
             return;
         }
 
-        if self.resizing_split.take().is_some() {
+        if self.panes.take_resizing_split() {
             cx.notify();
         }
-        if !self.split_sizes_dirty {
+        if !self.panes.take_split_sizes_dirty() {
             return;
         }
-        self.split_sizes_dirty = false;
         if let Err(error) = self.persist_active_tab(cx) {
             self.chat_error = Some(error.to_string().into());
         }

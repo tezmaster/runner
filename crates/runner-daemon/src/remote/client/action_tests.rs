@@ -644,6 +644,7 @@ async fn a_followed_feed_keeps_the_shared_route_alive_without_an_overview_follow
             title: "Feed".into(),
             goal_override: None,
             cwd: Some(host.path()),
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -854,6 +855,7 @@ fn feed_mission(host: &Host) -> (String, runner_core::event_log::EventLog) {
             title: "Feed fixture".into(),
             goal_override: None,
             cwd: Some(host.path()),
+            worktree: None,
             started_by_session_id: None,
             no_report: false,
         },
@@ -1618,6 +1620,7 @@ async fn usage_is_forwarded_with_the_negotiated_features() {
 async fn remote_launch_refusal_keeps_the_typed_runtime_version_gate() {
     use std::os::unix::fs::PermissionsExt;
     let host = Host::new().await;
+    crate::test_support::isolate_runtime_path(&host.core, None);
     let executable = host._root.path().join("codex-fixture");
     std::fs::write(&executable, "#!/bin/sh\necho 'codex-cli 0.147.0'\n").unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -1644,7 +1647,7 @@ async fn remote_launch_refusal_keeps_the_typed_runtime_version_gate() {
         .expect("remote refusal lost its typed recovery details");
     assert_eq!(gate.runtime, runner_core::protocol::Runtime::Codex);
     assert_eq!(gate.installed_version, "0.147.0");
-    assert_eq!(gate.min_version, "0.149.0");
+    assert_eq!(gate.min_version, "0.164.0");
     assert!(error.message.contains("Settings → Agents"));
 
     let mission = {
@@ -1658,6 +1661,7 @@ async fn remote_launch_refusal_keeps_the_typed_runtime_version_gate() {
                 title: "Old Codex mission".into(),
                 goal_override: None,
                 cwd: Some(host.path()),
+                worktree: None,
                 started_by_session_id: None,
                 no_report: false,
             },
@@ -1701,7 +1705,7 @@ async fn remote_launch_refusal_keeps_the_typed_runtime_version_gate() {
         .request("2".into(), request)
         .await
         .unwrap_err();
-    assert_eq!(error.version_gate.unwrap().min_version, "0.149.0");
+    assert_eq!(error.version_gate.unwrap().min_version, "0.164.0");
 }
 
 #[tokio::test]
@@ -1873,4 +1877,322 @@ async fn remote_mission_link_and_unlink_apply_host_rules_and_update_the_overview
     let stored = crate::ops::mission::get(&host.core.db.get().unwrap(), &mission).unwrap();
     assert!(stored.archived_at.is_none());
     assert_eq!(stored.linked_chat, None);
+}
+
+#[tokio::test]
+async fn claim_control_uses_if_free_and_never_steals_when_host_or_other_browser_wins_the_race() {
+    let host = Host::new().await;
+    let session = host.start().await;
+    host.wait_live(&session).await;
+    let mut attachment = host
+        .fixture
+        .client
+        .attach(RemoteTerminal {
+            computer: "2".into(),
+            session: session.clone(),
+            cols: 80,
+            rows: 24,
+            take_control: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(attachment.snapshot.controller, TerminalController::Desktop);
+
+    for winner in ["desktop", "browser", "free"] {
+        host.core
+            .sessions
+            .browser_resize(
+                &session,
+                77,
+                "Transient",
+                90,
+                25,
+                true,
+                false,
+                &host.core.db,
+            )
+            .unwrap();
+        host.core.sessions.release_browser(&session, 77);
+        loop {
+            let (next, frame) = receive_terminal(attachment).await;
+            attachment = next;
+            if matches!(
+                frame,
+                TerminalFrame::Resized {
+                    controller: TerminalController::None,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+
+        let writer = host.fixture.relay.writer.clone();
+        writer.blocked.store(true, Ordering::Release);
+        let client = host.fixture.client.clone();
+        let target = session.clone();
+        let claiming =
+            tokio::spawn(async move { client.claim_control("2".into(), target, 132, 43).await });
+        writer.entered.notified().await;
+
+        match winner {
+            "desktop" => {
+                host.core
+                    .sessions
+                    .take_back_terminal(&session, 100, 30, &host.core.db)
+                    .unwrap();
+            }
+            "browser" => {
+                host.core
+                    .sessions
+                    .browser_resize(
+                        &session,
+                        99,
+                        "Other laptop",
+                        104,
+                        32,
+                        true,
+                        false,
+                        &host.core.db,
+                    )
+                    .unwrap();
+            }
+            "free" => {}
+            _ => unreachable!(),
+        }
+
+        writer.blocked.store(false, Ordering::Release);
+        writer.waker.wake();
+        claiming.await.unwrap().unwrap();
+
+        loop {
+            let (next, frame) = receive_terminal(attachment).await;
+            attachment = next;
+            if matches!(frame, TerminalFrame::Resync) {
+                break;
+            }
+        }
+        let refreshed = host
+            .fixture
+            .client
+            .attach(RemoteTerminal {
+                computer: "2".into(),
+                session: session.clone(),
+                cols: 132,
+                rows: 43,
+                take_control: false,
+            })
+            .await
+            .unwrap();
+        drop(attachment);
+        attachment = refreshed;
+
+        let host_size = host.core.sessions.terminal_model(&session).unwrap().size();
+        let host_controller = host.core.sessions.browser_controller(&session, 1);
+        match winner {
+            "desktop" => {
+                assert_eq!(host_size, (100, 30));
+                assert_eq!(host_controller, c::Controller::Desktop);
+                assert_eq!(
+                    (attachment.snapshot.cols, attachment.snapshot.rows),
+                    (100, 30)
+                );
+                assert_eq!(
+                    attachment.snapshot.controller,
+                    TerminalController::Browser {
+                        channel: 0,
+                        name: "Host desktop".into(),
+                    }
+                );
+            }
+            "browser" => {
+                assert_eq!(host_size, (104, 32));
+                assert_eq!(
+                    host_controller,
+                    c::Controller::Browser {
+                        name: "Other laptop".into(),
+                    }
+                );
+                assert_eq!(
+                    (attachment.snapshot.cols, attachment.snapshot.rows),
+                    (104, 32)
+                );
+                assert_eq!(
+                    attachment.snapshot.controller,
+                    TerminalController::Browser {
+                        channel: 0,
+                        name: "Other laptop".into(),
+                    }
+                );
+            }
+            "free" => {
+                assert_eq!(host_size, (132, 43));
+                assert_eq!(host_controller, c::Controller::You);
+                assert_eq!(
+                    (attachment.snapshot.cols, attachment.snapshot.rows),
+                    (132, 43)
+                );
+                assert_eq!(attachment.snapshot.controller, TerminalController::Desktop);
+            }
+            _ => unreachable!(),
+        }
+    }
+    crate::ops::session::session_stop(&host.core, &session).unwrap();
+}
+
+#[tokio::test]
+async fn remote_mission_role_add_remove_and_rejections_preserve_allowlisted_messages() {
+    for rejection in crate::error::RoleRejection::ALL {
+        let expected = rejection.companion_message();
+        assert_eq!(
+            super::route::request_error(&c::ErrorMessage {
+                id: Some(1),
+                code: c::ErrorCode::Failed,
+                message: expected.into(),
+                versions: None,
+                version_gate: None,
+            }),
+            expected
+        );
+    }
+    assert_eq!(
+        super::route::request_error(&c::ErrorMessage {
+            id: Some(1),
+            code: c::ErrorCode::Failed,
+            message: "arbitrary /host/path error".into(),
+            versions: None,
+            version_gate: None,
+        }),
+        "The remote computer refused the request."
+    );
+
+    let host = Host::new().await;
+    let mission = host
+        .ok(json!({
+            "type":"startMission",
+            "crew":"crew",
+            "title":"Remote roles mission",
+            "cwd":host.path(),
+            "cols":80,
+            "rows":24
+        }))
+        .await["mission"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.core.sessions.has_pending_mission_spawns(&mission)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Add a worker remotely with an explicit handle.
+    let added = host
+        .ok(json!({
+            "type":"addMissionRole",
+            "mission":mission,
+            "role":"role",
+            "handle":"rmr-dup",
+            "cols":100,
+            "rows":30
+        }))
+        .await;
+    assert_eq!(added["mission"], mission);
+    assert_eq!(added["handle"], "rmr-dup");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while host.core.sessions.has_pending_mission_spawns(&mission)
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Duplicate handle reaches the viewer with the exact mapped host message (not the generic fallback).
+    let dup_error = host
+        .request(json!({
+            "type":"addMissionRole",
+            "mission":mission,
+            "role":"role",
+            "handle":"rmr-dup",
+            "cols":100,
+            "rows":30
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(dup_error, "That handle is already in use in this mission.");
+
+    // Removing a missing handle returns the exact NotInMission message.
+    let missing_error = host
+        .request(json!({
+            "type":"removeMissionRole",
+            "mission":mission,
+            "handle":"no-such-role"
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(missing_error, "That role is not in this mission.");
+
+    // Removing @rmr-dup succeeds, populates Overview.removedHandles, and guards re-add / re-remove.
+    let removed = host
+        .ok(json!({
+            "type":"removeMissionRole",
+            "mission":mission,
+            "handle":"rmr-dup"
+        }))
+        .await;
+    assert_eq!(removed["handle"], "rmr-dup");
+    let overview = host.fixture.client.overview("2".into()).await.unwrap();
+    assert_eq!(overview.missions[0].removed_handles, vec!["rmr-dup"]);
+
+    let reuse_error = host
+        .request(json!({
+            "type":"addMissionRole",
+            "mission":mission,
+            "role":"role",
+            "handle":"rmr-dup",
+            "cols":100,
+            "rows":30
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        reuse_error,
+        "That handle was already removed from this mission; choose another handle."
+    );
+
+    let already_removed_error = host
+        .request(json!({
+            "type":"removeMissionRole",
+            "mission":mission,
+            "handle":"rmr-dup"
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        already_removed_error,
+        "That role was already removed from this mission."
+    );
+
+    // Archiving/stopping the mission surfaces NotRunning verbatim on add.
+    host.core
+        .db
+        .get()
+        .unwrap()
+        .execute(
+            "UPDATE missions SET status='completed' WHERE id=?1",
+            rusqlite::params![&mission],
+        )
+        .unwrap();
+    let stopped_error = host
+        .request(json!({
+            "type":"addMissionRole",
+            "mission":mission,
+            "role":"role",
+            "handle":"after-stop",
+            "cols":100,
+            "rows":30
+        }))
+        .await
+        .unwrap_err();
+    assert_eq!(stopped_error, "The mission is not running.");
 }

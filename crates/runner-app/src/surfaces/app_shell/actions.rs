@@ -35,7 +35,9 @@ impl NativeRoot {
         let zoom = self.settings(cx).app_zoom;
         if self.front_page_sidebar_collapsed() && cfg!(target_os = "macos") {
             // The card's scaled inset and unscaled edge already consume part of the window anchor.
-            platform_ui::navigation_left(window, zoom) - 8. * zoom - 1.
+            platform_ui::navigation_left(window, zoom)
+                - runner_app::ui::work_card::ISLAND_MARGIN * zoom
+                - 1.
         } else {
             16. * zoom
         }
@@ -89,7 +91,7 @@ impl NativeRoot {
         persist: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.remote_client.is_active() {
+        if self.route != AppRoute::Settings && self.remote_client.is_active() {
             self.remote_client.set_sidebar_collapsed(collapsed, cx);
             return;
         }
@@ -97,7 +99,7 @@ impl NativeRoot {
         let changed = self.sidebar_collapsed != collapsed;
         self.sidebar_collapsed = collapsed;
         if collapsed {
-            self.usage_open = false;
+            self.usage.close();
             self.update_popover.close_without_focus();
         }
         self.mission_workspace
@@ -154,11 +156,48 @@ impl NativeRoot {
     }
 
     pub(crate) fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let return_drawer_shell = self.settings_return_remote_drawer_shell.take();
         self.dismiss_remote_dialog();
         if self.shortcut_recording_active() {
             self.finish_shortcut_recording(window, cx);
         }
         self.save_settings(cx);
+        if self.remote_client.is_active() {
+            self.route = match self.settings_return_route.clone() {
+                AppRoute::Settings => AppRoute::Chat,
+                route => route,
+            };
+            if self.launcher_is_empty_state() {
+                let target = self.front_page_client(cx).target;
+                self.launchers.reset_page(&target, cx);
+            }
+            if let Some(workspace) = self.remote_client.remote_mission_workspace() {
+                self.root_focus.focus(window, cx);
+                let drawer_shell = return_drawer_shell.filter(|shell_id| {
+                    !self.remote_client.remote_terminal_failed(shell_id)
+                        && workspace
+                            .read(cx)
+                            .remote_drawer_shell_available(shell_id, cx)
+                });
+                workspace.update(cx, |workspace, cx| {
+                    if let Some(shell_id) = drawer_shell {
+                        workspace.focus_mission_drawer_terminal(&shell_id, window, cx);
+                    } else {
+                        workspace.focus_active_mission_terminal(window, cx);
+                    }
+                });
+            } else if self.launcher_page_visible() {
+                if !self.focus_visible_launcher(window, cx) {
+                    self.root_focus.focus(window, cx);
+                }
+            } else if self.front_page_is_chat() {
+                self.focus_active_terminal(window, cx);
+            } else {
+                self.root_focus.focus(window, cx);
+            }
+            self.sync_window_activation(window, cx);
+            return;
+        }
         match self.settings_return_route.clone() {
             AppRoute::Chat | AppRoute::Settings => {
                 self.set_route(AppRoute::Chat, cx);
@@ -215,7 +254,8 @@ impl NativeRoot {
         };
         self.land_on_recent_tab(cx);
         if self.remote_client.is_local() && self.tabs.active().is_none() {
-            self.reset_launcher_page(cx);
+            let target = self.front_page_client(cx).target;
+            self.launchers.reset_page(&target, cx);
         }
         self.set_route(route, cx);
         self.sync_active_project_from_active_tab(cx);
@@ -227,14 +267,13 @@ impl NativeRoot {
     }
 
     pub(crate) fn toggle_window_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.route == AppRoute::Settings && self.remote_client.is_local() {
+        if self.route == AppRoute::Settings {
             return;
         }
         let collapsed = !self.front_page_sidebar_collapsed();
         self.set_sidebar_collapsed(collapsed, true, cx);
-        self.sidebar_preview_peeking = false;
+        self.sidebar_preview.on_sidebar_toggled(collapsed);
         if !collapsed {
-            self.sidebar_preview_open = false;
             match self.remote_client.remote_mission_workspace() {
                 Some(workspace) => {
                     workspace.update(cx, |workspace, cx| {
@@ -261,15 +300,12 @@ impl NativeRoot {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.route == AppRoute::Settings && self.remote_client.is_local() {
+        if self.route == AppRoute::Settings {
             return;
         }
         let collapsed = !self.front_page_sidebar_collapsed();
         self.set_sidebar_collapsed(collapsed, true, cx);
-        if !collapsed {
-            self.sidebar_preview_open = false;
-        }
-        self.sidebar_preview_peeking = false;
+        self.sidebar_preview.on_sidebar_toggled(collapsed);
         cx.notify();
     }
 
@@ -279,13 +315,12 @@ impl NativeRoot {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.route == AppRoute::Settings && self.remote_client.is_local() {
+        if self.route == AppRoute::Settings {
             return;
         }
         self.toggle_sidebar_view(cx);
         self.set_sidebar_collapsed(false, true, cx);
-        self.sidebar_preview_open = false;
-        self.sidebar_preview_peeking = false;
+        self.sidebar_preview.dismiss();
         cx.notify();
     }
 
@@ -304,6 +339,9 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.route == AppRoute::Settings {
+            return;
+        }
         self.sync_sidebar_shortcut_rows(cx);
         self.front_page_sidebar().update(cx, |sidebar, sidebar_cx| {
             sidebar.select_shortcut_row(index, window, sidebar_cx)
@@ -392,7 +430,7 @@ impl NativeRoot {
     }
 
     pub(super) fn show_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.route == AppRoute::Settings && self.remote_client.is_local() {
+        if self.route == AppRoute::Settings {
             return;
         }
         self.remote_client
@@ -420,6 +458,40 @@ impl NativeRoot {
             AppRoute::Chat => self.search_files_in_chat(window, cx),
             AppRoute::Mission(_) => self.mission_workspace.update(cx, |workspace, cx| {
                 workspace.search_files(window, cx);
+            }),
+            _ => cx.propagate(),
+        }
+    }
+
+    pub(super) fn toggle_session_info(
+        &mut self,
+        _: &crate::ToggleSessionInfo,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.route == AppRoute::Settings {
+            cx.propagate();
+            return;
+        }
+        if let Some(workspace) = self.remote_client.remote_mission_workspace() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.toggle_mission_info_popover(window, cx);
+            });
+            return;
+        }
+        if self.remote_client.is_active() && self.route != AppRoute::ArchivedChat {
+            if self.front_page_is_chat() {
+                self.toggle_focused_pane_info_popover(window, cx);
+            } else {
+                cx.propagate();
+            }
+            return;
+        }
+        match self.route {
+            AppRoute::Chat => self.toggle_focused_pane_info_popover(window, cx),
+            AppRoute::ArchivedChat => self.toggle_archived_chat_info_popover(window, cx),
+            AppRoute::Mission(_) => self.mission_workspace.update(cx, |workspace, cx| {
+                workspace.toggle_mission_info_popover(window, cx);
             }),
             _ => cx.propagate(),
         }

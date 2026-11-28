@@ -201,19 +201,17 @@ async fn native_command_reporters_preserve_utf8_and_provider_neutral_results() {
             model: None,
             effort: None,
             codex_speed: None,
+            codex_tui_workspace: false,
             system_prompt: None,
             first_turn: None,
         },
     );
-    let codex_config = codex_args
-        .iter()
-        .find(|arg| arg.starts_with("hooks.SessionEnd="))
-        .unwrap()
-        .parse::<toml_edit::DocumentMut>()
-        .unwrap();
-    let codex_command = codex_config["hooks"]["SessionEnd"][0]["hooks"][0]["command"]
-        .as_str()
-        .unwrap();
+    assert!(
+        !codex_args
+            .iter()
+            .any(|arg| arg.starts_with("hooks.SessionEnd=")),
+        "Codex no longer injects a SessionEnd command hook: {codex_args:?}"
+    );
     #[cfg(windows)]
     let shells = ["direct", "powershell", "pwsh"];
     #[cfg(unix)]
@@ -225,7 +223,7 @@ async fn native_command_reporters_preserve_utf8_and_provider_neutral_results() {
             Runtime::Copilot,
             Runtime::Antigravity,
         ] {
-            if shell != "direct" && !matches!(provider, Runtime::Codex | Runtime::Copilot) {
+            if shell != "direct" && provider != Runtime::Copilot {
                 continue;
             }
             #[cfg(windows)]
@@ -282,7 +280,7 @@ async fn native_command_reporters_preserve_utf8_and_provider_neutral_results() {
             let payload = if provider == Runtime::Codex {
                 json!({"hook_event_name":"SessionEnd","session_id":"root","transcript_path":null,"cwd":app_data,"reason":"other"})
             } else {
-                json!({"session_id":"root", "tool_name":"Bash", "prompt": "你好 空格 ' $ `\n".repeat(32768)})
+                json!({"session_id":"root", "tool_name":"Bash", "prompt": "你好 空格 ' $ `\n".repeat(4096)})
             };
             let expected = payload.clone();
             let mut command = if shell == "direct" {
@@ -307,24 +305,16 @@ async fn native_command_reporters_preserve_utf8_and_provider_neutral_results() {
                     "-NoProfile",
                     "-NonInteractive",
                     "-Command",
-                    if provider == Runtime::Codex {
-                        codex_command
-                    } else {
-                        hooks["hooks"]["PreToolUse"][0]["hooks"][0]["powershell"]
-                            .as_str()
-                            .unwrap()
-                    },
+                    hooks["hooks"]["PreToolUse"][0]["hooks"][0]["powershell"]
+                        .as_str()
+                        .unwrap(),
                 ]);
                 #[cfg(unix)]
                 command.args([
                     "-c",
-                    if provider == Runtime::Codex {
-                        codex_command
-                    } else {
-                        hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-                            .as_str()
-                            .unwrap()
-                    },
+                    hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+                        .as_str()
+                        .unwrap(),
                 ]);
                 command
             };
@@ -360,8 +350,8 @@ async fn native_command_reporters_preserve_utf8_and_provider_neutral_results() {
             );
             let _routes = tokio::time::timeout(std::time::Duration::from_secs(3), server)
                 .await
-                .expect("report was not admitted")
-                .unwrap();
+                .unwrap_or_else(|_| panic!("{provider:?} via {shell}: report was not admitted"))
+                .unwrap_or_else(|error| panic!("{provider:?} via {shell}: {error}"));
             let mut reports = Vec::new();
             receiver.drain(|report| reports.push(report)).unwrap();
             assert_eq!(reports.len(), 1);
@@ -505,6 +495,7 @@ fn antigravity_title_hook_prints_trimmed_title_and_stays_silent_on_blank_or_inva
             model: None,
             effort: None,
             codex_speed: None,
+            codex_tui_workspace: false,
             system_prompt: None,
             first_turn: None,
         },

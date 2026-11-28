@@ -210,7 +210,7 @@ impl NativeRoot {
                                 };
                                 root.open_mission(mission_id, window, cx);
                             } else {
-                                crate::file_links::open_file_link(
+                                crate::file_links::open_file_in_editor(
                                     FileLinkTarget { path: PathBuf::from(path.clone()), line: None, column: None },
                                     cx,
                                 );
@@ -481,6 +481,7 @@ mod tests {
                     title: "CR-1 review".into(),
                     goal_override: None,
                     cwd: Some(temp.path().display().to_string()),
+                    worktree: None,
                     started_by_session_id: None,
                     no_report: false,
                 },

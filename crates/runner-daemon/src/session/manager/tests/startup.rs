@@ -15,6 +15,7 @@ struct StartupFixture {
     _dir: tempfile::TempDir,
     dispatcher: Mutex<crate::router::dispatch::Dispatcher>,
     now: Mutex<Instant>,
+    program_seq: std::sync::atomic::AtomicU64,
 }
 
 impl StartupFixture {
@@ -48,6 +49,7 @@ impl StartupFixture {
             _dir: dir,
             dispatcher: Mutex::new(crate::router::dispatch::Dispatcher::new(Instant::now())),
             now: Mutex::new(Instant::now()),
+            program_seq: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -88,6 +90,7 @@ impl StartupFixture {
     }
 
     fn launch(&self, runtime: &str, pending_turn: bool, now: Instant) -> OutputStream {
+        self.program_seq.store(0, Ordering::Relaxed);
         let (runtime_session, output) = self
             .fake
             .spawn(SpawnSpec {
@@ -111,6 +114,7 @@ impl StartupFixture {
                 runtime_session,
                 rollout_capture: None,
                 forwarder: None,
+                input: Default::default(),
                 stop: output.stop_flag(),
             },
             Some(ForwarderEmitCtx {
@@ -135,6 +139,49 @@ impl StartupFixture {
             },
             &Capture::default(),
         );
+    }
+
+    fn program_status(
+        &self,
+        app: &str,
+        state: runner_terminal::program_status::State,
+        kind: Option<&str>,
+    ) {
+        let seq = self.program_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let report = runner_terminal::program_status::Report {
+            id: String::new(),
+            state,
+            app: Some(app.into()),
+            kind: kind.map(str::to_owned),
+            message: None,
+            progress: None,
+            title: None,
+        };
+        self.manager.publish_model_event(
+            "session",
+            SessionEvent::ProgramStatus {
+                seq,
+                subseq: 0,
+                update: Box::new(runner_terminal::program_status::Update {
+                    current: (state != runner_terminal::program_status::State::Clear)
+                        .then(|| report.clone()),
+                    root: (state != runner_terminal::program_status::State::Clear)
+                        .then(|| report.clone()),
+                    active_children: Vec::new(),
+                    trigger: Some(report),
+                }),
+                live: true,
+            },
+            &Capture::default(),
+        );
+    }
+
+    fn codex_status(&self, state: runner_terminal::program_status::State) {
+        self.program_status("codex", state, None);
+    }
+
+    fn claude_status(&self, state: runner_terminal::program_status::State) {
+        self.program_status("claude-code", state, None);
     }
 
     fn drive(&self) {
@@ -193,11 +240,14 @@ impl Drop for StartupFixture {
 
 #[test]
 fn router_holds_startup_deliveries_until_hook_turn_completion_and_resets_on_resume() {
+    use runner_terminal::program_status::State as P;
     for runtime in [
         Runtime::ClaudeCode,
         Runtime::Codex,
         Runtime::Copilot,
         Runtime::Pi,
+        Runtime::Grok,
+        Runtime::OpenCode,
     ] {
         let fixture = StartupFixture::new();
         fixture.queue("join broadcast before process launch");
@@ -205,7 +255,13 @@ fn router_holds_startup_deliveries_until_hook_turn_completion_and_resets_on_resu
         let now = Instant::now();
         let output = fixture.launch(runtime.key(), true, now);
         fixture.held();
-        fixture.event(runtime, AgentEvent::StartupReady);
+        let semantics = crate::runtimes::adapter(runtime).status_semantics();
+        let app = semantics.program_status_root_app;
+        if let Some(app) = app {
+            fixture.program_status(app, P::Idle, None);
+        } else {
+            fixture.event(runtime, AgentEvent::StartupReady);
+        }
         fixture.held();
         fixture.manager.startup_output(
             "session",
@@ -219,19 +275,40 @@ fn router_holds_startup_deliveries_until_hook_turn_completion_and_resets_on_resu
             now + Duration::from_secs(60),
         );
         fixture.held();
-        fixture.event(runtime, AgentEvent::TurnStarted);
+        if let Some(app) = app {
+            fixture.manager.publish_agent_event(
+                "session",
+                AgentEvent::ProgramTurnConfirmed {
+                    conversation_changed: false,
+                    prompt: None,
+                },
+                &Capture::default(),
+            );
+            fixture.program_status(app, P::Working, None);
+        } else {
+            fixture.event(runtime, AgentEvent::TurnStarted);
+        }
         fixture.manager.release_settled_startup(
             "session",
             &output.stop_flag(),
             now + Duration::from_secs(3600),
         );
         fixture.held();
-        fixture.event(
-            runtime,
-            AgentEvent::TurnEnded {
-                outcome: TurnOutcome::Completed,
-            },
-        );
+        if let Some(app) = app {
+            let end_state = if semantics.program_status_idle_completes {
+                P::Idle
+            } else {
+                P::Done
+            };
+            fixture.program_status(app, end_state, None);
+        } else {
+            fixture.event(
+                runtime,
+                AgentEvent::TurnEnded {
+                    outcome: TurnOutcome::Completed,
+                },
+            );
+        }
         fixture.submitted();
         assert!(fixture
             .fake
@@ -243,7 +320,11 @@ fn router_holds_startup_deliveries_until_hook_turn_completion_and_resets_on_resu
         fixture.queue("task before resume");
         let _resume = fixture.launch(runtime.key(), false, now);
         fixture.held();
-        fixture.event(runtime, AgentEvent::StartupReady);
+        if let Some(app) = app {
+            fixture.program_status(app, P::Idle, None);
+        } else {
+            fixture.event(runtime, AgentEvent::StartupReady);
+        }
         fixture.submitted();
     }
 }
@@ -263,7 +344,7 @@ fn router_output_fallback_requires_output_startup_grace_and_idle_including_bridg
         let now = Instant::now();
         let output = fixture.launch(runtime.key(), true, now);
         let launch = output.stop_flag();
-        if runtime == Runtime::Codex {
+        if matches!(runtime, Runtime::Codex | Runtime::Grok | Runtime::OpenCode) {
             fixture
                 .manager
                 .status_bridge_failed("session", &Capture::default());
@@ -325,23 +406,26 @@ fn codex_conversation_recovery_in_first_turn_falls_back_to_output_release() {
 
 #[test]
 fn codex_interrupted_first_turn_releases_the_startup_hold_once_the_abort_settles() {
+    use runner_terminal::program_status::State as P;
     let fixture = StartupFixture::new();
     fixture.queue("task after interrupt");
     let now = Instant::now();
     let _output = fixture.launch("codex", true, now);
-    fixture.event(Runtime::Codex, AgentEvent::TurnStarted);
-    fixture.event(
-        Runtime::Codex,
-        AgentEvent::TurnEnded {
-            outcome: crate::session::status::TurnOutcome::Interrupted,
+    fixture.manager.publish_agent_event(
+        "session",
+        AgentEvent::ProgramTurnConfirmed {
+            conversation_changed: false,
+            prompt: None,
         },
+        &Capture::default(),
     );
+    fixture.codex_status(P::Working);
     fixture.held();
     fixture.manager.publish_agent_event(
         "session",
-        AgentEvent::Transcript {
-            runtime: Runtime::Codex,
-            events: vec![AgentEvent::AbortSettled],
+        AgentEvent::ProgramTurnOutcome {
+            outcome: crate::session::status::TurnOutcome::Interrupted,
+            policy: crate::session::state::agent::ProgramOutcomePolicy::Immediate,
         },
         &Capture::default(),
     );
@@ -350,19 +434,26 @@ fn codex_interrupted_first_turn_releases_the_startup_hold_once_the_abort_settles
 
 #[test]
 fn codex_failed_first_turn_releases_the_startup_hold() {
+    use runner_terminal::program_status::State as P;
     let fixture = StartupFixture::new();
     fixture.queue("task after failure");
     let now = Instant::now();
     let _output = fixture.launch("codex", true, now);
-    fixture.event(Runtime::Codex, AgentEvent::TurnStarted);
+    fixture.manager.publish_agent_event(
+        "session",
+        AgentEvent::ProgramTurnConfirmed {
+            conversation_changed: false,
+            prompt: None,
+        },
+        &Capture::default(),
+    );
+    fixture.codex_status(P::Working);
     fixture.held();
     fixture.manager.publish_agent_event(
         "session",
-        AgentEvent::Transcript {
-            runtime: Runtime::Codex,
-            events: vec![AgentEvent::TurnEnded {
-                outcome: crate::session::status::TurnOutcome::Failed,
-            }],
+        AgentEvent::ProgramTurnOutcome {
+            outcome: crate::session::status::TurnOutcome::Failed,
+            policy: crate::session::state::agent::ProgramOutcomePolicy::Immediate,
         },
         &Capture::default(),
     );
@@ -384,12 +475,13 @@ fn startup_exit_preserves_the_backlog_and_delivers_after_resume() {
         .to_string()
         .contains("dropped")));
     let _resume = fixture.launch("codex", false, now);
-    fixture.event(Runtime::Codex, AgentEvent::StartupReady);
+    fixture.codex_status(runner_terminal::program_status::State::Idle);
     fixture.submitted();
 }
 
 #[test]
 fn completed_startup_keeps_a_human_draft_held_until_input_clears() {
+    use runner_terminal::program_status::State as P;
     let fixture = StartupFixture::new();
     fixture.queue("task");
     let now = Instant::now();
@@ -404,13 +496,8 @@ fn completed_startup_keeps_a_human_draft_held_until_input_clears() {
             composer_visible: true,
         },
     );
-    fixture.event(Runtime::Codex, AgentEvent::TurnStarted);
-    fixture.event(
-        Runtime::Codex,
-        AgentEvent::TurnEnded {
-            outcome: TurnOutcome::Completed,
-        },
-    );
+    fixture.codex_status(P::Working);
+    fixture.codex_status(P::Done);
     assert_eq!(
         fixture.manager.reserve_delivery("session").unwrap(),
         DeliveryReservation::Drafting {
@@ -447,7 +534,7 @@ fn readiness_is_owned_by_the_session_manager_before_and_after_attachment() {
     assert_eq!(fixture.manager.delivery_readiness("session"), R::Pending);
     let _output = fixture.launch("codex", false, Instant::now());
     assert_eq!(fixture.manager.delivery_readiness("session"), R::Starting);
-    fixture.event(Runtime::Codex, AgentEvent::StartupReady);
+    fixture.codex_status(runner_terminal::program_status::State::Idle);
     assert!(matches!(
         fixture.manager.delivery_readiness("session"),
         R::Ready { .. }
@@ -505,69 +592,80 @@ fn a_synthetic_busy_publication_cannot_confirm_an_attempt() {
 
 #[test]
 fn only_a_turn_reporting_the_typed_line_as_its_prompt_marks_it_delivered() {
-    let fixture = StartupFixture::new();
-    let _output = fixture.launch("claude-code", false, Instant::now());
-    fixture.event(Runtime::ClaudeCode, AgentEvent::StartupReady);
-    let prompted = || {
-        fixture
-            .manager
-            .delivery_snapshot("session")
-            .unwrap()
-            .prompted
-    };
-    let turn = |prompt: &str| {
+    use runner_terminal::program_status::State as P;
+    for (runtime, app) in [(Runtime::ClaudeCode, "claude-code"), (Runtime::Pi, "pi")] {
+        let fixture = StartupFixture::new();
+        let _output = fixture.launch(runtime.key(), false, Instant::now());
+        fixture.program_status(app, P::Idle, None);
+        let prompted = || {
+            fixture
+                .manager
+                .delivery_snapshot("session")
+                .unwrap()
+                .prompted
+        };
+        let turn = |prompt: Option<&str>| {
+            fixture.manager.publish_agent_event(
+                "session",
+                AgentEvent::ProgramTurnConfirmed {
+                    conversation_changed: false,
+                    prompt: prompt.map(str::to_owned),
+                },
+                &Capture::default(),
+            );
+            fixture.program_status(app, P::Working, None);
+        };
+        let end = || {
+            fixture.program_status(app, P::Done, None);
+        };
+        let typed = |line: &[u8]| {
+            let DeliveryReservation::Ready(token) =
+                fixture.manager.reserve_delivery("session").unwrap()
+            else {
+                panic!("the session is not ready");
+            };
+            assert!(fixture
+                .manager
+                .inject_reserved("session", token, line)
+                .unwrap());
+            fixture.manager.finish_delivery("session", token);
+        };
+
+        typed(b"[runner] line");
+        assert!(!prompted(), "{runtime:?}");
+        turn(Some("a scheduled wakeup"));
+        assert!(!prompted(), "{runtime:?}: another prompt");
+        end();
+        turn(None);
+        assert!(!prompted(), "{runtime:?}: a turn with no reported prompt");
+        end();
+        turn(Some("[runner] line\n"));
+        assert!(prompted(), "{runtime:?}");
+        end();
+        typed(b"[runner] next");
+        assert!(!prompted(), "{runtime:?}: the next line starts unproven");
+        // Working arriving before UserPromptSubmit/input still sets prompted once the hook lands.
+        fixture.program_status(app, P::Working, None);
+        assert!(!prompted(), "{runtime:?}");
         fixture.manager.publish_agent_event(
             "session",
-            AgentEvent::Batch {
-                runtime: Runtime::ClaudeCode,
-                events: vec![
-                    AgentEvent::PromptSubmitted {
-                        prompt: prompt.into(),
-                    },
-                    AgentEvent::TurnStarted,
-                ],
+            AgentEvent::ProgramTurnConfirmed {
+                conversation_changed: false,
+                prompt: Some("[runner] next".into()),
             },
             &Capture::default(),
         );
-    };
-    let end = || {
-        fixture.event(
-            Runtime::ClaudeCode,
-            AgentEvent::TurnEnded {
-                outcome: crate::session::status::TurnOutcome::Completed,
-            },
+        assert!(
+            prompted(),
+            "{runtime:?}: hook after Working must still prove the typed prompt"
         );
-    };
-    let typed = |line: &[u8]| {
-        let DeliveryReservation::Ready(token) =
-            fixture.manager.reserve_delivery("session").unwrap()
-        else {
-            panic!("the session is not ready");
-        };
-        assert!(fixture
-            .manager
-            .inject_reserved("session", token, line)
-            .unwrap());
-        fixture.manager.finish_delivery("session", token);
-    };
-
-    typed(b"[runner] line");
-    assert!(!prompted());
-    turn("a scheduled wakeup");
-    assert!(!prompted(), "another prompt");
-    end();
-    fixture.event(Runtime::ClaudeCode, AgentEvent::TurnStarted);
-    assert!(!prompted(), "a turn with no reported prompt");
-    end();
-    turn("[runner] line\n");
-    assert!(prompted());
-    end();
-    typed(b"[runner] next");
-    assert!(!prompted(), "the next line starts unproven");
+        end();
+    }
 }
 
 #[test]
 fn approval_response_and_release_are_readiness_events_not_composer_clear_evidence() {
+    use runner_terminal::program_status::State as P;
     #[derive(Default)]
     struct Events(Mutex<Vec<crate::router::SessionDeliveryEvent>>);
     impl crate::router::SessionDeliveryListener for Events {
@@ -577,30 +675,18 @@ fn approval_response_and_release_are_readiness_events_not_composer_clear_evidenc
     }
     let fixture = StartupFixture::new();
     let _output = fixture.launch("claude-code", false, Instant::now());
-    fixture.event(Runtime::ClaudeCode, AgentEvent::StartupReady);
+    fixture.claude_status(P::Idle);
     let events = Arc::new(Events::default());
     let listener: Arc<dyn crate::router::SessionDeliveryListener> = events.clone();
     fixture
         .manager
         .register_delivery_listener("session", Arc::downgrade(&listener));
-    fixture.event(
-        Runtime::ClaudeCode,
-        AgentEvent::InteractionOpened {
-            reason: crate::session::status::WaitReason::Approval,
-            owners: vec!["approval".into()],
-        },
-    );
+    fixture.program_status("claude-code", P::Blocked, Some("permission"));
     fixture
         .manager
         .inject_direct_stdin("session", b"\r", &Capture::default())
         .unwrap();
-    fixture.event(
-        Runtime::ClaudeCode,
-        AgentEvent::InteractionClosed {
-            owner: "approval".into(),
-            reason: None,
-        },
-    );
+    fixture.claude_status(P::Working);
     for bytes in [b"\r".as_slice(), b"\x03".as_slice()] {
         fixture
             .manager
@@ -636,7 +722,7 @@ fn resized_unsubmitted_input_waits_for_composer_output_after_a_successful_local_
 
     let fixture = StartupFixture::new();
     let _output = fixture.launch("claude-code", false, Instant::now());
-    fixture.event(Runtime::ClaudeCode, AgentEvent::StartupReady);
+    fixture.claude_status(runner_terminal::program_status::State::Idle);
     let pool = db::open_pool(&fixture._dir.path().join("terminal.db")).unwrap();
     let events: Arc<dyn SessionEvents> = Arc::new(Capture::default());
     let terminal = fixture
@@ -699,12 +785,7 @@ fn resized_unsubmitted_input_waits_for_composer_output_after_a_successful_local_
         .iter()
         .any(|row| row.contains("[inbox]")));
     emit(b"\x1b[2J\x1b[H> ");
-    fixture.event(
-        Runtime::ClaudeCode,
-        AgentEvent::TurnEnded {
-            outcome: TurnOutcome::Completed,
-        },
-    );
+    fixture.claude_status(runner_terminal::program_status::State::Done);
     crate::session::clock::at(now, 0, || fixture.drive());
     advance(Duration::from_millis(500));
     let inputs = fixture.fake.inputs.lock().unwrap();
@@ -727,6 +808,39 @@ fn resized_unsubmitted_input_waits_for_composer_output_after_a_successful_local_
 }
 
 #[test]
+fn a_routed_notice_whose_write_is_overdue_is_reported_and_typed_once() {
+    let fixture = StartupFixture::new();
+    fixture
+        .manager
+        .set_input_deadline(Duration::from_millis(200));
+    let events = crate::events::EventChannel::new();
+    let mut seen = events.subscribe();
+    fixture.manager.set_runtime_events(events);
+    let _output = fixture.launch("codex", false, Instant::now());
+    fixture.codex_status(runner_terminal::program_status::State::Idle);
+
+    // The router types the notice into a session that stopped reading; its write runs past the
+    // deadline, the router hears it as typed, and the person hears the session is not reading.
+    let (started, release) = fixture.fake.block_next_write();
+    fixture.queue("first");
+    started.try_recv().expect("the router typed the notice");
+    assert!(reported_overdue(&mut seen, "session"));
+
+    // Once the agent reads again the notice lands, the router's Enter follows, and nothing types
+    // the notice a second time.
+    release.send(()).unwrap();
+    fixture.manager.wait_for_idle_input("session");
+    fixture.submitted();
+    let notices = fixture
+        .fake
+        .bytes_writes()
+        .into_iter()
+        .filter(|(_, bytes)| String::from_utf8_lossy(bytes).contains("new message"))
+        .count();
+    assert_eq!(notices, 1);
+}
+
+#[test]
 fn an_ignored_delivery_enter_is_resubmitted_at_turn_end_instead_of_holding_as_a_draft() {
     use crate::router::{DeliveryReadiness, SessionDeliveryEvent, SessionDeliveryListener};
 
@@ -734,7 +848,7 @@ fn an_ignored_delivery_enter_is_resubmitted_at_turn_end_instead_of_holding_as_a_
     for echo_before_enter in [true, false] {
         let fixture = StartupFixture::new();
         let _output = fixture.launch("codex", false, Instant::now());
-        fixture.event(Runtime::Codex, AgentEvent::StartupReady);
+        fixture.codex_status(runner_terminal::program_status::State::Idle);
         let pool = db::open_pool(&fixture._dir.path().join("terminal.db")).unwrap();
         let events: Arc<dyn SessionEvents> = Arc::new(Capture::default());
         let terminal = fixture
@@ -807,7 +921,9 @@ fn an_ignored_delivery_enter_is_resubmitted_at_turn_end_instead_of_holding_as_a_
         advance(crate::router::dispatch::CONFIRM_WINDOW);
         assert!(matches!(
             readiness(Duration::ZERO),
-            DeliveryReadiness::Ready { .. } | DeliveryReadiness::Unconfirmed
+            DeliveryReadiness::Ready { .. }
+                | DeliveryReadiness::Working
+                | DeliveryReadiness::Unconfirmed
         ));
         fixture
             .manager
@@ -832,7 +948,7 @@ fn a_confirmed_notice_left_on_screen_never_holds_the_idle_member() {
     for history_at_composer_row in [true, false] {
         let fixture = StartupFixture::new();
         let _output = fixture.launch("claude-code", false, Instant::now());
-        fixture.event(Runtime::ClaudeCode, AgentEvent::StartupReady);
+        fixture.claude_status(runner_terminal::program_status::State::Idle);
         let pool = db::open_pool(&fixture._dir.path().join("terminal.db")).unwrap();
         let events: Arc<dyn SessionEvents> = Arc::new(Capture::default());
         let terminal = fixture
@@ -872,7 +988,7 @@ fn a_confirmed_notice_left_on_screen_never_holds_the_idle_member() {
             inputs()
         );
         crate::session::clock::at(now(), 0, || {
-            fixture.event(Runtime::ClaudeCode, AgentEvent::TurnStarted)
+            fixture.claude_status(runner_terminal::program_status::State::Working)
         });
         if history_at_composer_row {
             emit(
@@ -888,12 +1004,7 @@ fn a_confirmed_notice_left_on_screen_never_holds_the_idle_member() {
         advance(crate::router::dispatch::CONFIRM_WINDOW);
         assert_eq!(fixture.fake.inputs.lock().unwrap().len(), 2);
         crate::session::clock::at(now(), 0, || {
-            fixture.event(
-                Runtime::ClaudeCode,
-                AgentEvent::TurnEnded {
-                    outcome: TurnOutcome::Completed,
-                },
-            )
+            fixture.claude_status(runner_terminal::program_status::State::Done)
         });
         advance(Duration::from_secs(60));
         crate::session::clock::at(now(), 0, || fixture.queue("second"));
@@ -928,7 +1039,7 @@ fn an_output_observation_published_after_the_confirmation_cannot_restore_the_hol
 
     let fixture = StartupFixture::new();
     let _output = fixture.launch("claude-code", false, Instant::now());
-    fixture.event(Runtime::ClaudeCode, AgentEvent::StartupReady);
+    fixture.claude_status(runner_terminal::program_status::State::Idle);
     let pool = db::open_pool(&fixture._dir.path().join("terminal.db")).unwrap();
     let events: Arc<dyn SessionEvents> = Arc::new(Capture::default());
     let terminal = fixture
@@ -964,7 +1075,7 @@ fn an_output_observation_published_after_the_confirmation_cannot_restore_the_hol
     emit(format!("\x1b[5;1H\x1b[K> {body}").as_bytes());
     advance(Duration::from_millis(300));
     crate::session::clock::at(now(), 0, || {
-        fixture.event(Runtime::ClaudeCode, AgentEvent::TurnStarted)
+        fixture.claude_status(runner_terminal::program_status::State::Working)
     });
     // The output thread computes its observation, then the router confirms before it publishes.
     let seq = fixture
@@ -984,12 +1095,7 @@ fn an_output_observation_published_after_the_confirmation_cannot_restore_the_hol
     advance(crate::router::dispatch::CONFIRM_WINDOW);
     terminal.publish_input(late);
     crate::session::clock::at(now(), 0, || {
-        fixture.event(
-            Runtime::ClaudeCode,
-            AgentEvent::TurnEnded {
-                outcome: TurnOutcome::Completed,
-            },
-        )
+        fixture.claude_status(runner_terminal::program_status::State::Done)
     });
     let idle = readiness();
     crate::session::clock::at(now(), 0, || fixture.queue("second"));
@@ -1026,7 +1132,7 @@ fn person_input_before_the_confirmation_keeps_its_draft_held() {
     for paste in [false, true] {
         let fixture = StartupFixture::new();
         let _output = fixture.launch("claude-code", false, Instant::now());
-        fixture.event(Runtime::ClaudeCode, AgentEvent::StartupReady);
+        fixture.claude_status(runner_terminal::program_status::State::Idle);
         let pool = db::open_pool(&fixture._dir.path().join("terminal.db")).unwrap();
         let events: Arc<dyn SessionEvents> = Arc::new(Capture::default());
         let terminal = fixture
@@ -1074,7 +1180,7 @@ fn person_input_before_the_confirmation_keeps_its_draft_held() {
             fixture.manager.delivery_snapshot("session").unwrap()
         });
         crate::session::clock::at(now(), 0, || {
-            fixture.event(Runtime::ClaudeCode, AgentEvent::TurnStarted)
+            fixture.claude_status(runner_terminal::program_status::State::Working)
         });
         emit(
             format!("\x1b[5;1H\x1b[K> {body}\x1b[6;1H\x1b[K⏺ Read 1 message\x1b[7;1H\x1b[K> \x1b[8;1H\x1b[K")
@@ -1096,12 +1202,7 @@ fn person_input_before_the_confirmation_keeps_its_draft_held() {
         fixture.manager.confirm_delivery("session", &snapshot);
         emit(b"\x1b[7;1H\x1b[K> draft");
         crate::session::clock::at(now(), 0, || {
-            fixture.event(
-                Runtime::ClaudeCode,
-                AgentEvent::TurnEnded {
-                    outcome: TurnOutcome::Completed,
-                },
-            )
+            fixture.claude_status(runner_terminal::program_status::State::Done)
         });
         advance(Duration::from_secs(60));
         crate::session::clock::at(now(), 0, || fixture.queue("second"));
@@ -1141,7 +1242,7 @@ fn an_unsent_notice_without_a_pending_attempt_is_rechecked_when_the_member_is_id
     for stale in [true, false] {
         let fixture = StartupFixture::new();
         let _output = fixture.launch("claude-code", false, Instant::now());
-        fixture.event(Runtime::ClaudeCode, AgentEvent::StartupReady);
+        fixture.claude_status(runner_terminal::program_status::State::Idle);
         let pool = db::open_pool(&fixture._dir.path().join("terminal.db")).unwrap();
         let events: Arc<dyn SessionEvents> = Arc::new(Capture::default());
         let terminal = fixture
@@ -1184,19 +1285,14 @@ fn an_unsent_notice_without_a_pending_attempt_is_rechecked_when_the_member_is_id
         terminal.track_delivery_submit();
         if stale {
             crate::session::clock::at(now(), 0, || {
-                fixture.event(Runtime::ClaudeCode, AgentEvent::TurnStarted)
+                fixture.claude_status(runner_terminal::program_status::State::Working)
             });
             emit(
                 format!("{echo}\x1b[6;1H\x1b[K⏺ Read 1 message\x1b[7;1H\x1b[K> \x1b[8;1H\x1b[K")
                     .as_bytes(),
             );
             crate::session::clock::at(now(), 0, || {
-                fixture.event(
-                    Runtime::ClaudeCode,
-                    AgentEvent::TurnEnded {
-                        outcome: TurnOutcome::Completed,
-                    },
-                )
+                fixture.claude_status(runner_terminal::program_status::State::Done)
             });
         } else {
             emit(echo.as_bytes());
@@ -1245,7 +1341,7 @@ fn rejected_native_probe_submits_hold_readiness_without_more_output() {
     for reprobe in [false, true] {
         let fixture = StartupFixture::new();
         let _output = fixture.launch("codex", false, Instant::now());
-        fixture.event(Runtime::Codex, AgentEvent::StartupReady);
+        fixture.codex_status(runner_terminal::program_status::State::Idle);
         let pool = db::open_pool(&fixture._dir.path().join("terminal.db")).unwrap();
         let events: Arc<dyn SessionEvents> = Arc::new(Capture::default());
         let terminal = fixture
@@ -1316,7 +1412,7 @@ fn codex_submitted_history_releases_readiness_but_a_later_collapsed_draft_holds(
 
     let fixture = StartupFixture::new();
     let _output = fixture.launch("codex", false, Instant::now());
-    fixture.event(Runtime::Codex, AgentEvent::StartupReady);
+    fixture.codex_status(runner_terminal::program_status::State::Idle);
     let pool = db::open_pool(&fixture._dir.path().join("terminal.db")).unwrap();
     let events: Arc<dyn SessionEvents> = Arc::new(Capture::default());
     let terminal = fixture
@@ -1388,7 +1484,7 @@ fn generated_submissions_accept_rotating_placeholders_and_deliver_later_backlogs
     for second_enter in [false, true] {
         let fixture = StartupFixture::new();
         let _output = fixture.launch("claude-code", false, Instant::now());
-        fixture.event(Runtime::ClaudeCode, AgentEvent::StartupReady);
+        fixture.claude_status(runner_terminal::program_status::State::Idle);
         let pool = db::open_pool(&fixture._dir.path().join("terminal.db")).unwrap();
         let events: Arc<dyn SessionEvents> = Arc::new(Capture::default());
         let terminal = fixture
@@ -1441,12 +1537,7 @@ fn generated_submissions_accept_rotating_placeholders_and_deliver_later_backlogs
         assert!(
             !matches!(fixture.fake.inputs.lock().unwrap().last(), Some(FakeInput::Bytes { bytes, .. }) if String::from_utf8_lossy(bytes).contains("2 new messages"))
         );
-        fixture.event(
-            Runtime::ClaudeCode,
-            AgentEvent::TurnEnded {
-                outcome: TurnOutcome::Completed,
-            },
-        );
+        fixture.claude_status(runner_terminal::program_status::State::Done);
         advance(Duration::from_millis(300));
         let inputs = fixture.fake.inputs.lock().unwrap().clone();
         assert!(
@@ -1529,7 +1620,7 @@ fn generated_submit_cannot_publish_over_a_newer_composition_observation() {
     for guarded in [false, true] {
         let fixture = StartupFixture::new();
         let _output = fixture.launch("claude-code", false, Instant::now());
-        fixture.event(Runtime::ClaudeCode, AgentEvent::StartupReady);
+        fixture.claude_status(runner_terminal::program_status::State::Idle);
         let (start, go) = mpsc::channel();
         let (ready, attempted) = mpsc::channel();
         let host = Arc::new(Host {
@@ -1562,6 +1653,7 @@ fn generated_submit_cannot_publish_over_a_newer_composition_observation() {
                 .with_unchanged_input(terminal.input_reset_guard(), &probe, || {
                     host.start.lock().unwrap().take().unwrap().send(()).unwrap();
                     attempted.recv_timeout(Duration::from_secs(2)).unwrap();
+                    Some(())
                 })
                 .is_some());
         } else {
@@ -1594,7 +1686,11 @@ fn a_return_that_starts_no_turn_frees_the_member_for_its_queued_notice() {
     for runtime in [Runtime::ClaudeCode, Runtime::Codex] {
         let fixture = StartupFixture::new();
         let output = fixture.launch(runtime.key(), false, Instant::now());
-        fixture.event(runtime, AgentEvent::StartupReady);
+        let app = crate::runtimes::adapter(runtime)
+            .status_semantics()
+            .program_status_root_app
+            .unwrap();
+        fixture.program_status(app, runner_terminal::program_status::State::Idle, None);
         let stop = output.stop_flag();
         let events = Capture::default();
         let start = *fixture.now.lock().unwrap();
@@ -1651,8 +1747,6 @@ fn a_return_that_starts_no_turn_frees_the_member_for_its_queued_notice() {
             );
         }
         advance_to(3);
-        // Claude Code queues input typed while it is busy, so its notice goes at once; Codex
-        // waits for the Busy to clear.
         let mid_turn = runtime == Runtime::ClaudeCode;
         assert_eq!(
             crate::session::clock::at(at(3), 0, || fixture.manager.delivery_readiness("session")),
@@ -1663,6 +1757,14 @@ fn a_return_that_starts_no_turn_frees_the_member_for_its_queued_notice() {
             },
             "{runtime:?}"
         );
+        if runtime == Runtime::Codex {
+            assert_eq!(
+                crate::session::clock::at(at(3), 0, || {
+                    fixture.manager.reserve_delivery("session").unwrap()
+                }),
+                DeliveryReservation::Unavailable
+            );
+        }
         crate::session::clock::at(at(3), 0, || fixture.queue("hello"));
         // The local Enter's input-clear grace ends half a second later.
         advance_to(4);
@@ -1702,11 +1804,67 @@ fn a_return_that_starts_no_turn_frees_the_member_for_its_queued_notice() {
 }
 
 #[test]
+fn a_real_codex_turn_releases_the_unconfirmed_notice_before_the_idle_timeout() {
+    use crate::router::DeliveryReadiness;
+    use runner_terminal::program_status::State as P;
+
+    let fixture = StartupFixture::new();
+    let _output = fixture.launch("codex", false, Instant::now());
+    fixture.codex_status(P::Idle);
+    let start = *fixture.now.lock().unwrap();
+    let events = Capture::default();
+    crate::session::clock::at(start, 0, || {
+        fixture
+            .manager
+            .inject_direct_stdin("session", b"\r", &events)
+            .unwrap();
+    });
+    let now = start + Duration::from_secs(3);
+    *fixture.now.lock().unwrap() = now;
+    crate::session::clock::at(now, 0, || {
+        assert_eq!(
+            fixture.manager.delivery_readiness("session"),
+            DeliveryReadiness::Unconfirmed
+        );
+        fixture.queue("during a real turn");
+    });
+    assert_eq!(fixture.fake.inputs.lock().unwrap().len(), 1);
+    crate::session::clock::at(now, 0, || {
+        fixture.manager.publish_agent_event(
+            "session",
+            AgentEvent::ProgramTurnConfirmed {
+                conversation_changed: false,
+                prompt: None,
+            },
+            &Capture::default(),
+        );
+        fixture.codex_status(P::Working);
+        assert_eq!(
+            fixture.manager.delivery_readiness("session"),
+            DeliveryReadiness::Working
+        );
+        let DeliveryReservation::Ready(token) =
+            fixture.manager.reserve_delivery("session").unwrap()
+        else {
+            panic!("a confirmed Codex turn must accept mid-turn input");
+        };
+        fixture.manager.finish_delivery("session", token);
+    });
+    let now = now + Duration::from_secs(1);
+    *fixture.now.lock().unwrap() = now;
+    crate::session::clock::at(now, 0, || fixture.drive());
+    let inputs = fixture.fake.inputs.lock().unwrap();
+    assert_eq!(inputs.len(), 2, "{inputs:?}");
+    assert!(matches!(&inputs[1], FakeInput::Bytes { bytes, .. }
+        if String::from_utf8_lossy(bytes).contains("new messages")));
+}
+
+#[test]
 fn a_turn_that_reports_in_time_is_never_reverted_and_a_late_one_returns_to_busy() {
     for late in [false, true] {
         let fixture = StartupFixture::new();
         let output = fixture.launch("claude-code", false, Instant::now());
-        fixture.event(Runtime::ClaudeCode, AgentEvent::StartupReady);
+        fixture.claude_status(runner_terminal::program_status::State::Idle);
         let stop = output.stop_flag();
         let events = Capture::default();
         let start = *fixture.now.lock().unwrap();
@@ -1727,14 +1885,14 @@ fn a_turn_that_reports_in_time_is_never_reverted_and_a_late_one_returns_to_busy(
         };
         if !late {
             crate::session::clock::at(at(2), 0, || {
-                fixture.event(Runtime::ClaudeCode, AgentEvent::TurnStarted)
+                fixture.claude_status(runner_terminal::program_status::State::Working)
             });
         }
         expire(11);
         if late {
             assert_eq!(activity(), SessionActivityState::Idle);
             crate::session::clock::at(at(14), 0, || {
-                fixture.event(Runtime::ClaudeCode, AgentEvent::TurnStarted)
+                fixture.claude_status(runner_terminal::program_status::State::Working)
             });
         }
         assert_eq!(activity(), SessionActivityState::Busy, "late={late}");
@@ -1744,12 +1902,7 @@ fn a_turn_that_reports_in_time_is_never_reverted_and_a_late_one_returns_to_busy(
             "late={late}"
         );
         crate::session::clock::at(at(40), 0, || {
-            fixture.event(
-                Runtime::ClaudeCode,
-                AgentEvent::TurnEnded {
-                    outcome: TurnOutcome::Completed,
-                },
-            )
+            fixture.claude_status(runner_terminal::program_status::State::Done)
         });
         assert_eq!(activity(), SessionActivityState::Idle, "late={late}");
         expire(60);
@@ -1761,7 +1914,7 @@ fn a_turn_that_reports_in_time_is_never_reverted_and_a_late_one_returns_to_busy(
 fn the_forwarder_loop_withdraws_a_submit_busy_that_outlived_its_window() {
     let fixture = StartupFixture::new();
     let output = fixture.launch("claude-code", false, Instant::now());
-    fixture.event(Runtime::ClaudeCode, AgentEvent::StartupReady);
+    fixture.claude_status(runner_terminal::program_status::State::Idle);
     let events = Arc::new(Capture::default());
     // The forwarder reads the real clock, so the Return goes in a window ago.
     let past = Instant::now() - crate::session::state::SUBMIT_TURN_START_WINDOW;
@@ -1855,20 +2008,23 @@ fn output_after_a_return_leaves_an_output_only_session_to_its_idle_detector() {
 }
 
 #[test]
-fn only_a_working_claude_member_is_deliverable_and_every_hold_still_blocks_it() {
+fn working_qualifying_members_are_deliverable_and_every_hold_still_blocks_them() {
     use crate::router::DeliveryReadiness as R;
-    use crate::session::state::agent::AgentEvent;
     let working = |runtime: Runtime| {
         let fixture = StartupFixture::new();
         let output = fixture.launch(runtime.key(), false, Instant::now());
-        fixture.event(runtime, AgentEvent::StartupReady);
-        fixture.event(runtime, AgentEvent::TurnStarted);
+        let app = crate::runtimes::adapter(runtime)
+            .status_semantics()
+            .program_status_root_app
+            .unwrap();
+        fixture.program_status(app, runner_terminal::program_status::State::Idle, None);
+        fixture.program_status(app, runner_terminal::program_status::State::Working, None);
         (fixture, output)
     };
     let readiness = |fixture: &StartupFixture| fixture.manager.delivery_readiness("session");
     for (runtime, expected, reservable) in [
         (Runtime::ClaudeCode, R::Working, true),
-        (Runtime::Codex, R::Ready { idle: false }, false),
+        (Runtime::Codex, R::Working, true),
     ] {
         let (fixture, _output) = working(runtime);
         assert_eq!(
@@ -1902,54 +2058,63 @@ fn only_a_working_claude_member_is_deliverable_and_every_hold_still_blocks_it() 
             readiness(&fixture)
         );
 
-        let (fixture, _output) = working(runtime);
-        let now = Instant::now();
-        fixture
-            .manager
-            .session_state("session")
-            .unwrap()
-            .lock()
-            .unwrap()
-            .model
-            .apply(
-                SessionEvent::TestObserved(crate::session::state::ObservedInput {
-                    state: runner_terminal::input_state::InputState::Drafting,
-                    since: now,
-                    composer_visible: true,
-                }),
-                crate::session::clock::state_now(),
+        for (input, expected) in [
+            (
+                runner_terminal::input_state::InputState::Drafting,
+                R::Drafting,
+            ),
+            (runner_terminal::input_state::InputState::Unsent, R::Unsent),
+        ] {
+            let (fixture, _output) = working(runtime);
+            let now = Instant::now();
+            fixture
+                .manager
+                .session_state("session")
+                .unwrap()
+                .lock()
+                .unwrap()
+                .model
+                .apply(
+                    SessionEvent::TestObserved(crate::session::state::ObservedInput {
+                        state: input,
+                        since: now,
+                        composer_visible: true,
+                    }),
+                    crate::session::clock::state_now(),
+                );
+            fixture
+                .manager
+                .session_state("session")
+                .unwrap()
+                .lock()
+                .unwrap()
+                .model
+                .apply(
+                    SessionEvent::TestInputAt(Some(now)),
+                    crate::session::clock::state_now(),
+                );
+            assert_eq!(
+                crate::session::clock::at(now + Duration::from_secs(5), 0, || readiness(&fixture)),
+                expected,
+                "{runtime:?}"
             );
-        fixture
-            .manager
-            .session_state("session")
-            .unwrap()
-            .lock()
-            .unwrap()
-            .model
-            .apply(
-                SessionEvent::TestInputAt(Some(now)),
-                crate::session::clock::state_now(),
-            );
-        assert_eq!(
-            crate::session::clock::at(now + Duration::from_secs(5), 0, || readiness(&fixture)),
-            R::Drafting,
-            "{runtime:?}"
-        );
+        }
 
         let (fixture, _output) = working(runtime);
-        fixture.manager.publish_model_event(
-            "session",
-            SessionEvent::CodexAttention {
-                blocked: true,
-                live: true,
-            },
-            &Capture::default(),
+        let app = crate::runtimes::adapter(runtime)
+            .status_semantics()
+            .program_status_root_app
+            .unwrap();
+        fixture.program_status(
+            app,
+            runner_terminal::program_status::State::Blocked,
+            Some("permission"),
         );
         assert_eq!(readiness(&fixture), R::NeedsYou, "{runtime:?}");
 
         let fixture = StartupFixture::new();
         let _output = fixture.launch(runtime.key(), false, Instant::now());
-        fixture.event(runtime, AgentEvent::TurnStarted);
+        fixture.program_status(app, runner_terminal::program_status::State::Working, None);
         assert_eq!(readiness(&fixture), R::Starting, "{runtime:?}");
     }
 }
@@ -1966,17 +2131,13 @@ fn a_direct_chat_takes_no_report_until_its_agent_is_ready_after_spawn_and_resume
     let spawned = manager
         .spawn_direct(
             &role,
-            None,
-            None,
-            None,
-            None,
-            Some(app_data.path().to_str().unwrap()),
-            None,
-            None,
+            DirectLaunch {
+                cwd: Some(app_data.path().to_str().unwrap().into()),
+                ..Default::default()
+            },
             app_data.path(),
             pool.clone(),
             capture(),
-            None,
         )
         .unwrap();
     let id = spawned.id.clone();
@@ -2039,17 +2200,14 @@ fn a_codex_chat_takes_reports_once_its_startup_output_settles_only_where_no_trus
         manager
             .spawn_direct(
                 &role,
-                None,
-                None,
-                None,
-                None,
-                Some(app_data.path().to_str().unwrap()),
-                None,
-                None,
+                DirectLaunch {
+                    cwd: Some(app_data.path().to_str().unwrap().into()),
+                    first_turn: first_turn.map(str::to_owned),
+                    ..Default::default()
+                },
                 app_data.path(),
                 pool.clone(),
                 capture(),
-                first_turn.map(str::to_owned),
             )
             .unwrap()
             .id
@@ -2175,26 +2333,41 @@ fn a_chat_started_with_a_first_turn_takes_no_report_until_that_turn_completes() 
     let spawned = manager
         .spawn_direct(
             &role,
-            None,
-            None,
-            None,
-            None,
-            Some(app_data.path().to_str().unwrap()),
-            None,
-            None,
+            DirectLaunch {
+                cwd: Some(app_data.path().to_str().unwrap().into()),
+                first_turn: Some("first turn".into()),
+                ..Default::default()
+            },
             app_data.path(),
             pool.clone(),
             capture(),
-            Some("first turn".into()),
         )
         .unwrap();
     let id = spawned.id.clone();
-    let hook = |event: AgentEvent| {
-        manager.publish_agent_event(
+    let seq = std::sync::atomic::AtomicU64::new(0);
+    let status = |state: runner_terminal::program_status::State| {
+        let next = seq.fetch_add(1, Ordering::Relaxed) + 1;
+        let report = runner_terminal::program_status::Report {
+            id: String::new(),
+            state,
+            app: Some("codex".into()),
+            kind: None,
+            message: None,
+            progress: None,
+            title: None,
+        };
+        manager.publish_model_event(
             &id,
-            AgentEvent::Batch {
-                runtime: Runtime::Codex,
-                events: vec![event],
+            SessionEvent::ProgramStatus {
+                seq: next,
+                subseq: 0,
+                update: Box::new(runner_terminal::program_status::Update {
+                    current: Some(report.clone()),
+                    root: Some(report.clone()),
+                    active_children: Vec::new(),
+                    trigger: Some(report),
+                }),
+                live: true,
             },
             &Capture::default(),
         );
@@ -2217,18 +2390,15 @@ fn a_chat_started_with_a_first_turn_takes_no_report_until_that_turn_completes() 
             "{why}"
         );
     };
-    hook(AgentEvent::StartupReady);
+    status(runner_terminal::program_status::State::Idle);
     starting("ready, but the first turn has not run");
     let now = Instant::now();
     manager.startup_output(&id, &stop, b"> first turn", now);
     manager.release_settled_startup(&id, &stop, now + Duration::from_secs(60));
     starting("settled output does not open a fresh chat's gate");
-    hook(AgentEvent::TurnStarted);
+    status(runner_terminal::program_status::State::Working);
     starting("the first turn is running");
-    hook(AgentEvent::TurnEnded {
-        outcome: TurnOutcome::Completed,
-    });
-    manager.note_forwarder_transition(&id, SessionActivityState::Idle, StatusSource::Forwarder);
+    status(runner_terminal::program_status::State::Done);
     assert_eq!(
         manager.report_readiness(&id),
         crate::router::DeliveryReadiness::Ready { idle: true }
@@ -2239,14 +2409,60 @@ fn a_chat_started_with_a_first_turn_takes_no_report_until_that_turn_completes() 
 #[test]
 fn chat_without_status_hooks_uses_output_settle_even_with_identity_hooks() {
     let now = super::super::super::clock::now();
-    for runtime in [Runtime::Codex, Runtime::ClaudeCode, Runtime::Pi] {
-        let mut gate =
-            super::super::startup::StartupDelivery::for_reports(runtime.key(), false, now)
-                .with_status_hooks(false);
-        gate.output(b"ready", now);
-        assert!(!gate.output_settled(now + Duration::from_secs(1)));
-        assert!(gate.output_settled(now + Duration::from_secs(11)));
+    // Copilot keeps the toggleable StatusHooks switch: hooks off falls back to output settle,
+    // while hooks on waits for the hook rather than releasing early on OSC 7501 idle.
+    let mut copilot_off =
+        super::super::startup::StartupDelivery::for_reports(Runtime::Copilot.key(), false, now)
+            .with_status_hooks(false);
+    assert!(!copilot_off.status_hooks_enabled());
+    copilot_off.output(b"ready", now);
+    assert!(!copilot_off.output_settled(now + Duration::from_secs(1)));
+    assert!(copilot_off.output_settled(now + Duration::from_secs(11)));
+
+    let mut copilot_on =
+        super::super::startup::StartupDelivery::for_reports(Runtime::Copilot.key(), false, now);
+    assert!(copilot_on.status_hooks_enabled());
+    assert!(!copilot_on.observation(&AgentObservation {
+        activity: Activity::Idle,
+        source: ObservationSource::Baseline,
+        program_status: Some(Default::default()),
+        ..Default::default()
+    }));
+
+    // Codex, Claude Code, pi, Grok, and OpenCode have no status hooks: an untrusted fresh gate
+    // holds on quiet trust prompts and releases on OSC 7501 idle.
+    for runtime in [
+        Runtime::Codex,
+        Runtime::ClaudeCode,
+        Runtime::Pi,
+        Runtime::Grok,
+        Runtime::OpenCode,
+    ] {
+        let mut untrusted =
+            super::super::startup::StartupDelivery::for_reports(runtime.key(), false, now);
+        untrusted.output(b"Do you trust the contents of this directory?", now);
+        assert!(
+            !untrusted.output_settled(now + Duration::from_secs(60)),
+            "{runtime:?}"
+        );
+        assert!(
+            untrusted.observation(&AgentObservation {
+                activity: Activity::Idle,
+                source: ObservationSource::Baseline,
+                program_status: Some(Default::default()),
+                ..Default::default()
+            }),
+            "{runtime:?}"
+        );
     }
+
+    let mut trusted_codex = super::super::startup::StartupDelivery::for_trusted_reports(
+        Runtime::Codex.key(),
+        false,
+        now,
+    );
+    trusted_codex.output(b"> Ask Codex", now);
+    assert!(trusted_codex.output_settled(now + Duration::from_secs(11)));
 }
 
 #[test]
@@ -2532,4 +2748,424 @@ fn antigravity_program_status_confirms_delivery_turn_start_and_holds_needs_you()
             .turn_started,
         first_turn + 1
     );
+}
+
+#[test]
+fn codex_no_osc_startup_releases_queued_delivery_after_trust_and_first_turn_while_holding_trust_dialog(
+) {
+    // 1. Mission first-turn startup with zero OSC 7501 bytes:
+    // stays Starting across quiet output, SessionStart, and UserPromptSubmit,
+    // then releases queued notice delivery once transcript task_complete (ProgramTurnFinished) arrives.
+    let fixture = StartupFixture::new();
+    fixture.queue("queued before launch");
+    let now = Instant::now();
+    let output = fixture.launch(Runtime::Codex.key(), true, now);
+    let launch = output.stop_flag();
+    fixture.manager.note_forwarder_transition(
+        "session",
+        SessionActivityState::Idle,
+        StatusSource::Forwarder,
+    );
+    fixture
+        .manager
+        .startup_output("session", &launch, b"Do you trust this folder?", now);
+    fixture
+        .manager
+        .release_settled_startup("session", &launch, now + Duration::from_secs(60));
+    fixture.held();
+
+    fixture.manager.publish_agent_event(
+        "session",
+        AgentEvent::ProgramSessionStarted {
+            conversation_changed: false,
+            compacted: false,
+        },
+        &Capture::default(),
+    );
+    fixture.manager.publish_agent_event(
+        "session",
+        AgentEvent::ProgramTurnConfirmed {
+            conversation_changed: false,
+            prompt: None,
+        },
+        &Capture::default(),
+    );
+    fixture
+        .manager
+        .release_settled_startup("session", &launch, now + Duration::from_secs(120));
+    fixture.held();
+
+    fixture.manager.publish_agent_event(
+        "session",
+        AgentEvent::ProgramTurnFinished,
+        &Capture::default(),
+    );
+    assert_eq!(
+        fixture.manager.delivery_readiness("session"),
+        crate::router::DeliveryReadiness::Ready { idle: true }
+    );
+    assert_eq!(
+        fixture.manager.agent_status("session").observation.outcome,
+        None,
+        "transcript task_complete must not fabricate a Completed outcome without OSC 7501"
+    );
+    fixture.submitted();
+
+    // 2. Direct chats with zero OSC 7501 bytes:
+    // - untrusted chat without first turn stays Starting on quiet trust prompt, then settles after SessionStart;
+    // - direct first-turn chat stays Starting until ProgramTurnFinished releases report delivery.
+    let app_data = tempfile::tempdir().unwrap();
+    let codex_home = tempfile::tempdir().unwrap();
+    let pool = pool_with_schema();
+    let mut codex_role = role("codex", &[]);
+    codex_role.runtime = Runtime::Codex.key().into();
+    codex_role.env.insert(
+        "CODEX_HOME".into(),
+        codex_home.path().to_str().unwrap().into(),
+    );
+    insert_role_row(&pool.get().unwrap(), &codex_role);
+    let fake = fake_runtime();
+    let manager = mgr_with_fake(None, fake.clone());
+
+    let untrusted = manager
+        .spawn_direct(
+            &codex_role,
+            DirectLaunch {
+                cwd: Some(app_data.path().to_str().unwrap().into()),
+                ..Default::default()
+            },
+            app_data.path(),
+            pool.clone(),
+            capture(),
+        )
+        .unwrap()
+        .id;
+    manager.note_forwarder_transition(
+        &untrusted,
+        SessionActivityState::Idle,
+        StatusSource::Forwarder,
+    );
+    let untrusted_stop = manager
+        .session_state(&untrusted)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .handle
+        .as_ref()
+        .unwrap()
+        .stop
+        .clone();
+    manager.startup_output(
+        &untrusted,
+        &untrusted_stop,
+        b"Do you trust the contents of this directory?",
+        now,
+    );
+    manager.release_settled_startup(&untrusted, &untrusted_stop, now + Duration::from_secs(60));
+    assert_eq!(
+        manager.report_readiness(&untrusted),
+        crate::router::DeliveryReadiness::Starting,
+        "quiet trust dialog without SessionStart or OSC must stay held"
+    );
+    manager.publish_agent_event(
+        &untrusted,
+        AgentEvent::ProgramSessionStarted {
+            conversation_changed: false,
+            compacted: false,
+        },
+        &Capture::default(),
+    );
+    manager.startup_output(
+        &untrusted,
+        &untrusted_stop,
+        b"> Ask Codex",
+        now + Duration::from_secs(61),
+    );
+    manager.release_settled_startup(&untrusted, &untrusted_stop, now + Duration::from_secs(70));
+    assert_eq!(
+        manager.report_readiness(&untrusted),
+        crate::router::DeliveryReadiness::Ready { idle: true }
+    );
+    manager.kill(&untrusted).unwrap();
+
+    let first_turn = manager
+        .spawn_direct(
+            &codex_role,
+            DirectLaunch {
+                cwd: Some(app_data.path().to_str().unwrap().into()),
+                first_turn: Some("summarize".into()),
+                ..Default::default()
+            },
+            app_data.path(),
+            pool.clone(),
+            capture(),
+        )
+        .unwrap()
+        .id;
+    manager.note_forwarder_transition(
+        &first_turn,
+        SessionActivityState::Idle,
+        StatusSource::Forwarder,
+    );
+    let first_stop = manager
+        .session_state(&first_turn)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .handle
+        .as_ref()
+        .unwrap()
+        .stop
+        .clone();
+    manager.startup_output(&first_turn, &first_stop, b"> summarize", now);
+    manager.publish_agent_event(
+        &first_turn,
+        AgentEvent::ProgramSessionStarted {
+            conversation_changed: false,
+            compacted: false,
+        },
+        &Capture::default(),
+    );
+    manager.publish_agent_event(
+        &first_turn,
+        AgentEvent::ProgramTurnConfirmed {
+            conversation_changed: false,
+            prompt: None,
+        },
+        &Capture::default(),
+    );
+    manager.release_settled_startup(&first_turn, &first_stop, now + Duration::from_secs(60));
+    assert_eq!(
+        manager.report_readiness(&first_turn),
+        crate::router::DeliveryReadiness::Starting
+    );
+    manager.publish_agent_event(
+        &first_turn,
+        AgentEvent::ProgramTurnFinished,
+        &Capture::default(),
+    );
+    assert_eq!(
+        manager.report_readiness(&first_turn),
+        crate::router::DeliveryReadiness::Ready { idle: true }
+    );
+    manager.kill(&first_turn).unwrap();
+
+    // 3. Mission without identity hooks (--disable hooks / watcher error):
+    // ProgramIdentityUnavailable allows output-settle fallback if no OSC arrives,
+    // without invalidating live OSC 7501 when OSC IS present.
+    let no_hooks = StartupFixture::new();
+    no_hooks.queue("queued without hooks");
+    let output = no_hooks.launch(Runtime::Codex.key(), true, now);
+    let stop = output.stop_flag();
+    no_hooks.manager.note_forwarder_transition(
+        "session",
+        SessionActivityState::Idle,
+        StatusSource::Forwarder,
+    );
+    no_hooks
+        .manager
+        .startup_output("session", &stop, b"done printing", now);
+    no_hooks.manager.publish_agent_event(
+        "session",
+        AgentEvent::ProgramIdentityUnavailable,
+        &Capture::default(),
+    );
+    no_hooks
+        .manager
+        .release_settled_startup("session", &stop, now + Duration::from_secs(60));
+    assert_eq!(
+        no_hooks.manager.delivery_readiness("session"),
+        crate::router::DeliveryReadiness::Ready { idle: true }
+    );
+    no_hooks.submitted();
+
+    // 4. Untrusted quiet startup with an identity watcher failure (ProgramIdentityUnavailable)
+    // must keep holding the unanswered folder-trust dialog until trust is actually cleared.
+    let untrusted_failed = manager
+        .spawn_direct(
+            &codex_role,
+            DirectLaunch {
+                cwd: Some(app_data.path().to_str().unwrap().into()),
+                ..Default::default()
+            },
+            app_data.path(),
+            pool.clone(),
+            capture(),
+        )
+        .unwrap()
+        .id;
+    manager.note_forwarder_transition(
+        &untrusted_failed,
+        SessionActivityState::Idle,
+        StatusSource::Forwarder,
+    );
+    let untrusted_failed_stop = manager
+        .session_state(&untrusted_failed)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .handle
+        .as_ref()
+        .unwrap()
+        .stop
+        .clone();
+    manager.startup_output(
+        &untrusted_failed,
+        &untrusted_failed_stop,
+        b"Do you trust the contents of this directory?",
+        now,
+    );
+    manager.publish_agent_event(
+        &untrusted_failed,
+        AgentEvent::ProgramIdentityUnavailable,
+        &Capture::default(),
+    );
+    manager.release_settled_startup(
+        &untrusted_failed,
+        &untrusted_failed_stop,
+        now + Duration::from_secs(60),
+    );
+    assert_eq!(
+        manager.report_readiness(&untrusted_failed),
+        crate::router::DeliveryReadiness::Starting,
+        "watcher failure on an untrusted chat must not release an unanswered trust prompt"
+    );
+    manager.kill(&untrusted_failed).unwrap();
+
+    // 5. Known-trusted direct first-turn with watcher absent (--disable hooks, no OSC 7501):
+    // PtyRuntime emits ProgramIdentityUnavailable and trust_cleared is true, so settled output
+    // opens report_readiness instead of leaving the chat Starting forever.
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        format!(
+            "[projects.{:?}]\ntrust_level = \"trusted\"\n",
+            std::fs::canonicalize(app_data.path()).unwrap()
+        ),
+    )
+    .unwrap();
+    let mut disabled_hooks_role = codex_role.clone();
+    disabled_hooks_role.id = ulid::Ulid::new().to_string();
+    disabled_hooks_role.handle = "tester-no-hooks".into();
+    disabled_hooks_role.args = vec!["--disable".into(), "hooks".into()];
+    insert_role_row(&pool.get().unwrap(), &disabled_hooks_role);
+    let trusted_no_hooks = manager
+        .spawn_direct(
+            &disabled_hooks_role,
+            DirectLaunch {
+                cwd: Some(app_data.path().to_str().unwrap().into()),
+                first_turn: Some("summarize".into()),
+                ..Default::default()
+            },
+            app_data.path(),
+            pool.clone(),
+            capture(),
+        )
+        .unwrap()
+        .id;
+    manager.note_forwarder_transition(
+        &trusted_no_hooks,
+        SessionActivityState::Idle,
+        StatusSource::Forwarder,
+    );
+    let trusted_stop = manager
+        .session_state(&trusted_no_hooks)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .handle
+        .as_ref()
+        .unwrap()
+        .stop
+        .clone();
+    manager.startup_output(&trusted_no_hooks, &trusted_stop, b"summary done", now);
+    manager.publish_agent_event(
+        &trusted_no_hooks,
+        AgentEvent::ProgramIdentityUnavailable,
+        &Capture::default(),
+    );
+    manager.release_settled_startup(
+        &trusted_no_hooks,
+        &trusted_stop,
+        now + Duration::from_secs(60),
+    );
+    assert_eq!(
+        manager.report_readiness(&trusted_no_hooks),
+        crate::router::DeliveryReadiness::Ready { idle: true },
+        "trusted direct first-turn with --disable hooks and no OSC must settle rather than hang"
+    );
+    manager.kill(&trusted_no_hooks).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn codex_trusted_direct_first_turn_with_disabled_hooks_emits_unavailable_and_settles_on_real_pty() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let app_data = tempfile::tempdir().unwrap();
+    let codex_home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        format!(
+            "[projects.{:?}]\ntrust_level = \"trusted\"\n",
+            std::fs::canonicalize(app_data.path()).unwrap()
+        ),
+    )
+    .unwrap();
+    let script = app_data.path().join("fake-codex");
+    std::fs::write(&script, "#!/bin/sh\nprintf 'done\\n'\nsleep 60\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pool = pool_with_schema();
+    let mut codex_role = role(script.to_str().unwrap(), &["--disable", "hooks"]);
+    codex_role.runtime = Runtime::Codex.key().into();
+    codex_role.env.insert(
+        "CODEX_HOME".into(),
+        codex_home.path().to_str().unwrap().into(),
+    );
+    insert_role_row(&pool.get().unwrap(), &codex_role);
+
+    let manager = manager_with_runtime(
+        Default::default(),
+        Arc::new(crate::session::pty_runtime::PtyRuntime::new()),
+    );
+    let events = capture_for(&manager);
+    let spawned = manager
+        .spawn_direct(
+            &codex_role,
+            DirectLaunch {
+                cwd: Some(app_data.path().to_str().unwrap().into()),
+                first_turn: Some("summarize".into()),
+                ..Default::default()
+            },
+            app_data.path(),
+            pool.clone(),
+            events.clone(),
+        )
+        .unwrap();
+    let id = &spawned.id;
+    let host_events: Arc<dyn SessionEvents> = events.clone();
+    let terminal = manager
+        .create_terminal(id, 80, 24, &pool, &host_events)
+        .unwrap();
+    manager.session_state(id).unwrap().lock().unwrap().terminal = Some(terminal);
+
+    // Wait for the real PtyRuntime forwarder to deliver ProgramIdentityUnavailable + baseline Idle.
+    events.wait_for_status(id, |ev| ev.state == SessionActivityState::Idle);
+    let stop = manager
+        .session_state(id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .handle
+        .as_ref()
+        .unwrap()
+        .stop
+        .clone();
+    manager.release_settled_startup(id, &stop, Instant::now() + Duration::from_secs(60));
+    assert_eq!(
+        manager.report_readiness(id),
+        crate::router::DeliveryReadiness::Ready { idle: true },
+        "real PtyRuntime must emit ProgramIdentityUnavailable for direct --disable hooks so trusted first-turn settles"
+    );
+    manager.kill(id).unwrap();
 }

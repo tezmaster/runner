@@ -76,6 +76,9 @@ impl crate::NativeRoot {
 
 impl crate::NativeRoot {
     pub(crate) fn front_page_has_islands(&self) -> bool {
+        if self.route == crate::surfaces::AppRoute::Settings {
+            return false;
+        }
         if self.remote_client.is_active() {
             !matches!(
                 self.remote_client.active_item(),
@@ -95,6 +98,9 @@ impl crate::NativeRoot {
     }
 
     pub(crate) fn front_page_is_chat(&self) -> bool {
+        if self.route == crate::surfaces::AppRoute::Settings {
+            return false;
+        }
         if self.remote_client.is_active() {
             !matches!(
                 self.remote_client.active_item(),
@@ -115,19 +121,19 @@ impl crate::NativeRoot {
     ) -> &std::collections::HashMap<crate::surfaces::PaneKey, gpui::Size<gpui::Pixels>> {
         self.remote_client
             .pane_bounds()
-            .unwrap_or(&self.pane_bounds)
+            .unwrap_or(&self.panes.bounds)
     }
     pub(crate) fn front_page_pane_bounds_mut(
         &mut self,
     ) -> &mut std::collections::HashMap<crate::surfaces::PaneKey, gpui::Size<gpui::Pixels>> {
         self.remote_client
             .pane_bounds_mut()
-            .unwrap_or(&mut self.pane_bounds)
+            .unwrap_or(&mut self.panes.bounds)
     }
     pub(crate) fn front_page_resizing_split(&self) -> Option<&str> {
         self.remote_client
             .resizing_split()
-            .unwrap_or(self.resizing_split.as_deref())
+            .unwrap_or(self.panes.resizing_split.as_deref())
     }
 }
 

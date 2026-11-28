@@ -23,6 +23,7 @@ fn fresh_resume_and_model_effort_keep_exact_prompt_and_native_defaults() {
         model: None,
         effort: Some("high"),
         codex_speed: None,
+        codex_tui_workspace: false,
         system_prompt: None,
         first_turn: Some(body),
     };
@@ -185,7 +186,7 @@ fn capabilities_and_platform_hooks_are_honest() {
     assert!(catalog.default_enabled);
     assert_eq!(catalog.models.len(), 1);
     assert_eq!(catalog.efforts.len(), 1);
-    assert!(catalog.update_args.is_empty());
+    assert_eq!(catalog.update_args, &["update"]);
     assert!(catalog.npm_package.is_none());
     assert!(Grok.skills().toggle.is_none());
     assert!(Grok.usage().is_none());
@@ -236,6 +237,7 @@ fn stored_model_and_effort_options_cannot_bypass_the_effective_model_gate() {
         model: None,
         effort: None,
         codex_speed: None,
+        codex_tui_workspace: false,
         system_prompt: None,
         first_turn: None,
     };
@@ -289,6 +291,7 @@ fn environment_model_precedes_native_and_cached_defaults_but_not_explicit_model(
                 model: None,
                 effort: Some("high"),
                 codex_speed: None,
+                codex_tui_workspace: false,
                 system_prompt: None,
                 first_turn: None,
             };

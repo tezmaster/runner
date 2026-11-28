@@ -2,8 +2,8 @@ use super::*;
 
 impl NativeRoot {
     pub(super) fn focused_empty_chat_pane(&self) -> Option<String> {
-        (self.route == AppRoute::Chat)
-            .then(|| self.tabs.active())
+        self.front_page_is_chat()
+            .then(|| self.front_page_layout())
             .flatten()
             .and_then(|layout| {
                 layout
@@ -21,19 +21,34 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.route == crate::surfaces::AppRoute::Settings {
+            return;
+        }
         let remote = self.front_page_client(cx).is_remote();
         if !remote && self.create_modal_open() {
             return;
         }
-        if self.launcher_start_pending(cx) || self.start_launcher_terminal(window, cx) {
+        let target = self.front_page_client(cx).target;
+        if self
+            .launchers
+            .start_pending(&target, self.front_page_layout(), cx)
+        {
             return;
         }
-        let pane = if remote {
-            self.front_page_layout().and_then(new_terminal_empty_pane)
-        } else {
-            self.focused_empty_chat_pane()
-        };
-        if let Some(pane_id) = pane {
+        match self.launchers.begin_terminal_start(
+            &target,
+            self.front_page_is_chat(),
+            self.front_page_layout(),
+            cx,
+        ) {
+            launcher::TerminalStart::NoLauncher => {}
+            launcher::TerminalStart::Blocked => return,
+            launcher::TerminalStart::Ready(launcher, request) => {
+                self.launch_from_launcher(launcher, *request, false, window, cx);
+                return;
+            }
+        }
+        if let Some(pane_id) = self.focused_empty_chat_pane() {
             let original = self.front_page_layout().unwrap().clone();
             let (scope, cwd) = if remote {
                 (
@@ -50,11 +65,11 @@ impl NativeRoot {
             };
             self.spawn_terminal_in_pane(pane_id, original, scope, cwd, window, cx);
         } else {
-            self.new_terminal_tab(
-                ProjectScope::or_root(self.active_project_id(cx)),
-                window,
-                cx,
-            );
+            let home = (!remote)
+                .then(runner_core::app_paths::home_dir)
+                .flatten()
+                .map(|path| path.to_string_lossy().into_owned());
+            self.new_terminal_tab_in(ProjectScope::Root, home, window, cx);
         }
     }
 
@@ -64,6 +79,9 @@ impl NativeRoot {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.route == crate::surfaces::AppRoute::Settings {
+            return;
+        }
         self.open_mission_launcher(
             None,
             ProjectScope::or_root(self.active_project_id(cx)),
@@ -72,9 +90,10 @@ impl NativeRoot {
         );
     }
 
-    pub(crate) fn new_terminal_tab(
+    pub(crate) fn new_terminal_tab_in(
         &mut self,
         scope: ProjectScope,
+        cwd_override: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -99,23 +118,26 @@ impl NativeRoot {
                 .find(|project| project.id == project_id)
                 .map(|project| project.cwd.as_str())
         });
-        let cwd = (!remote)
-            .then(|| {
-                terminal_working_dir(
-                    None,
-                    project_cwd,
-                    &self.settings(cx).default_working_dir,
-                    runner_core::app_paths::home_dir()
-                        .as_deref()
-                        .and_then(|home| home.to_str()),
-                )
-            })
-            .flatten();
+        let cwd = cwd_override.or_else(|| {
+            (!remote)
+                .then(|| {
+                    terminal_working_dir(
+                        None,
+                        project_cwd,
+                        &self.settings(cx).default_working_dir,
+                        runner_core::app_paths::home_dir()
+                            .as_deref()
+                            .and_then(|home| home.to_str()),
+                    )
+                })
+                .flatten()
+        });
         let input = crate::surfaces::front_page::actions::ShellStart {
             draft: draft.clone(),
             pane: Some(draft.focused_pane_id.clone()),
             project: scope.project_id().map(str::to_owned),
             cwd,
+            worktree: None,
             size,
         };
         self.launch_workspace_shell(input, window, cx, move |this, result, window, cx| {
@@ -215,6 +237,9 @@ impl NativeRoot {
     }
 
     pub(crate) fn toggle_terminal_drawer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.route == crate::surfaces::AppRoute::Settings {
+            return;
+        }
         if let Some(workspace) = self.remote_client.remote_mission_workspace() {
             workspace.update(cx, |workspace, cx| {
                 workspace.toggle_terminal_drawer(window, cx)
@@ -336,6 +361,7 @@ impl NativeRoot {
             pane: Some(pane_id.clone()),
             project: scope.project_id().map(str::to_owned),
             cwd,
+            worktree: None,
             size: initial_size,
         };
         self.launch_workspace_shell(input, window, cx, move |this, result, window, cx| {

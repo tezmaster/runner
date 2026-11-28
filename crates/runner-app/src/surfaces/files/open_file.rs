@@ -1,44 +1,156 @@
-//! Open-file state, reads, reloads, tabs, source selection and focus.
+//! Unified File + Diff viewer (#1421): shared per-subject tab strip (pinned
+//! tabs + single italic preview tab), in-place `Code | Diff` mode switch,
+//! Markdown rendered/source, in-file find, `Open in`, live `Viewed` sync, and
+//! scoped fallback watch when neither `Files` nor `Changes` rail is mounted.
 
+mod changes;
+mod diff;
 mod find;
 mod open_in;
+mod read;
 mod render;
+mod rendered;
+mod saved;
+mod tab_nav;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod tests;
+mod uncommitted;
+mod viewed;
+mod watch;
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
     canvas, div, img, linear_color_stop, linear_gradient, px, rems, svg, AnyElement, App, Bounds,
-    ClickEvent, Context, Entity, FontWeight, ImageSource, MouseButton, Pixels, Resource,
-    ScrollHandle, SharedString, Subscription, Window,
+    ClickEvent, Context, Entity, EntityId, FocusHandle, FontWeight, ImageSource, KeyDownEvent,
+    MouseButton, Pixels, Resource, ScrollHandle, SharedString, Subscription, Task, Window,
 };
 use runner_app::ui::menu::{popup_layer_right_aligned, popup_layer_sized, PopupWidth};
 use runner_app::ui::{Button, ButtonVariant, TextField};
-use runner_core::protocol::files::{FileContent, FilesChanged};
+use runner_core::protocol::changes::{
+    ChangedFile, ChangesDiff, ChangesTarget, ChangesViewed, DiffCounts, DiffHunk, ModeChange,
+};
+use runner_core::protocol::files::{
+    FileContent, FileStamp, FileStatus, FilesChanged, FilesRoot, FilesRootOutcome, FilesSubject,
+};
+use runner_core::protocol::{ClientError, DaemonClient};
 
 use super::code::CodeView;
 use super::document::{self, Document, FileQuery, Found, MATCH_LIMIT};
-use super::markdown::{self, LinkTarget, MarkdownView, Page};
-use super::panel_view::{absolute, letter_color, FilesView};
-use super::tabs::{FileTab, FileTabs};
-use super::tree::Letter;
-use crate::app_settings::{FileLinkEditor, MarkdownOpenAs};
+use super::image::{self, DecodeOutcome, DecodedImage, ImageCanvas};
+use super::panel_view::{absolute, letter_color};
+use super::tabs::{FileTab, FileTabs, OpenPreviewOutcome, TabKey};
+use super::tree::PreparedStatus;
+use super::{highlight, settings, FilesEvent, FilesHub, Look};
+use crate::app_settings::{DiffViewMode, FileLinkEditor, MarkdownOpenAs};
 #[cfg(not(test))]
 use crate::file_links::{self, FileLinkTarget};
-use crate::surfaces::side_panel::Widened;
+use crate::surfaces::changes::model::{
+    abbreviate_folder, display_base_ref, file_name, reconcile_file_selection,
+    status_letter_and_color, ListRow, SelectedTarget,
+};
+use crate::surfaces::changes::{
+    prepare_diff_body, LoadedDiffKind, PreparedDiffBody, UnifiedDiffView,
+};
+use crate::surfaces::side_panel::{
+    self, MaximizeControl, PanelCallback, PanelContext, PanelMaximizeCallback, PanelSubject,
+    Widened,
+};
 use crate::terminal::find::{find_bar_panel, FindBarParts};
 use crate::theme;
-use open_in::{editor_icon, found_editors};
-pub(super) use open_in::{reveal, reveal_label};
+use crate::ui::markdown::{self, LinkTarget, MarkdownView, Page};
+#[cfg(not(windows))]
+pub(super) use open_in::reveal;
+#[cfg(windows)]
+pub(crate) use open_in::reveal_in_explorer;
+pub(super) use open_in::reveal_label;
+pub(crate) use open_in::{editor_icon, file_link_editor_options, found_editors};
+#[cfg(test)]
+use read::{read_raster_file, read_text_or_svg_file, Read};
+pub(crate) use saved::SavedViewerState;
 
-/// What a tab shows below the strip.
+pub(crate) type TitlebarWrapper = Rc<dyn Fn(&'static str, gpui::Div, &mut App) -> AnyElement>;
+pub(crate) type TabActivatedCallback = Rc<dyn Fn(Option<&TabKey>, &mut App)>;
+pub(crate) type ViewedToggledCallback =
+    Rc<dyn Fn(&Path, &SelectedTarget, &str, Option<&str>, Option<&str>, bool, &mut App)>;
+pub(crate) type ViewedErrorCallback = Rc<dyn Fn(String, &mut App)>;
+
+/// Which representation an open tab currently displays.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum DocMode {
+    #[default]
+    Code,
+    Diff,
+}
+
+/// Request from the Changes rail to open a changed file in the unified viewer.
+#[derive(Clone, Debug)]
+pub(crate) struct OpenChangesRequest {
+    pub(crate) root: FilesRoot,
+    pub(crate) path: String,
+    pub(crate) target: SelectedTarget,
+    pub(crate) chosen_base: Option<String>,
+    pub(crate) resolved_base: Option<String>,
+    pub(crate) branch_name: Option<String>,
+    pub(crate) commit_short_id: Option<String>,
+    pub(crate) file: ChangedFile,
+    pub(crate) has_head: bool,
+}
+
+/// Ephemeral per-frame chrome passed by `FilesPanel` when composing the
+/// unified viewer beside the right rail.
+#[derive(Default)]
+pub(crate) struct ViewerChrome {
+    pub(crate) show_rail_column: bool,
+    pub(crate) hidden_rail_focus: Option<FocusHandle>,
+    pub(crate) finder_host: Option<gpui::WeakEntity<super::panel_view::FilesView>>,
+    pub(crate) maximize_control: Option<MaximizeControl>,
+    pub(crate) collapse_when_rail_hidden: Option<AnyElement>,
+    pub(crate) macos_titlebar_inset: Option<(f32, Option<AnyElement>)>,
+    pub(crate) wrap_titlebar: Option<TitlebarWrapper>,
+    pub(crate) on_escape_to_rail: Option<PanelCallback>,
+    pub(crate) on_diff_focus_in: Option<PanelCallback>,
+    pub(crate) on_tab_activated: Option<TabActivatedCallback>,
+    pub(crate) on_viewed_toggled: Option<ViewedToggledCallback>,
+    pub(crate) on_viewed_error: Option<ViewedErrorCallback>,
+}
+
+/// Preserved body kept dimmed beneath the banner when a file is deleted while open.
+pub(super) enum DeletedContent {
+    Text(Entity<CodeView>),
+    Image {
+        canvas: Entity<ImageCanvas>,
+        width: u32,
+        height: u32,
+        size: u64,
+    },
+}
+
+/// What a tab's working-tree file body holds.
 pub(super) enum Content {
+    /// Working-tree file has not been read yet (e.g., opened straight into Diff mode).
+    Idle,
     Loading,
     Text(Entity<CodeView>),
+    Image {
+        canvas: Entity<ImageCanvas>,
+        width: u32,
+        height: u32,
+        size: u64,
+    },
+    ImageTooLarge {
+        width: u32,
+        height: u32,
+        size: u64,
+    },
+    ImageFailed,
     Binary {
         size: u64,
     },
@@ -46,44 +158,399 @@ pub(super) enum Content {
         size: u64,
     },
     /// Deleted while open: the last version read, if any, dimmed.
-    Deleted(Option<Entity<CodeView>>),
+    Deleted(Option<DeletedContent>),
     Failed(SharedString),
 }
 
-pub(super) struct OpenFile {
+pub(crate) struct LoadedFileDiff {
+    pub(crate) path: String,
+    pub(crate) target: SelectedTarget,
+    pub(crate) base: Option<String>,
+    pub(crate) old_blob_id: Option<String>,
+    pub(crate) new_blob_id: Option<String>,
+    pub(crate) status: FileStatus,
+    pub(crate) counts: DiffCounts,
+    pub(crate) mode_change: Option<ModeChange>,
+    pub(crate) conflicted: bool,
+    pub(crate) has_head: bool,
+    pub(crate) viewed: bool,
+    pub(crate) changed_since_viewed: bool,
+    pub(crate) hunks: Vec<DiffHunk>,
+    pub(crate) kind: LoadedDiffKind,
+}
+
+impl LoadedFileDiff {
+    pub(crate) fn set_viewed_state(
+        &mut self,
+        viewed: bool,
+        changed_since_viewed: bool,
+        cx: &mut App,
+    ) {
+        self.viewed = viewed;
+        self.changed_since_viewed = changed_since_viewed;
+        match &self.kind {
+            LoadedDiffKind::Unified(entity)
+            | LoadedDiffKind::Svg {
+                unified: entity, ..
+            } => {
+                entity.update(cx, |v, cx| {
+                    v.set_viewed_state(viewed, changed_since_viewed, cx);
+                });
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn hunk_new_lines(&self) -> Vec<u32> {
+        self.hunks.iter().map(|h| h.new_start.max(1)).collect()
+    }
+}
+
+#[derive(Default)]
+pub(super) enum FileTabDiff {
+    #[default]
+    Idle,
+    Loading,
+    Loaded(Box<LoadedFileDiff>),
+    NoChanges,
+    Failed(SharedString),
+}
+
+impl FileTabDiff {
+    fn drop_image_textures(&self, window: Option<&mut Window>, cx: &mut App) {
+        if let Self::Loaded(loaded) = self {
+            match &loaded.kind {
+                LoadedDiffKind::Image { canvas, .. } | LoadedDiffKind::Svg { canvas, .. } => {
+                    canvas.update(cx, |canvas, cx| canvas.drop_atlas_textures(window, cx));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+pub(super) struct OpenDocument {
     pub(super) content: Content,
-    /// The newest read sent; an older reply arriving late is dropped.
     read: u64,
-    /// Whether that read's reply is still to come.
     reading: bool,
-    /// The size and time of the text last read, to tell whether it changed.
     stamp: Option<Stamp>,
-    /// Git has ignored it since it opened, so the watcher says nothing about
-    /// it. This stays: git stops listing an ignored file once it is deleted,
-    /// which is one of the changes to notice.
+    image_hash: Option<u64>,
     ignored: bool,
-    /// A Markdown file's rendered page, drawn instead of its source until
-    /// `</>` switches.
     rendered: Option<Entity<MarkdownView>>,
-    /// Whether a Markdown file shows its source.
+    svg_canvas: Option<Entity<ImageCanvas>>,
+    pub(super) svg_too_large: Option<(u32, u32, u64)>,
+    pub(super) svg_meta: Option<(u32, u32, u64)>,
+    pub(super) svg_invalid: bool,
     source: bool,
-    /// The line a ⌘-clicked link cites, shown once the file reads.
+    /// Line cited by a ⌘-clicked terminal link (selects line & switches MD to source).
     line: Option<u32>,
+    /// Line preserved when flipping `Diff → Code` before the working-tree file finishes reading.
+    pending_code_line: Option<u32>,
+    /// Line preserved when flipping `Code → Diff` before the diff finishes loading.
+    pending_diff_line: Option<u32>,
+    pub(super) mode: DocMode,
+    /// Whether this tab was opened from Changes (so `Code | Diff` stays available for its target).
+    pub(super) has_changes_target: bool,
+    pub(super) diff: FileTabDiff,
+    diff_read: u64,
+    diff_reading: bool,
+    pub(super) diff_base: Option<String>,
+    pub(super) resolved_base: Option<String>,
+    pub(super) branch_name: Option<String>,
+    /// True once branch metadata was explicitly resolved (distinguishing detached HEAD `None`
+    /// from an unresolved initial state so we never fall back to the original checkout branch).
+    pub(super) branch_known: bool,
+    pub(super) commit_short_id: Option<String>,
+    pub(super) has_head: bool,
+    pub(super) hint_status: Option<FileStatus>,
+    pub(super) hint_counts: Option<DiffCounts>,
+    pub(super) hint_viewed: Option<(bool, bool)>,
+    pub(super) hint_old_blob_id: Option<String>,
+    pub(super) hint_new_blob_id: Option<String>,
+    /// 1-based new-file hunk start lines for `[` / `]` in Code mode (populated
+    /// either from a loaded diff or a lightweight Code-mode diff-hunk fetch).
+    hunk_lines: Vec<u32>,
+    /// `(old_blob_id, new_blob_id)` that `hunk_lines` was computed for, so unrelated
+    /// checkout edits do not re-fetch `changes_diff` for unchanged open Code tabs.
+    hunk_blobs: Option<(Option<String>, Option<String>)>,
+    hunk_read: u64,
+    /// Set across reconnect (`FilesEvent::Resync`) or hidden intervals so stale
+    /// pre-disconnect viewed hints are never reused without refreshing from daemon.
+    viewed_stale: bool,
+    /// `Some(true)` only when the file is absent on disk in the working tree;
+    /// distinguishes historical commit deletions from currently missing files.
+    working_tree_missing: Option<bool>,
+    /// Newest viewed mutation/event `(rev, old_blob, new_blob, viewed, changed_since)`
+    /// so an in-flight diff load cannot overwrite a newer viewed update for the same blobs.
+    #[allow(clippy::type_complexity)]
+    latest_viewed: Option<(u64, Option<String>, Option<String>, bool, bool)>,
+}
+
+impl OpenDocument {
+    fn new_code(source: bool, has_head: bool) -> Self {
+        Self {
+            content: Content::Loading,
+            read: 0,
+            reading: false,
+            stamp: None,
+            image_hash: None,
+            ignored: false,
+            rendered: None,
+            svg_canvas: None,
+            svg_too_large: None,
+            svg_meta: None,
+            svg_invalid: false,
+            source,
+            line: None,
+            pending_code_line: None,
+            pending_diff_line: None,
+            mode: DocMode::Code,
+            has_changes_target: false,
+            diff: FileTabDiff::Idle,
+            diff_read: 0,
+            diff_reading: false,
+            diff_base: None,
+            resolved_base: None,
+            branch_name: None,
+            branch_known: false,
+            commit_short_id: None,
+            has_head,
+            hint_status: None,
+            hint_counts: None,
+            hint_viewed: None,
+            hint_old_blob_id: None,
+            hint_new_blob_id: None,
+            hunk_lines: Vec::new(),
+            hunk_blobs: None,
+            hunk_read: 0,
+            viewed_stale: false,
+            working_tree_missing: None,
+            latest_viewed: None,
+        }
+    }
+
+    fn new_diff(req: &OpenChangesRequest, source: bool) -> Self {
+        Self {
+            content: Content::Idle,
+            read: 0,
+            reading: false,
+            stamp: None,
+            image_hash: None,
+            ignored: false,
+            rendered: None,
+            svg_canvas: None,
+            svg_too_large: None,
+            svg_meta: None,
+            svg_invalid: false,
+            source,
+            line: None,
+            pending_code_line: None,
+            pending_diff_line: None,
+            mode: DocMode::Diff,
+            has_changes_target: true,
+            diff: FileTabDiff::Loading,
+            diff_read: 0,
+            diff_reading: false,
+            diff_base: req.chosen_base.clone(),
+            resolved_base: req.resolved_base.clone(),
+            branch_name: req.branch_name.clone(),
+            branch_known: true,
+            commit_short_id: req.commit_short_id.clone(),
+            has_head: req.has_head,
+            hint_status: Some(req.file.status.clone()),
+            hint_counts: Some(req.file.counts),
+            hint_viewed: Some((req.file.viewed, req.file.changed_since_viewed)),
+            hint_old_blob_id: req.file.old_blob_id.clone(),
+            hint_new_blob_id: req.file.new_blob_id.clone(),
+            hunk_lines: Vec::new(),
+            hunk_blobs: None,
+            hunk_read: 0,
+            viewed_stale: false,
+            working_tree_missing: (req.target == SelectedTarget::Uncommitted)
+                .then_some(req.file.status == FileStatus::Deleted),
+            latest_viewed: None,
+        }
+    }
+
+    fn apply_changes_hints(&mut self, req: &OpenChangesRequest) {
+        self.has_changes_target = true;
+        self.diff_base = req.chosen_base.clone();
+        self.resolved_base = req.resolved_base.clone();
+        self.branch_name = req.branch_name.clone();
+        self.branch_known = true;
+        self.commit_short_id = req.commit_short_id.clone();
+        self.has_head = req.has_head;
+        self.hint_status = Some(req.file.status.clone());
+        self.hint_counts = Some(req.file.counts);
+        self.hint_viewed = Some((req.file.viewed, req.file.changed_since_viewed));
+        self.hint_old_blob_id = req.file.old_blob_id.clone();
+        self.hint_new_blob_id = req.file.new_blob_id.clone();
+        self.viewed_stale = false;
+        if req.target == SelectedTarget::Uncommitted {
+            self.working_tree_missing = Some(req.file.status == FileStatus::Deleted);
+        }
+    }
+
+    /// Whether the file is genuinely unavailable in the working tree (not merely
+    /// deleted in an older historical commit that a later commit recreated).
+    pub(super) fn is_working_tree_deleted(&self, key: &TabKey) -> bool {
+        if matches!(self.content, Content::Deleted(_)) {
+            return true;
+        }
+        if matches!(
+            self.content,
+            Content::Text(_)
+                | Content::Image { .. }
+                | Content::ImageTooLarge { .. }
+                | Content::ImageFailed
+                | Content::Binary { .. }
+                | Content::TooLarge { .. }
+        ) {
+            return false;
+        }
+        if let Some(missing) = self.working_tree_missing {
+            return missing;
+        }
+        if key.target == SelectedTarget::Uncommitted {
+            match &self.diff {
+                FileTabDiff::Loaded(loaded) => loaded.status == FileStatus::Deleted,
+                _ => self.hint_status.as_ref() == Some(&FileStatus::Deleted),
+            }
+        } else {
+            false
+        }
+    }
+
+    fn drop_image_textures(&self, mut window: Option<&mut Window>, cx: &mut App) {
+        match &self.content {
+            Content::Image { canvas, .. }
+            | Content::Deleted(Some(DeletedContent::Image { canvas, .. })) => {
+                canvas.update(cx, |canvas, cx| {
+                    canvas.drop_atlas_textures(window.as_deref_mut(), cx)
+                });
+            }
+            _ => {}
+        }
+        if let Some(canvas) = &self.svg_canvas {
+            canvas.update(cx, |canvas, cx| {
+                canvas.drop_atlas_textures(window.as_deref_mut(), cx)
+            });
+        }
+        self.diff.drop_image_textures(window, cx);
+    }
+
+    fn expected_base(&self, key: &TabKey) -> Option<&str> {
+        matches!(key.target, SelectedTarget::Branch)
+            .then_some(self.diff_base.as_deref())
+            .flatten()
+    }
+
+    fn clear_uncommitted_diff_hints(&mut self) {
+        self.has_changes_target = false;
+        self.hint_status = None;
+        self.hint_counts = None;
+        self.hint_viewed = None;
+        self.hint_old_blob_id = None;
+        self.hint_new_blob_id = None;
+        self.viewed_stale = false;
+        self.working_tree_missing = None;
+        self.hunk_lines.clear();
+        self.hunk_blobs = None;
+        self.hunk_read += 1;
+        self.diff = FileTabDiff::Idle;
+        self.diff_reading = false;
+        self.diff_read += 1;
+    }
+
+    /// Atomically binds `entry`'s blob pair and viewed state to this document's hints
+    /// (and loaded diff when blobs match). A newer viewed event/toggle supersedes the
+    /// snapshot's mark ONLY when it is for the exact same `(old_blob_id, new_blob_id)`.
+    fn apply_list_entry_viewed(
+        &mut self,
+        entry: &ChangedFile,
+        started_rev: u64,
+        viewed_revision: &mut u64,
+        cx: &mut App,
+    ) -> bool {
+        let prev_old = self.hint_old_blob_id.clone();
+        let prev_new = self.hint_new_blob_id.clone();
+        let prev_viewed = self.hint_viewed;
+        let was_stale = self.viewed_stale;
+
+        self.hint_status = Some(entry.status.clone());
+        self.hint_counts = Some(entry.counts);
+        self.hint_old_blob_id = entry.old_blob_id.clone();
+        self.hint_new_blob_id = entry.new_blob_id.clone();
+
+        let newer_for_same_pair = self.latest_viewed.as_ref().and_then(
+            |(rev, old_blob, new_blob, viewed, changed_since)| {
+                (*rev > started_rev
+                    && *old_blob == entry.old_blob_id
+                    && *new_blob == entry.new_blob_id)
+                    .then_some((*viewed, *changed_since))
+            },
+        );
+        let newer_for_other_pair =
+            self.latest_viewed
+                .as_ref()
+                .is_some_and(|(rev, old_blob, new_blob, ..)| {
+                    *rev > started_rev
+                        && (*old_blob != entry.old_blob_id || *new_blob != entry.new_blob_id)
+                });
+
+        let mut changed = false;
+        if let Some((viewed, changed_since)) = newer_for_same_pair {
+            self.hint_viewed = Some((viewed, changed_since));
+            self.viewed_stale = false;
+            if let FileTabDiff::Loaded(loaded) = &mut self.diff
+                && loaded.old_blob_id == entry.old_blob_id
+                && loaded.new_blob_id == entry.new_blob_id
+            {
+                loaded.set_viewed_state(viewed, changed_since, cx);
+                changed = true;
+            }
+        } else if newer_for_other_pair {
+            // A viewed mutation landed for another version (e.g. displayed A) while this
+            // list snapshot for B was in flight: never attach A's mark to B's blob IDs,
+            // and mark `viewed_stale` so B's diff load fetches B's post-mutation flags.
+            self.hint_viewed = None;
+            self.viewed_stale = true;
+            changed = true;
+        } else {
+            let next_viewed = (entry.viewed, entry.changed_since_viewed);
+            self.hint_viewed = Some(next_viewed);
+            self.viewed_stale = false;
+            if was_stale
+                || prev_old != entry.old_blob_id
+                || prev_new != entry.new_blob_id
+                || prev_viewed != Some(next_viewed)
+            {
+                *viewed_revision += 1;
+                self.latest_viewed = Some((
+                    *viewed_revision,
+                    entry.old_blob_id.clone(),
+                    entry.new_blob_id.clone(),
+                    entry.viewed,
+                    entry.changed_since_viewed,
+                ));
+                changed = true;
+            }
+            if let FileTabDiff::Loaded(loaded) = &mut self.diff
+                && loaded.old_blob_id == entry.old_blob_id
+                && loaded.new_blob_id == entry.new_blob_id
+            {
+                loaded.set_viewed_state(entry.viewed, entry.changed_since_viewed, cx);
+                changed = true;
+            }
+        }
+        changed
+    }
 }
 
 /// A Markdown file's page and the local images it shows.
 type Rendered = (Arc<Page>, HashMap<String, Arc<gpui::Image>>);
 
 type Stamp = (u64, Option<chrono::DateTime<chrono::Utc>>);
-
-enum Read {
-    Text(Arc<Document>, Option<Rendered>, Stamp),
-    /// The text still has the stamp the read was told about.
-    Unchanged,
-    Binary(u64),
-    TooLarge(u64),
-    Missing,
-}
 
 /// How often an open ignored file is read again: the watcher stays quiet about
 /// ignored paths, where a build changes thousands.
@@ -93,70 +560,33 @@ struct Find {
     field: Entity<TextField>,
     query: FileQuery,
     found: Found,
-    /// The text `found` was searched in; its matches are byte ranges there,
-    /// so they apply to no other.
     searched: Option<Arc<Document>>,
     current: Option<usize>,
-    /// The newest search sent, numbered by the viewer so a reply for a
-    /// closed bar never passes for one of the bar reopened.
     search: u64,
     _observe: Subscription,
 }
 
-#[derive(Default)]
-pub(super) struct Viewer {
-    pub(super) tabs: FileTabs,
-    pub(super) files: HashMap<String, OpenFile>,
-    /// The tree toggle: whether the tree shows beside an open file.
-    pub(super) tree_hidden: bool,
-    /// How the owner widened the panel for an open file this frame; `None`
-    /// leaves the tree its room.
-    pub(super) widened: Option<Widened>,
-    next_read: u64,
-    next_search: u64,
-    find: Option<Find>,
-    list_open: bool,
-    open_in_open: bool,
-    strip: ScrollHandle,
-    list_anchor: Rc<Cell<Bounds<Pixels>>>,
-    open_in_anchor: Rc<Cell<Bounds<Pixels>>>,
-    /// The file to scroll into view in the tree once its folder lists.
-    pub(super) reveal: Option<String>,
-    /// Holds searches back, for a test to look between a reload and its search.
-    #[cfg(test)]
-    pub(super) hold_search: bool,
-    /// What would have opened outside the app, for tests.
-    #[cfg(test)]
-    pub(super) launched: Vec<(Option<FileLinkEditor>, PathBuf, Option<u32>)>,
-    /// The URLs links would have opened in the browser, for tests.
-    #[cfg(test)]
-    pub(super) opened_urls: Vec<String>,
+fn subject_protocol(context: &PanelContext) -> FilesSubject {
+    match &context.subject {
+        PanelSubject::Session(id) => FilesSubject::Session(id.clone()),
+        PanelSubject::Mission(id) => FilesSubject::Mission(id.clone()),
+    }
 }
 
 fn is_markdown(path: &str) -> bool {
     super::highlight::grammar_for_path(path).is_some_and(|grammar| grammar.name == "markdown")
 }
 
-/// A Markdown file's local image, read through runnerd with its bytes;
-/// `None` leaves its alt text showing.
-fn read_image(
-    client: &runner_core::protocol::DaemonClient,
-    root: &std::path::Path,
-    path: &str,
-) -> Option<Arc<gpui::Image>> {
-    let format = markdown::image_format(path)?;
-    let bytes = match client.files_read(root, path, true).ok()? {
-        FileContent::Text { bytes, .. } => bytes.0,
-        FileContent::Binary {
-            bytes: Some(bytes), ..
-        } => bytes.0,
-        _ => return None,
-    };
-    Some(Arc::new(gpui::Image::from_bytes(format, bytes)))
+fn is_svg(path: &str) -> bool {
+    markdown::image_format(path) == Some(gpui::ImageFormat::Svg)
+}
+
+fn raster_image_format(path: &str) -> Option<gpui::ImageFormat> {
+    markdown::image_format(path).filter(|&fmt| fmt != gpui::ImageFormat::Svg)
 }
 
 /// `bytes` for people: `512 B`, `1.2 MB`, `214 MB`.
-pub(super) fn format_size(bytes: u64) -> String {
+pub(crate) fn format_size(bytes: u64) -> String {
     let mut value = bytes as f64;
     let mut unit = "B";
     for next in ["KB", "MB", "GB"] {
@@ -175,694 +605,315 @@ pub(super) fn format_size(bytes: u64) -> String {
     }
 }
 
-impl FilesView {
-    /// Redraws the tree and every open file when Settings → Side panel →
-    /// Files changes what they draw with.
-    pub(super) fn settings_changed(&mut self, cx: &mut Context<Self>) {
-        let look = super::Look::current(cx);
-        if look == self.look {
-            return;
+pub(crate) struct UnifiedViewer {
+    context: PanelContext,
+    client: DaemonClient,
+    pub(crate) root_focus: FocusHandle,
+    pub(crate) viewer_focus: FocusHandle,
+    _focus_lost: Option<Subscription>,
+    root: Option<FilesRoot>,
+    generation: u64,
+    shown: bool,
+    rail_watches: bool,
+    changes_rail_shown: bool,
+    watched: Option<PathBuf>,
+    watch_chain: Option<Task<()>>,
+    ignored_refresh: Option<Task<()>>,
+    status: Option<Arc<PreparedStatus>>,
+    status_stale: bool,
+    uncommitted_files: Option<HashMap<String, ChangedFile>>,
+    uncommitted_seq: u64,
+    non_uncommitted_seq: u64,
+    pub(crate) tabs: FileTabs,
+    pub(super) docs: HashMap<TabKey, OpenDocument>,
+    pub(crate) tree_hidden: bool,
+    pub(crate) widened: Option<Widened>,
+    pub(crate) maximized: bool,
+    pub(crate) on_request_maximize: Option<PanelMaximizeCallback>,
+    pub(super) diff_mode_pref: DiffViewMode,
+    pub(super) look: Option<super::Look>,
+    owner: Option<EntityId>,
+    reported: (Option<bool>, bool, bool),
+    pending_restore: Option<SavedViewerState>,
+    pub(crate) tree_resizing: bool,
+    next_read: u64,
+    next_diff_read: u64,
+    next_hunk_read: u64,
+    next_search: u64,
+    viewed_revision: u64,
+    find: Option<Find>,
+    list_open: bool,
+    open_in_open: bool,
+    strip: ScrollHandle,
+    list_anchor: Rc<Cell<Bounds<Pixels>>>,
+    open_in_anchor: Rc<Cell<Bounds<Pixels>>>,
+    chrome: ViewerChrome,
+    _hub: Subscription,
+    _settings: Subscription,
+    #[cfg(test)]
+    pub(super) resolve_gate: Option<futures::channel::oneshot::Receiver<()>>,
+    #[cfg(test)]
+    pub(super) hold_search: bool,
+    #[cfg(test)]
+    pub(super) hold_diffs: bool,
+    #[cfg(test)]
+    pub(super) held_diffs: Vec<futures::channel::oneshot::Sender<()>>,
+    #[cfg(test)]
+    pub(super) hold_uncommitted_lists: bool,
+    #[cfg(test)]
+    pub(super) held_uncommitted_lists: Vec<futures::channel::oneshot::Sender<()>>,
+    #[cfg(test)]
+    pub(super) hold_non_uncommitted_refreshes: bool,
+    #[cfg(test)]
+    pub(super) held_non_uncommitted_refreshes: Vec<futures::channel::oneshot::Sender<()>>,
+    #[cfg(test)]
+    pub(super) fail_next_viewed_write: Option<String>,
+    #[cfg(test)]
+    pub(super) launched: Vec<(Option<FileLinkEditor>, PathBuf, Option<u32>)>,
+    #[cfg(test)]
+    pub(super) opened_urls: Vec<String>,
+}
+
+impl UnifiedViewer {
+    #[cfg_attr(test, allow(dead_code))]
+    pub(crate) fn new(context: PanelContext, cx: &mut Context<Self>) -> Self {
+        #[cfg(test)]
+        {
+            Self::new_with_resolve_gate(context, None, cx)
         }
-        self.look = look;
-        for file in self.viewer.files.values() {
-            if let Content::Text(view) | Content::Deleted(Some(view)) = &file.content {
-                view.update(cx, |_, cx| cx.notify());
-            }
-            if let Some(rendered) = &file.rendered {
-                rendered.update(cx, |_, cx| cx.notify());
-            }
-        }
-        cx.notify();
-    }
-
-    pub(super) fn has_tabs(&self) -> bool {
-        !self.viewer.tabs.is_empty()
-    }
-
-    /// Opens `path` in a tab of its own, or switches to its tab.
-    pub(crate) fn open_file(&mut self, path: String, cx: &mut Context<Self>) {
-        let new = self.viewer.tabs.open(&path);
-        self.after_open(path, new, cx);
-    }
-
-    /// A ⌘-clicked link in a terminal: `path` in its tab, at `line`. A
-    /// Markdown file cited at a line shows its source there.
-    pub(super) fn open_cited(&mut self, path: String, line: Option<u32>, cx: &mut Context<Self>) {
-        self.open_file(path.clone(), cx);
-        if let Some(file) = self.viewer.files.get_mut(&path) {
-            file.line = line;
-            if line.is_some() && is_markdown(&path) {
-                file.source = true;
-            }
-        }
-        self.show_line(&path, cx);
-    }
-
-    /// Scrolls to the line a link cited once the file's text is in.
-    fn show_line(&mut self, path: &str, cx: &mut Context<Self>) {
-        let Some(file) = self.viewer.files.get_mut(path) else {
-            return;
-        };
-        let Content::Text(view) = &file.content else {
-            return;
-        };
-        if let Some(line) = file.line.take() {
-            view.update(cx, |view, cx| view.go_to_line(line, cx));
-        }
-        cx.notify();
-    }
-
-    fn after_open(&mut self, path: String, new: bool, cx: &mut Context<Self>) {
-        if new {
-            let source = super::settings(cx)
-                .is_some_and(|settings| settings.markdown_open_as == MarkdownOpenAs::Source);
-            self.viewer.files.insert(
-                path.clone(),
-                OpenFile {
-                    content: Content::Loading,
-                    read: 0,
-                    reading: false,
-                    stamp: None,
-                    ignored: false,
-                    rendered: None,
-                    source,
-                    line: None,
-                },
-            );
-            self.note_ignored_tabs();
-            self.read_file(path.clone(), cx);
-        }
-        self.tab_shown(cx);
-    }
-
-    /// The active tab changed: scroll it into the strip, reveal its file in
-    /// the tree and search it when find is open.
-    fn tab_shown(&mut self, cx: &mut Context<Self>) {
-        let Some(index) = self.viewer.tabs.active_index() else {
-            self.viewer.find = None;
-            cx.notify();
-            return;
-        };
-        self.viewer.strip.scroll_to_item(index);
-        let path = self.viewer.tabs.tabs()[index].path.clone();
-        if let Some(tree) = self.tree_mut() {
-            let moved = tree.reveal(&path);
-            self.viewer.reveal = Some(path);
-            self.after_move(moved, cx);
-        }
-        if let Some(path) = self.viewer.tabs.active().map(|tab| tab.path.clone()) {
-            self.refresh_ignored(path, cx);
-        }
-        self.search(cx);
-        cx.notify();
-    }
-
-    pub(super) fn activate_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        self.viewer.tabs.activate(index);
-        self.tab_shown(cx);
-    }
-
-    pub(super) fn cycle_tab(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.viewer.tabs.cycle(back);
-        self.tab_shown(cx);
-        self.keep_focus(window, cx);
-    }
-
-    /// Whether the tree is drawn: always without a file open, and beside
-    /// one while its toggle is on, which the owner's layout follows
-    /// (Jason, 2026-11-05).
-    pub(super) fn tree_shown(&self) -> bool {
-        !self.shows_file_area()
-            || (!self.viewer.tree_hidden && self.viewer.widened.is_none_or(|widened| widened.tree))
-    }
-
-    /// Keeps focus on something drawn inside the view, so its keys keep
-    /// working: the tree while it shows and has focus, else the active
-    /// file's code, else the viewer itself, as while a file loads or shows
-    /// a placeholder.
-    pub(super) fn keep_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tree_shown = self.tree_shown();
-        if tree_shown && self.focus.is_focused(window) {
-            return;
-        }
-        if let Some(view) = self.active_view() {
-            view.read(cx).focus_handle().clone().focus(window, cx);
-        } else if let Some(page) = self.active_rendered() {
-            page.read(cx).focus_handle().clone().focus(window, cx);
-        } else if tree_shown {
-            self.focus.focus(window, cx);
-        } else {
-            self.viewer_focus.focus(window, cx);
+        #[cfg(not(test))]
+        {
+            Self::new_inner(context, cx)
         }
     }
 
-    pub(super) fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(path) = self.viewer.tabs.close(index) {
-            self.viewer.files.remove(&path);
-        }
-        if self.viewer.tabs.is_empty() {
-            self.reset_viewer();
-            self.focus.focus(window, cx);
-        }
-        self.tab_shown(cx);
-        self.keep_focus(window, cx);
-    }
-
-    /// Closes every tab, as when the root changes under them.
-    pub(super) fn reset_viewer(&mut self) {
-        let viewer = std::mem::take(&mut self.viewer);
-        self.viewer = Viewer {
-            tree_hidden: viewer.tree_hidden,
-            widened: viewer.widened,
-            // Reads stay numbered across resets, so a reply for a closed
-            // tab never passes for one of the same file reopened.
-            next_read: viewer.next_read,
-            next_search: viewer.next_search,
-            #[cfg(test)]
-            hold_search: viewer.hold_search,
-            #[cfg(test)]
-            launched: viewer.launched,
-            #[cfg(test)]
-            opened_urls: viewer.opened_urls,
-            ..Viewer::default()
-        };
-    }
-
-    /// Marks the open files the latest status says git ignores.
-    pub(super) fn note_ignored_tabs(&mut self) {
-        let Some(status) = self.tree_ref().and_then(|tree| tree.status()) else {
-            return;
-        };
-        let ignored = self
-            .viewer
-            .files
-            .keys()
-            .filter(|path| status.is_ignored(path))
-            .cloned()
-            .collect::<Vec<_>>();
-        for path in ignored {
-            if let Some(file) = self.viewer.files.get_mut(&path) {
-                file.ignored = true;
-            }
-        }
-    }
-
-    /// Reads `path` again if git has ignored it, unless a read is on its way.
-    fn refresh_ignored(&mut self, path: String, cx: &mut Context<Self>) {
-        let Some(file) = self.viewer.files.get(&path) else {
-            return;
-        };
-        if file.ignored && !file.reading {
-            let stamp = file.stamp;
-            self.read_file_since(path, stamp, cx);
-        }
-    }
-
-    /// Keeps the open ignored files current while the view shows.
-    pub(super) fn refresh_ignored_tabs(&self, cx: &mut Context<Self>) -> gpui::Task<()> {
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(IGNORED_REFRESH).await;
-            let refreshed = this.update(cx, |this, cx| {
-                let tabs = this.viewer.tabs.tabs();
-                let paths = tabs.iter().map(|tab| tab.path.clone()).collect::<Vec<_>>();
-                for path in paths {
-                    this.refresh_ignored(path, cx);
-                }
-            });
-            if refreshed.is_err() {
-                break;
-            }
-        })
-    }
-
-    /// Resolving the root again drops the replies on their way, so reads
-    /// still waiting for one go out again.
-    pub(super) fn read_again_after_resolve(&mut self, cx: &mut Context<Self>) {
-        let waiting = self
-            .viewer
-            .files
-            .iter()
-            .filter(|(_, file)| file.reading)
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        for path in waiting {
-            self.read_file(path, cx);
-        }
-    }
-
-    fn read_file(&mut self, path: String, cx: &mut Context<Self>) {
-        self.read_file_since(path, None, cx);
-    }
-
-    fn read_file_since(&mut self, path: String, since: Option<Stamp>, cx: &mut Context<Self>) {
-        let Some(root) = self.root_path().map(PathBuf::from) else {
-            return;
-        };
-        self.viewer.next_read += 1;
-        let read = self.viewer.next_read;
-        if let Some(file) = self.viewer.files.get_mut(&path) {
-            file.read = read;
-            file.reading = true;
-        }
-        let relative = path.clone();
-        let markdown = is_markdown(&path);
-        self.request(
-            cx,
-            move |client| {
-                Ok(match client.files_read(&root, &relative, false)? {
-                    FileContent::Text { size, modified, .. } if since == Some((size, modified)) => {
-                        Read::Unchanged
-                    }
-                    FileContent::Text {
-                        bytes,
-                        size,
-                        modified,
-                    } => {
-                        let document = Arc::new(Document::decode(&bytes.0));
-                        let rendered = markdown.then(|| {
-                            let page = Page::parse(document.text(), &relative);
-                            let images = page
-                                .images()
-                                .into_iter()
-                                .filter_map(|image| {
-                                    let decoded = read_image(client, &root, &image)?;
-                                    Some((image, decoded))
-                                })
-                                .collect();
-                            (Arc::new(page), images)
-                        });
-                        Read::Text(document, rendered, (size, modified))
-                    }
-                    FileContent::Binary { size, .. } => Read::Binary(size),
-                    FileContent::TooLarge { size } => Read::TooLarge(size),
-                    FileContent::Missing => Read::Missing,
-                })
-            },
-            move |this, result, cx| this.apply_read(path, read, result, cx),
-        );
-    }
-
-    fn apply_read(
-        &mut self,
-        path: String,
-        read: u64,
-        result: Result<Read, runner_core::protocol::ClientError>,
+    #[cfg(test)]
+    pub(crate) fn new_with_resolve_gate(
+        context: PanelContext,
+        resolve_gate: Option<futures::channel::oneshot::Receiver<()>>,
         cx: &mut Context<Self>,
-    ) {
-        let open_line = self.open_line_handler(path.clone(), cx);
-        let open_link = self.open_link_handler(cx);
-        let active = self
-            .viewer
-            .tabs
-            .active()
-            .is_some_and(|tab| tab.path == path);
-        let Some(file) = self.viewer.files.get_mut(&path) else {
-            return;
-        };
-        if file.read != read {
-            return;
-        }
-        file.reading = false;
-        let same = match (&result, &file.content) {
-            (Ok(Read::Unchanged), _) | (Ok(Read::Missing), Content::Deleted(_)) => true,
-            (Ok(Read::Binary(new)), Content::Binary { size })
-            | (Ok(Read::TooLarge(new)), Content::TooLarge { size }) => new == size,
-            _ => false,
-        };
-        if same {
-            return;
-        }
-        file.stamp = match &result {
-            Ok(Read::Text(_, _, stamp)) => Some(*stamp),
-            _ => None,
-        };
-        let previous = std::mem::replace(&mut file.content, Content::Loading);
-        let kept = match previous {
-            Content::Text(view) | Content::Deleted(Some(view)) => Some(view),
-            _ => None,
-        };
-        if let Ok(Read::Text(_, Some((page, images)), _)) = &result {
-            let (page, images) = (page.clone(), images.clone());
-            match &file.rendered {
-                Some(view) => view.update(cx, |view, cx| {
-                    view.set_page(page, images, cx);
-                    view.set_deleted(false, cx);
-                }),
-                None => {
-                    let relative = path.clone();
-                    file.rendered = Some(cx.new(|cx| {
-                        let mut view = MarkdownView::new(page, relative, images, cx);
-                        view.set_open_link(open_link);
-                        view
-                    }));
-                }
-            }
-        }
-        if let (Ok(Read::Missing), Some(view)) = (&result, &file.rendered) {
-            view.update(cx, |view, cx| view.set_deleted(true, cx));
-        }
-        file.content = match result {
-            Ok(Read::Text(document, ..)) => match kept {
-                Some(view) => {
-                    view.update(cx, |view, cx| {
-                        view.set_document(document, cx);
-                        view.set_deleted(false, cx);
-                    });
-                    Content::Text(view)
-                }
-                None => Content::Text(cx.new(|cx| {
-                    let mut view =
-                        CodeView::new(document, super::highlight::grammar_for_path(&path), cx);
-                    view.set_open_line(open_line);
-                    view
-                })),
-            },
-            // Handled above, with the tab left as it is.
-            Ok(Read::Unchanged) => unreachable!(),
-            Ok(Read::Binary(size)) => Content::Binary { size },
-            Ok(Read::TooLarge(size)) => Content::TooLarge { size },
-            Ok(Read::Missing) => {
-                if let Some(view) = &kept {
-                    view.update(cx, |view, cx| view.set_deleted(true, cx));
-                }
-                if active {
-                    self.viewer.open_in_open = false;
-                }
-                Content::Deleted(kept)
-            }
-            Err(error) => Content::Failed(error.to_string().into()),
-        };
-        self.show_line(&path, cx);
-        if active {
-            self.search(cx);
-        }
-        cx.notify();
+    ) -> Self {
+        Self::new_inner(context, resolve_gate, cx)
     }
 
-    /// Reads again every open file `changed` names, or all of them when the
-    /// whole root changed.
-    pub(super) fn reload_changed(
-        &mut self,
-        changed: Option<&FilesChanged>,
+    fn new_inner(
+        context: PanelContext,
+        #[cfg(test)] resolve_gate: Option<futures::channel::oneshot::Receiver<()>>,
         cx: &mut Context<Self>,
-    ) {
-        let rescan = changed.is_none_or(|changed| changed.paths.is_empty());
-        let paths = self
-            .viewer
-            .tabs
-            .tabs()
-            .iter()
-            .map(|tab| tab.path.clone())
-            .filter(|path| {
-                rescan
-                    || changed.is_some_and(|changed| {
-                        changed.paths.iter().any(|changed| {
-                            changed == path
-                                || path
-                                    .strip_prefix(changed.as_str())
-                                    .is_some_and(|rest| rest.starts_with('/'))
-                        })
-                    })
+    ) -> Self {
+        let client = crate::app_store::global_app_store(cx)
+            .read(cx)
+            .client
+            .clone();
+        let hub = super::hub(&client, cx);
+        let hub_subscription = cx.subscribe(&hub, |this, _: Entity<FilesHub>, event, cx| {
+            this.on_files_event(event, cx)
+        });
+        let store = crate::app_store::global_app_store(cx);
+        let settings_subscription = cx.observe(&store, |this, _, cx| this.settings_changed(cx));
+        let mut viewer = Self {
+            context,
+            client,
+            root_focus: cx.focus_handle(),
+            viewer_focus: cx.focus_handle(),
+            _focus_lost: None,
+            root: None,
+            generation: 0,
+            shown: false,
+            rail_watches: false,
+            changes_rail_shown: false,
+            watched: None,
+            watch_chain: None,
+            ignored_refresh: None,
+            status: None,
+            status_stale: true,
+            uncommitted_files: None,
+            uncommitted_seq: 0,
+            non_uncommitted_seq: 0,
+            tabs: FileTabs::default(),
+            docs: HashMap::new(),
+            tree_hidden: false,
+            widened: None,
+            maximized: false,
+            on_request_maximize: None,
+            diff_mode_pref: super::settings(cx)
+                .map_or(DiffViewMode::Unified, |settings| settings.changes_diff_mode),
+            look: super::Look::current(cx),
+            owner: None,
+            reported: (None, false, false),
+            pending_restore: None,
+            tree_resizing: false,
+            next_read: 0,
+            next_diff_read: 0,
+            next_hunk_read: 0,
+            next_search: 0,
+            viewed_revision: 0,
+            find: None,
+            list_open: false,
+            open_in_open: false,
+            strip: ScrollHandle::new(),
+            list_anchor: Rc::default(),
+            open_in_anchor: Rc::default(),
+            chrome: ViewerChrome::default(),
+            _hub: hub_subscription,
+            _settings: settings_subscription,
+            #[cfg(test)]
+            resolve_gate,
+            #[cfg(test)]
+            hold_search: false,
+            #[cfg(test)]
+            hold_diffs: false,
+            #[cfg(test)]
+            held_diffs: Vec::new(),
+            #[cfg(test)]
+            hold_uncommitted_lists: false,
+            #[cfg(test)]
+            held_uncommitted_lists: Vec::new(),
+            #[cfg(test)]
+            hold_non_uncommitted_refreshes: false,
+            #[cfg(test)]
+            held_non_uncommitted_refreshes: Vec::new(),
+            #[cfg(test)]
+            fail_next_viewed_write: None,
+            #[cfg(test)]
+            launched: Vec::new(),
+            #[cfg(test)]
+            opened_urls: Vec::new(),
+        };
+        viewer.resolve(cx);
+        cx.on_release(|this: &mut Self, cx| {
+            for doc in this.docs.values() {
+                doc.drop_image_textures(None, cx);
+            }
+            let previous = this.watch_chain.take();
+            let root = this.watched.take();
+            let client = this.client.clone();
+            cx.background_spawn(async move {
+                if let Some(previous) = previous {
+                    previous.await;
+                }
+                if let Some(root) = root {
+                    let _ = client.files_unwatch(&root);
+                }
             })
-            .collect::<Vec<_>>();
-        for path in paths {
-            self.read_file(path, cx);
-        }
+            .detach();
+        })
+        .detach();
+        viewer
     }
 
-    pub(super) fn after_listing(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.viewer.reveal.clone() else {
+    pub(crate) fn set_context(&mut self, context: PanelContext, cx: &mut Context<Self>) {
+        if self.context == context {
             return;
-        };
-        let Some(index) = self
-            .tree_ref()
-            .and_then(|tree| tree.rows().iter().position(|row| row.path == path))
-        else {
-            return;
-        };
-        self.viewer.reveal = None;
-        self.scroll
-            .scroll_to_item(index, gpui::ScrollStrategy::Nearest);
+        }
+        let moved =
+            self.context.remote != context.remote || self.context.project != context.project;
+        self.context = context;
+        if moved {
+            self.resolve(cx);
+        }
         cx.notify();
     }
 
-    /// The active file's code view, unless it shows its rendered page.
-    fn active_view(&self) -> Option<&Entity<CodeView>> {
-        let tab = self.viewer.tabs.active()?;
-        let file = self.viewer.files.get(&tab.path)?;
-        if self.shows_rendered(file) {
+    pub(crate) fn set_owner(&mut self, owner: Option<EntityId>) {
+        self.owner = owner;
+    }
+
+    pub(crate) fn set_chrome(&mut self, chrome: ViewerChrome) {
+        self.chrome = chrome;
+    }
+
+    pub(super) fn notify_owner(&self, cx: &mut Context<Self>) {
+        if let Some(owner) = self.owner {
+            cx.defer(move |cx| cx.notify(owner));
+        }
+    }
+
+    pub(crate) fn set_widened(&mut self, widened: Option<Widened>, cx: &mut Context<Self>) {
+        if self.widened != widened {
+            self.widened = widened;
+            self.sync_effective_diff_mode(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_maximized(&mut self, maximized: bool, cx: &mut Context<Self>) {
+        if self.maximized != maximized {
+            self.maximized = maximized;
+            self.sync_effective_diff_mode(cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_on_request_maximize(&mut self, handler: Option<PanelMaximizeCallback>) {
+        self.on_request_maximize = handler;
+    }
+
+    pub(crate) fn has_tabs(&self) -> bool {
+        !self.tabs.is_empty()
+    }
+
+    pub(crate) fn widening(&self) -> Option<bool> {
+        if self.context.remote {
             return None;
         }
-        match &file.content {
-            Content::Text(view) | Content::Deleted(Some(view)) => Some(view),
-            _ => None,
+        if self.has_tabs() {
+            return Some(!self.tree_hidden);
+        }
+        if self.root.is_none() {
+            return self
+                .pending_restore
+                .as_ref()
+                .filter(|saved| !saved.tabs.is_empty())
+                .map(|saved| !saved.tree_hidden);
+        }
+        None
+    }
+
+    pub(crate) fn root_path(&self) -> Option<&Path> {
+        self.root.as_ref().map(|r| r.path.as_path())
+    }
+
+    pub(crate) fn changes_root_is_git(&self) -> Option<bool> {
+        if self.context.remote {
+            return Some(true);
+        }
+        self.root.as_ref().map(|root| root.git.is_some())
+    }
+
+    pub(crate) fn root_has_head(&self) -> bool {
+        self.root
+            .as_ref()
+            .and_then(|r| r.git.as_ref())
+            .is_some_and(|g| g.commit.is_some())
+    }
+
+    pub(crate) fn has_dirty_changes(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| s.status.changed > 0)
+    }
+
+    /// Authoritative live dirty flag while `UnifiedViewer` itself owns the watch
+    /// (e.g., mission on Sessions or rail hidden while viewing a document).
+    pub(crate) fn fresh_dirty_changes(&self) -> Option<bool> {
+        if !self.shown || self.rail_watches || self.status_stale || self.watched.is_none() {
+            return None;
+        }
+        match &self.root {
+            Some(root) if root.git.is_some() => self.status.as_ref().map(|s| s.status.changed > 0),
+            Some(_) => Some(false),
+            None => None,
         }
     }
 
-    fn shows_rendered(&self, file: &OpenFile) -> bool {
-        file.rendered.is_some()
-            && !file.source
-            && matches!(file.content, Content::Text(_) | Content::Deleted(Some(_)))
-    }
-
-    /// The active file's rendered page, while it shows.
-    fn active_rendered(&self) -> Option<&Entity<MarkdownView>> {
-        let tab = self.viewer.tabs.active()?;
-        let file = self.viewer.files.get(&tab.path)?;
-        self.shows_rendered(file)
-            .then_some(file.rendered.as_ref())
-            .flatten()
-    }
-
-    /// Whether the active file is Markdown with a page, and if so whether
-    /// it shows its source.
-    fn active_markdown(&self) -> Option<bool> {
-        let tab = self.viewer.tabs.active()?;
-        let file = self.viewer.files.get(&tab.path)?;
-        file.rendered.as_ref().map(|_| file.source)
-    }
-
-    /// `</>`: the active Markdown file's source, or its page again. A
-    /// deleted file stays as it is: closing is its only action.
-    fn toggle_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(source) = self.active_markdown() else {
-            return;
+    pub(crate) fn has_uncommitted_diff(&self, path: &str) -> Option<bool> {
+        let Some(root) = &self.root else {
+            return Some(false);
         };
-        if self.active_deleted() {
-            return;
+        if root.git.is_none() {
+            return Some(false);
         }
-        if source {
-            // Find searches the source: it closes with it.
-            if let Some(view) = self.active_view().cloned() {
-                view.update(cx, |view, cx| view.set_find(Arc::default(), None, cx));
-            }
-            self.viewer.find = None;
-        }
-        if let Some(file) = self
-            .viewer
-            .tabs
-            .active()
-            .and_then(|tab| self.viewer.files.get_mut(&tab.path))
-        {
-            file.source = !source;
-        }
-        self.search(cx);
-        self.keep_focus(window, cx);
-        cx.notify();
-    }
-
-    fn open_link_handler(&self, cx: &mut Context<Self>) -> markdown::OpenLink {
-        let root = cx.weak_entity();
-        Rc::new(move |target, _, cx| {
-            let _ = root.update(cx, |this, cx| this.open_link(target, cx));
-        })
-    }
-
-    /// A link in a rendered page: a URL in the browser, a file in the root
-    /// in a tab of its own.
-    fn open_link(&mut self, target: LinkTarget, cx: &mut Context<Self>) {
-        if self.active_deleted() {
-            return;
-        }
-        match target {
-            LinkTarget::Url(url) => {
-                #[cfg(test)]
-                self.viewer.opened_urls.push(url);
-                #[cfg(not(test))]
-                cx.open_url(&url);
-            }
-            LinkTarget::File(path) => self.open_file(path, cx),
-            LinkTarget::None => {}
-        }
-    }
-
-    fn active_deleted(&self) -> bool {
-        self.viewer.tabs.active().is_some_and(|tab| {
-            matches!(
-                self.viewer.files.get(&tab.path).map(|file| &file.content),
-                Some(Content::Deleted(_))
-            )
-        })
-    }
-
-    /// Zoom in and out in the Files view: with focus in the viewer, its text a
-    /// pixel larger or smaller within the terminal's range; from the tree, its
-    /// header or the picker, the app's own zoom.
-    pub(super) fn zoom(
-        &mut self,
-        step: i16,
-        app: Box<dyn gpui::Action>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.viewer_focus.contains_focused(window, cx) {
-            self.zoom_text(step, cx);
-        } else {
-            window.dispatch_action(app, cx);
-        }
-    }
-
-    fn zoom_text(&mut self, step: i16, cx: &mut Context<Self>) {
-        use crate::app_settings::{TERMINAL_FONT_SIZE_MAX, TERMINAL_FONT_SIZE_MIN};
-        crate::app_store::global_app_store(cx).update(cx, |store, cx| {
-            store.update_settings(
-                |settings| {
-                    let size = Some(
-                        settings
-                            .files_font_size()
-                            .saturating_add_signed(step)
-                            .clamp(TERMINAL_FONT_SIZE_MIN, TERMINAL_FONT_SIZE_MAX),
-                    );
-                    let changed = settings.files_font_size != size;
-                    settings.files_font_size = size;
-                    changed
-                },
-                true,
-                cx,
-            );
-        });
-    }
-}
-
-#[cfg(test)]
-impl FilesView {
-    pub(crate) fn open_tabs(&self) -> Vec<String> {
-        self.viewer
-            .tabs
-            .tabs()
-            .iter()
-            .map(|tab| tab.path.clone())
-            .collect()
-    }
-
-    pub(crate) fn active_tab(&self) -> Option<String> {
-        self.viewer.tabs.active().map(|tab| tab.path.clone())
-    }
-
-    pub(crate) fn code_view(&self) -> Option<Entity<CodeView>> {
-        self.active_view().cloned()
-    }
-
-    pub(crate) fn read_seq(&self, path: &str) -> Option<u64> {
-        self.viewer.files.get(path).map(|file| file.read)
-    }
-
-    /// A read's reply arriving with `text`, as the daemon would send it.
-    pub(crate) fn reply_text(&mut self, path: &str, read: u64, text: &str, cx: &mut Context<Self>) {
-        let document = Arc::new(Document::decode(text.as_bytes()));
-        self.apply_read(
-            path.to_owned(),
-            read,
-            Ok(Read::Text(document, None, (text.len() as u64, None))),
-            cx,
-        );
-    }
-
-    pub(crate) fn reading(&self, path: &str) -> bool {
-        self.viewer.files.get(path).is_some_and(|file| file.reading)
-    }
-
-    pub(crate) fn last_search(&self) -> Option<u64> {
-        self.viewer.find.as_ref().map(|find| find.search)
-    }
-
-    /// A search's reply arriving with `count` matches on the first line.
-    pub(crate) fn reply_search(&mut self, search: u64, count: usize, cx: &mut Context<Self>) {
-        let Some(searched) = self
-            .active_view()
-            .map(|view| view.read(cx).document().clone())
-        else {
-            return;
-        };
-        let matches = (0..count)
-            .map(|index| super::document::FileMatch {
-                line: 0,
-                range: index..index + 1,
-            })
-            .collect();
-        self.apply_search(search, searched, Found::Matches(matches, false), 0, cx);
-    }
-
-    pub(crate) fn reply_binary(
-        &mut self,
-        path: &str,
-        read: u64,
-        size: u64,
-        cx: &mut Context<Self>,
-    ) {
-        self.apply_read(path.to_owned(), read, Ok(Read::Binary(size)), cx);
-    }
-
-    pub(crate) fn hold_search(&mut self, hold: bool, cx: &mut Context<Self>) {
-        self.viewer.hold_search = hold;
-        if !hold {
-            self.search(cx);
-        }
-    }
-
-    pub(crate) fn step(&mut self, next: bool, cx: &mut Context<Self>) {
-        self.step_find(next, cx);
-    }
-
-    pub(crate) fn launched(&self) -> Vec<(Option<FileLinkEditor>, PathBuf, Option<u32>)> {
-        self.viewer.launched.clone()
-    }
-
-    pub(crate) fn rendered_view(&self) -> Option<Entity<MarkdownView>> {
-        self.active_rendered().cloned()
-    }
-
-    pub(crate) fn opened_urls(&self) -> Vec<String> {
-        self.viewer.opened_urls.clone()
-    }
-
-    /// Follows `href` as a click on it in the active rendered page would.
-    pub(crate) fn follow_link(&mut self, href: &str, cx: &mut Context<Self>) {
-        let Some(from) = self.active_tab() else {
-            return;
-        };
-        self.open_link(markdown::route(href, &from), cx);
-    }
-
-    pub(crate) fn find_state(&self) -> Option<(Option<String>, Option<usize>)> {
-        let find = self.viewer.find.as_ref()?;
-        Some((
-            Self::find_count(find).map(|(label, _)| label.to_string()),
-            find.current,
-        ))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::format_size;
-
-    #[test]
-    fn sizes_read_as_people_write_them() {
-        assert_eq!(format_size(512), "512 B");
-        assert_eq!(format_size(1_258_291), "1.2 MB");
-        assert_eq!(format_size(224_395_264), "214 MB");
-        assert_eq!(format_size(12 * 1024), "12 KB");
-        assert_eq!(format_size(10 * 1024 * 1024), "10 MB");
+        self.uncommitted_files
+            .as_ref()
+            .map(|files| files.contains_key(path))
     }
 }

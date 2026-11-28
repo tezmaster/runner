@@ -1,7 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash as _, Hasher as _};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures::{FutureExt as _, StreamExt as _};
@@ -23,11 +24,14 @@ use crate::theme::{DarkTheme, LightTheme};
 mod command_default;
 mod mcp_removal;
 mod skill_defaults;
+mod window_sync;
+mod worktrees;
 pub(crate) use command_default::{
-    mark_command_install_initialized, run_user_command_action, CommandInstallSupport,
+    mark_command_install_initialized, run_user_command_action_serialized, CommandInstallSupport,
     UserCommandAction,
 };
 pub(crate) use skill_defaults::RunnerSkillStatus;
+pub(crate) use worktrees::WorktreeQueryKey;
 
 #[derive(Clone)]
 pub(crate) struct GlobalAppStore(pub(crate) Entity<AppStore>);
@@ -36,20 +40,24 @@ impl Global for GlobalAppStore {}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StoreRefreshKind {
+    Windows,
     Activity,
     Nodes,
     Missions,
     Runtimes,
+    Onboarding,
+    Telemetry,
     All,
 }
 
 impl StoreRefreshKind {
     pub(crate) fn for_event(event: &AppEvent) -> Option<Self> {
         match event.name.as_str() {
+            "window_focus_map" => Some(Self::Windows),
             "runtime/changed" => Some(Self::Runtimes),
-            "claude_accounts/changed" | "usage/updated" | "window_focus_map" | "session/status" => {
-                Some(Self::Activity)
-            }
+            "onboarding/changed" => Some(Self::Onboarding),
+            "telemetry/changed" => Some(Self::Telemetry),
+            "claude_accounts/changed" | "usage/updated" | "session/status" => Some(Self::Activity),
             "chat/tab-attention-changed" | "chat/layout-changed" => Some(Self::Nodes),
             "event/appended"
                 if event
@@ -120,6 +128,9 @@ pub(crate) struct StoreRevisions {
     pub(crate) full_refresh: u64,
     pub(crate) error: u64,
     pub(crate) restart: u64,
+    pub(crate) onboarding: u64,
+    pub(crate) telemetry: u64,
+    pub(crate) worktrees: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -208,7 +219,7 @@ impl TerminalSettingsSnapshot {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct MissionSettingsSnapshot {
-    rail_open: bool,
+    show_side_panel: bool,
     rail_width: u32,
     fingerprint: u64,
 }
@@ -217,10 +228,10 @@ impl From<&AppSettings> for MissionSettingsSnapshot {
     fn from(settings: &AppSettings) -> Self {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         settings.last_mission_terminal_ids.hash(&mut hasher);
-        settings.info_view.hash(&mut hasher);
         settings.files_view.hash(&mut hasher);
+        settings.changes_view.hash(&mut hasher);
         Self {
-            rail_open: settings.mission_rail_shown(),
+            show_side_panel: settings.show_side_panel,
             rail_width: settings.mission_rail_width.to_bits(),
             fingerprint: hasher.finish(),
         }
@@ -247,10 +258,9 @@ impl From<&AppSettings> for ShellSettingsSnapshot {
         settings.sidebar_projects_open.hash(&mut hasher);
         settings.sidebar_chats_open.hash(&mut hasher);
         settings.sidebar_collapsed_projects.hash(&mut hasher);
-        settings.chat_panel_open.hash(&mut hasher);
         settings.show_side_panel.hash(&mut hasher);
-        settings.info_view.hash(&mut hasher);
         settings.files_view.hash(&mut hasher);
+        settings.changes_view.hash(&mut hasher);
         settings.file_icons.hash(&mut hasher);
         settings.files_font_family.hash(&mut hasher);
         settings.files_font_size.hash(&mut hasher);
@@ -328,6 +338,7 @@ pub(crate) struct AppStore {
     pub(crate) nodes: Vec<NodeRow>,
     pub(crate) projects: Vec<ProjectRow>,
     pub(crate) missions: Vec<MissionSummary>,
+    pub(crate) mission_sessions: BTreeMap<String, Vec<runner_core::protocol::SessionRow>>,
     pub(crate) session_statuses: BTreeMap<String, runner_core::protocol::status::AgentStatus>,
     pub(crate) session_activity: BTreeMap<String, SessionActivityState>,
     mission_agent_ids: std::collections::BTreeSet<String>,
@@ -340,6 +351,8 @@ pub(crate) struct AppStore {
     pub(crate) claude_accounts: runner_core::protocol::ClaudeAccounts,
     pub(crate) claude_account_usage: BTreeMap<String, runner_core::protocol::RuntimeUsage>,
     pub(crate) file_link_environment: (String, std::collections::HashMap<String, bool>),
+    pub(crate) onboarding: runner_core::protocol::OnboardingStatus,
+    pub(crate) telemetry: Option<runner_core::protocol::TelemetryStatus>,
     command_install_support: Option<CommandInstallSupport>,
     runner_command_status: Option<runner_core::command_install::RunnerCommandStatus>,
     command_install_requires_escalation: bool,
@@ -352,7 +365,37 @@ pub(crate) struct AppStore {
     pub(crate) daemon_notice: Option<runner_app::lifecycle::DaemonNotice>,
     pub(crate) stopped_session_count: usize,
     pub(crate) restarted_sessions: Option<usize>,
-    _remote_events_task: Task<()>,
+    pub(crate) worktree_checkouts:
+        BTreeMap<WorktreeQueryKey, runner_core::protocol::worktree::WorktreeCheckout>,
+    pub(crate) worktree_extra_keys: BTreeSet<WorktreeQueryKey>,
+    worktree_in_flight: BTreeSet<WorktreeQueryKey>,
+    worktree_refresh_needed: BTreeSet<WorktreeQueryKey>,
+    pub(crate) worktree_auto_bases: BTreeMap<PathBuf, Option<String>>,
+    worktree_base_in_flight: BTreeSet<PathBuf>,
+    worktree_base_refresh_needed: BTreeSet<PathBuf>,
+    watched_worktree_roots: BTreeSet<PathBuf>,
+    worktree_watch_consumers: usize,
+    worktree_watch_task: Option<Task<()>>,
+    window_entries_epoch: u64,
+    session_activity_epoch: u64,
+    node_row_revisions: HashMap<String, u64>,
+    node_viewed_floors: HashMap<String, String>,
+    full_nodes_replaced_revision: u64,
+    desired_skill_enabled: Arc<AtomicBool>,
+    skill_status_seq: Arc<AtomicU64>,
+    applied_skill_status_seq: u64,
+    skill_reconcile_lock: Arc<Mutex<()>>,
+    skill_reconcile_task: Option<Task<()>>,
+    command_install_initialized: Arc<AtomicBool>,
+    command_status_seq: Arc<AtomicU64>,
+    applied_command_status_seq: u64,
+    command_reconcile_lock: Arc<Mutex<()>>,
+    window_coordinator: window_sync::WindowCoordinator,
+    refresh_in_flight: bool,
+    telemetry_refresh_pending: bool,
+    pending_refresh: Option<(StoreRefreshKind, EntityRefreshKind)>,
+    refresh_task: Option<Task<()>>,
+    _tasks: [Task<()>; 5],
 }
 
 impl AppStore {
@@ -441,7 +484,7 @@ impl AppStore {
         let bridge = TerminalBridge::with_session_waker(host.client.clone(), waker)
             .expect("terminal event bridge installation is infallible");
 
-        cx.spawn(async move |weak, cx| {
+        let wake_task = cx.spawn(async move |weak, cx| {
             while let Some(id) = wake_rx.next().await {
                 let mut changed = BTreeSet::from([id]);
                 let delay = cx
@@ -491,11 +534,10 @@ impl AppStore {
                     break;
                 }
             }
-        })
-        .detach();
+        });
 
         let (event_tx, mut event_rx) = futures::channel::mpsc::unbounded::<(
-            StoreRefreshKind,
+            Option<StoreRefreshKind>,
             EntityRefreshKind,
             Option<DaemonEvent>,
         )>();
@@ -504,11 +546,11 @@ impl AppStore {
         #[cfg(test)]
         let client = crate::test_support::client(&core);
         let mut events = client.subscribe();
-        cx.background_spawn(async move {
+        let events_bg_task = cx.background_spawn(async move {
             loop {
                 let refresh = match events.recv().await {
                     Ok(event) if event.name == "daemon/disconnected" => Some((
-                        StoreRefreshKind::All,
+                        Some(StoreRefreshKind::All),
                         EntityRefreshKind::All,
                         Some(DaemonEvent::Disconnected(
                             if event.payload["in_use"].as_bool().unwrap_or(false) {
@@ -521,49 +563,100 @@ impl AppStore {
                         )),
                     )),
                     Ok(event) if event.name == "daemon/reconnected" => Some((
-                        StoreRefreshKind::All,
+                        Some(StoreRefreshKind::All),
                         EntityRefreshKind::All,
                         Some(DaemonEvent::Reconnected),
                     )),
                     Ok(event) if event.name == "daemon/restarted" => Some((
-                        StoreRefreshKind::All,
+                        Some(StoreRefreshKind::All),
                         EntityRefreshKind::All,
                         Some(DaemonEvent::Restarted(
                             event.payload["count"].as_u64().unwrap_or(0) as usize,
                         )),
                     )),
-                    Ok(event) => StoreRefreshKind::for_event(&event)
-                        .map(|store| (store, EntityRefreshKind::for_event(&event), None)),
-                    Err(runner_core::protocol::EventError::Lagged(_)) => {
-                        Some((StoreRefreshKind::All, EntityRefreshKind::All, None))
+                    Ok(event) if event.name == runner_core::protocol::files::FILES_STATUS_EVENT => {
+                        serde_json::from_value::<runner_core::protocol::files::FilesStatusChanged>(
+                            event.payload,
+                        )
+                        .ok()
+                        .map(|changed| {
+                            (
+                                None,
+                                EntityRefreshKind::None,
+                                Some(DaemonEvent::FilesRootChanged(changed.root)),
+                            )
+                        })
                     }
+                    Ok(event)
+                        if event.name == runner_core::protocol::files::FILES_CHANGED_EVENT =>
+                    {
+                        serde_json::from_value::<runner_core::protocol::files::FilesChanged>(
+                            event.payload,
+                        )
+                        .ok()
+                        .filter(|changed| {
+                            changed.folders.iter().any(|folder| folder.is_empty())
+                                && !runner_core::app_paths::is_existing_dir(&changed.root)
+                        })
+                        .map(|changed| {
+                            (
+                                None,
+                                EntityRefreshKind::None,
+                                Some(DaemonEvent::FilesRootChanged(changed.root)),
+                            )
+                        })
+                    }
+                    Ok(event) => StoreRefreshKind::for_event(&event)
+                        .map(|store| (Some(store), EntityRefreshKind::for_event(&event), None)),
+                    Err(runner_core::protocol::EventError::Lagged(_)) => Some((
+                        Some(StoreRefreshKind::All),
+                        EntityRefreshKind::All,
+                        Some(DaemonEvent::Lagged),
+                    )),
                     Err(runner_core::protocol::EventError::Closed) => break,
                 };
                 if refresh.is_some_and(|refresh| event_tx.unbounded_send(refresh).is_err()) {
                     break;
                 }
             }
-        })
-        .detach();
-        cx.spawn(async move |weak, cx| {
+        });
+        let events_fg_task = cx.spawn(async move |weak, cx| {
             while let Some((mut refresh, mut entity_refresh, event)) = event_rx.next().await {
+                let mut telemetry_changed = refresh == Some(StoreRefreshKind::Telemetry);
                 let mut daemon_events = event.into_iter().collect::<Vec<_>>();
                 while let Ok(next) = event_rx.try_recv() {
-                    refresh = refresh.merge(next.0);
+                    if next.0 == Some(StoreRefreshKind::Telemetry) {
+                        telemetry_changed = true;
+                    }
+                    refresh = match (refresh, next.0) {
+                        (Some(a), Some(b)) => Some(a.merge(b)),
+                        (Some(a), None) | (None, Some(a)) => Some(a),
+                        (None, None) => None,
+                    };
                     entity_refresh = entity_refresh.merge(next.1);
                     daemon_events.extend(next.2);
                 }
                 if weak
                     .update(cx, |this, cx| {
+                        let mut notify_for_daemon = false;
+                        let mut reconnected = false;
+                        let mut lagged = false;
+                        let mut files_roots = Vec::new();
+                        if telemetry_changed {
+                            this.telemetry_refresh_pending = true;
+                        }
                         for event in daemon_events {
                             match event {
                                 DaemonEvent::Disconnected(notice) => {
+                                    notify_for_daemon = true;
                                     this.daemon_disconnected = true;
                                     this.daemon_notice = Some(notice);
                                     this.error = None;
                                     this.revisions.error = this.revisions.error.wrapping_add(1);
                                 }
                                 DaemonEvent::Reconnected => {
+                                    notify_for_daemon = true;
+                                    reconnected = true;
                                     this.daemon_disconnected = false;
                                     if matches!(
                                         this.daemon_notice,
@@ -583,33 +676,56 @@ impl AppStore {
                                             ));
                                     }
                                     this.revisions.error = this.revisions.error.wrapping_add(1);
+                                    if this.telemetry.is_some() {
+                                        this.telemetry_refresh_pending = true;
+                                    }
+                                }
+                                DaemonEvent::Lagged => {
+                                    lagged = true;
+                                    if this.telemetry.is_some() {
+                                        this.telemetry_refresh_pending = true;
+                                    }
                                 }
                                 DaemonEvent::Restarted(count) => {
+                                    notify_for_daemon = true;
+                                    reconnected = true;
                                     this.restarted_sessions = Some(count);
                                     this.revisions.restart = this.revisions.restart.wrapping_add(1);
+                                    if this.telemetry.is_some() {
+                                        this.telemetry_refresh_pending = true;
+                                    }
+                                }
+                                DaemonEvent::FilesRootChanged(root) => {
+                                    files_roots.push(root);
                                 }
                             }
                         }
-                        this.refresh(refresh, cx);
-                        if entity_refresh == EntityRefreshKind::All {
-                            this.refresh_roles_inner();
+                        if let Some(refresh) = refresh {
+                            this.schedule_refresh(refresh, entity_refresh, cx);
+                        } else if entity_refresh != EntityRefreshKind::None {
+                            this.schedule_refresh(StoreRefreshKind::Windows, entity_refresh, cx);
                         }
-                        if entity_refresh.roles() {
-                            this.revisions.role_surfaces =
-                                this.revisions.role_surfaces.wrapping_add(1);
+                        if reconnected {
+                            this.rewatch_worktrees_after_reconnect(cx);
+                        } else if lagged {
+                            this.refresh_all_worktrees_after_lag(cx);
+                        } else if !files_roots.is_empty() {
+                            files_roots.sort();
+                            files_roots.dedup();
+                            for root in files_roots {
+                                this.refresh_worktrees_for_root(&root, cx);
+                            }
                         }
-                        if entity_refresh.crews() {
-                            this.refresh_crews_inner();
+                        if notify_for_daemon {
+                            cx.notify();
                         }
-                        cx.notify();
                     })
                     .is_err()
                 {
                     break;
                 }
             }
-        })
-        .detach();
+        });
 
         if let Err(error) = bridge.attach_live_sessions() {
             eprintln!("attach live terminals: {error}");
@@ -677,7 +793,7 @@ impl AppStore {
                 }
             }
         });
-        cx.spawn(async move |weak, cx| {
+        let remote_fg_task = cx.spawn(async move |weak, cx| {
             while let Some((update, live)) = remote_rx.next().await {
                 if weak
                     .update(cx, |store, cx| {
@@ -692,8 +808,9 @@ impl AppStore {
                     break;
                 }
             }
-        })
-        .detach();
+        });
+        let initial_skill_enabled = settings.runner_skill_enabled;
+        let initial_command_initialized = settings.initialized_command_install;
         let mut store = Self {
             remote_clients,
             remote_status: None,
@@ -716,6 +833,7 @@ impl AppStore {
             nodes: Vec::new(),
             projects: Vec::new(),
             missions: Vec::new(),
+            mission_sessions: BTreeMap::new(),
             session_statuses: BTreeMap::new(),
             session_activity: BTreeMap::new(),
             mission_agent_ids: Default::default(),
@@ -728,6 +846,8 @@ impl AppStore {
             claude_accounts: Default::default(),
             claude_account_usage: Default::default(),
             file_link_environment: Default::default(),
+            onboarding: Default::default(),
+            telemetry: None,
             command_install_support,
             runner_command_status: None,
             command_install_requires_escalation: false,
@@ -740,7 +860,42 @@ impl AppStore {
             daemon_notice: None,
             stopped_session_count: 0,
             restarted_sessions: None,
-            _remote_events_task: remote_events_task,
+            worktree_checkouts: BTreeMap::new(),
+            worktree_extra_keys: BTreeSet::new(),
+            worktree_in_flight: BTreeSet::new(),
+            worktree_refresh_needed: BTreeSet::new(),
+            worktree_auto_bases: BTreeMap::new(),
+            worktree_base_in_flight: BTreeSet::new(),
+            worktree_base_refresh_needed: BTreeSet::new(),
+            watched_worktree_roots: BTreeSet::new(),
+            worktree_watch_consumers: 0,
+            worktree_watch_task: None,
+            window_entries_epoch: 0,
+            session_activity_epoch: 0,
+            node_row_revisions: HashMap::new(),
+            node_viewed_floors: HashMap::new(),
+            full_nodes_replaced_revision: 0,
+            desired_skill_enabled: Arc::new(AtomicBool::new(initial_skill_enabled)),
+            skill_status_seq: Arc::new(AtomicU64::new(0)),
+            applied_skill_status_seq: 0,
+            skill_reconcile_lock: Arc::new(Mutex::new(())),
+            skill_reconcile_task: None,
+            command_install_initialized: Arc::new(AtomicBool::new(initial_command_initialized)),
+            command_status_seq: Arc::new(AtomicU64::new(0)),
+            applied_command_status_seq: 0,
+            command_reconcile_lock: Arc::new(Mutex::new(())),
+            window_coordinator: window_sync::WindowCoordinator::default(),
+            refresh_in_flight: false,
+            telemetry_refresh_pending: false,
+            pending_refresh: None,
+            refresh_task: None,
+            _tasks: [
+                wake_task,
+                events_bg_task,
+                events_fg_task,
+                remote_events_task,
+                remote_fg_task,
+            ],
         };
         if let Some(error) = settings_error {
             store.record_error(error);
@@ -757,56 +912,370 @@ impl AppStore {
         store.refresh_missions_blocking_inner();
         store.refresh_activity_inner();
         store.refresh_render_snapshots();
+        store.refresh_onboarding_inner();
         store.collecting_startup_errors = false;
+        store.sync_worktree_checkouts(cx);
         store
     }
 
     pub(crate) fn refresh(&mut self, refresh: StoreRefreshKind, cx: &mut Context<Self>) {
-        if matches!(refresh, StoreRefreshKind::Runtimes | StoreRefreshKind::All) {
-            self.initialize_mcp_removal();
-            self.initialize_skill_defaults();
-            self.initialize_command_default();
+        self.schedule_refresh(refresh, EntityRefreshKind::None, cx);
+    }
+
+    pub(crate) fn set_window_entries(
+        &mut self,
+        mut entries: Vec<runner_core::protocol::WindowEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        entries.retain(|entry| {
+            !self
+                .window_coordinator
+                .should_exclude_from_snapshot(&entry.label)
+        });
+        self.window_entries_epoch = self.window_entries_epoch.wrapping_add(1);
+        self.window_entries = entries;
+        self.revisions.activity = self.revisions.activity.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn schedule_refresh(
+        &mut self,
+        refresh: StoreRefreshKind,
+        entity_refresh: EntityRefreshKind,
+        cx: &mut Context<Self>,
+    ) {
+        if refresh == StoreRefreshKind::Telemetry {
+            self.telemetry_refresh_pending = true;
         }
-        if matches!(refresh, StoreRefreshKind::Activity | StoreRefreshKind::All) {
-            self.refresh_activity_inner();
-        }
-        if matches!(refresh, StoreRefreshKind::Nodes | StoreRefreshKind::All) {
-            if refresh == StoreRefreshKind::All {
-                self.refresh_sessions_inner();
+        self.pending_refresh = Some(match self.pending_refresh.take() {
+            Some((prev_store, prev_entity)) => {
+                (prev_store.merge(refresh), prev_entity.merge(entity_refresh))
             }
-            self.refresh_nodes_inner();
+            None => (refresh, entity_refresh),
+        });
+        if !self.refresh_in_flight {
+            self.start_next_refresh(cx);
+        }
+    }
+
+    fn queue_retry_refresh(
+        &mut self,
+        refresh: StoreRefreshKind,
+        entity_refresh: EntityRefreshKind,
+    ) {
+        if refresh == StoreRefreshKind::Telemetry {
+            self.telemetry_refresh_pending = true;
+        }
+        self.pending_refresh = Some(match self.pending_refresh.take() {
+            Some((prev_store, prev_entity)) => {
+                (prev_store.merge(refresh), prev_entity.merge(entity_refresh))
+            }
+            None => (refresh, entity_refresh),
+        });
+    }
+
+    fn start_next_refresh(&mut self, cx: &mut Context<Self>) {
+        let Some((refresh, entity_refresh)) = self.pending_refresh.take() else {
+            self.refresh_task = None;
+            return;
+        };
+        self.refresh_in_flight = true;
+        let fetch_telemetry =
+            refresh == StoreRefreshKind::Telemetry || self.telemetry_refresh_pending;
+        self.telemetry_refresh_pending = false;
+        let started_revisions = self.revisions;
+        let started_window_epoch = self.window_entries_epoch;
+        let started_activity_epoch = self.session_activity_epoch;
+        let client = self.client.clone();
+
+        if refresh == StoreRefreshKind::Telemetry && entity_refresh == EntityRefreshKind::None {
+            let bg = cx.background_spawn(async move { client.telemetry_status().ok() });
+            self.refresh_task = Some(cx.spawn(async move |weak, cx| {
+                let next = bg.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if let Some(next) = next {
+                        if this.telemetry.as_ref() != Some(&next) {
+                            this.telemetry = Some(next);
+                            this.revisions.telemetry = this.revisions.telemetry.wrapping_add(1);
+                            cx.notify();
+                        }
+                    }
+                    this.refresh_in_flight = false;
+                    this.start_next_refresh(cx);
+                });
+            }));
+            return;
+        }
+
+        if refresh == StoreRefreshKind::Windows
+            && entity_refresh == EntityRefreshKind::None
+            && !fetch_telemetry
+        {
+            let bg =
+                cx.background_spawn(async move { client.window_snapshot().unwrap_or_default() });
+            self.refresh_task = Some(cx.spawn(async move |weak, cx| {
+                let mut entries = bg.await;
+                let _ = weak.update(cx, |this, cx| {
+                    if !this.window_coordinator.in_flight
+                        && !this.window_coordinator.has_pending_work()
+                        && this.window_entries_epoch == started_window_epoch
+                    {
+                        entries.retain(|entry| {
+                            !this
+                                .window_coordinator
+                                .should_exclude_from_snapshot(&entry.label)
+                        });
+                        this.window_entries = entries;
+                    }
+                    this.revisions.activity = this.revisions.activity.wrapping_add(1);
+                    cx.notify();
+                    this.refresh_in_flight = false;
+                    this.start_next_refresh(cx);
+                });
+            }));
+            return;
+        }
+
+        let runtime_inputs = matches!(refresh, StoreRefreshKind::Runtimes | StoreRefreshKind::All)
+            .then(|| RuntimeRefreshInputs {
+                settings: self.settings.clone(),
+                home_dir: self.home_dir.clone(),
+                app_data_dir: self.app_data_dir.clone(),
+                command_install_support: self.command_install_support.clone(),
+                desired_skill_enabled: Arc::clone(&self.desired_skill_enabled),
+                skill_status_seq: Arc::clone(&self.skill_status_seq),
+                skill_reconcile_lock: Arc::clone(&self.skill_reconcile_lock),
+                command_install_initialized: Arc::clone(&self.command_install_initialized),
+                command_status_seq: Arc::clone(&self.command_status_seq),
+                command_reconcile_lock: Arc::clone(&self.command_reconcile_lock),
+            });
+        let bg = cx.background_spawn(async move {
+            fetch_store_refresh(
+                client,
+                refresh,
+                entity_refresh,
+                fetch_telemetry,
+                runtime_inputs,
+            )
+        });
+        self.refresh_task = Some(cx.spawn(async move |weak, cx| {
+            let fetched = bg.await;
+            let _ = weak.update(cx, |this, cx| {
+                this.apply_fetched_refresh(
+                    refresh,
+                    entity_refresh,
+                    started_revisions,
+                    started_window_epoch,
+                    started_activity_epoch,
+                    fetched,
+                );
+                if matches!(
+                    refresh,
+                    StoreRefreshKind::Nodes | StoreRefreshKind::Missions | StoreRefreshKind::All
+                ) {
+                    this.sync_worktree_checkouts(cx);
+                }
+                cx.notify();
+                this.refresh_in_flight = false;
+                this.start_next_refresh(cx);
+            });
+        }));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_fetched_refresh(
+        &mut self,
+        refresh: StoreRefreshKind,
+        entity_refresh: EntityRefreshKind,
+        started_revisions: StoreRevisions,
+        started_window_epoch: u64,
+        started_activity_epoch: u64,
+        fetched: FetchedStoreRefresh,
+    ) {
+        let _turn = crate::stall_watchdog::enter_turn("store.apply_refresh");
+        if let Some(next) = fetched.onboarding {
+            if self.onboarding != next {
+                self.onboarding = next;
+                self.revisions.onboarding = self.revisions.onboarding.wrapping_add(1);
+            }
+        }
+        if let Some(next) = fetched.telemetry {
+            if self.telemetry.as_ref() != Some(&next) {
+                self.telemetry = Some(next);
+                self.revisions.telemetry = self.revisions.telemetry.wrapping_add(1);
+            }
+        }
+        if let Some(runtime_init) = fetched.runtime_init {
+            if runtime_init.mcp_completed && !self.settings.mcp_registrations_removed {
+                self.settings.mcp_registrations_removed = true;
+                self.save_settings();
+            }
+            self.apply_skill_reconcile_outcome(runtime_init.skill_outcome);
+            self.apply_command_default(runtime_init.command_default);
+        }
+        if let Some(roles_res) = fetched.roles {
+            match roles_res {
+                Ok(roles) => {
+                    if self.revisions.roles == started_revisions.roles {
+                        self.roles = roles;
+                        self.revisions.roles = self.revisions.roles.wrapping_add(1);
+                    } else {
+                        self.queue_retry_refresh(StoreRefreshKind::Windows, EntityRefreshKind::All);
+                    }
+                }
+                Err(error) => self.record_error(error.to_string()),
+            }
+        }
+        if entity_refresh.roles() {
+            self.revisions.role_surfaces = self.revisions.role_surfaces.wrapping_add(1);
+        }
+        if let Some(crews_res) = fetched.crews {
+            match crews_res {
+                Ok(crews) => {
+                    self.crews = crews;
+                    self.revisions.crews = self.revisions.crews.wrapping_add(1);
+                }
+                Err(error) => self.record_error(error.to_string()),
+            }
+        }
+        if let Some(sessions_res) = fetched.sessions {
+            match sessions_res {
+                Ok((sessions, details)) => {
+                    if self.revisions.sessions == started_revisions.sessions {
+                        self.sessions = sessions;
+                        self.session_details = details;
+                        self.revisions.sessions = self.revisions.sessions.wrapping_add(1);
+                    } else {
+                        self.queue_retry_refresh(StoreRefreshKind::All, EntityRefreshKind::None);
+                    }
+                }
+                Err(error) => self.record_error(error.to_string()),
+            }
+        }
+        if let Some(nodes_res) = fetched.nodes {
+            crate::stall_watchdog::breadcrumb("store.apply_refresh.nodes");
+            match nodes_res {
+                Ok(mut nodes) => {
+                    if self.full_nodes_replaced_revision > started_revisions.nodes {
+                        self.queue_retry_refresh(StoreRefreshKind::Nodes, EntityRefreshKind::None);
+                    } else {
+                        for row in &mut nodes {
+                            if self
+                                .node_row_revisions
+                                .get(&row.id)
+                                .is_some_and(|&rev| rev > started_revisions.nodes)
+                            {
+                                if let Some(current) =
+                                    self.nodes.iter().find(|existing| existing.id == row.id)
+                                {
+                                    *row = current.clone();
+                                }
+                            }
+                            if let Some(floor) = self.node_viewed_floors.get(&row.id) {
+                                if newer_viewed_timestamp(
+                                    Some(floor.as_str()),
+                                    row.last_viewed_at.as_deref(),
+                                ) {
+                                    row.last_viewed_at = Some(floor.clone());
+                                }
+                            }
+                        }
+                        self.node_row_revisions
+                            .retain(|_, &mut rev| rev > started_revisions.nodes);
+                        self.nodes = nodes;
+                        self.revisions.nodes = self.revisions.nodes.wrapping_add(1);
+                        self.revisions.tab_rows = self.revisions.tab_rows.wrapping_add(1);
+                    }
+                }
+                Err(error) => self.record_error(error.to_string()),
+            }
+        }
+        if let Some(projects_res) = fetched.projects {
+            match projects_res {
+                Ok(projects) => {
+                    self.projects = projects;
+                    self.revisions.projects = self.revisions.projects.wrapping_add(1);
+                }
+                Err(error) => self.record_error(error.to_string()),
+            }
         }
         if refresh == StoreRefreshKind::All {
-            self.refresh_projects_inner();
             self.revisions.full_refresh = self.revisions.full_refresh.wrapping_add(1);
         }
-        if matches!(refresh, StoreRefreshKind::Missions | StoreRefreshKind::All) {
-            let core = self.client.clone();
-            cx.spawn(async move |weak, cx| {
-                let result = core.mission_list_summary_impl(None);
-                let _ = weak.update(cx, |this, cx| {
-                    match result {
-                        Ok(missions) => {
-                            match mission_agent_ids(&core, &missions) {
-                                Ok(ids) => this.mission_agent_ids = ids,
-                                Err(error) => this.record_error(error.to_string()),
-                            }
-                            this.missions = missions;
-                            this.revisions.missions = this.revisions.missions.wrapping_add(1);
+        if let Some(missions_res) = fetched.missions {
+            crate::stall_watchdog::breadcrumb("store.apply_refresh.missions");
+            match missions_res {
+                Ok((mut missions, idx_res)) => {
+                    match idx_res {
+                        Ok((ids, sessions)) => {
+                            self.mission_agent_ids = ids;
+                            self.mission_sessions = sessions;
                         }
-                        Err(error) => this.record_error(error.to_string()),
+                        Err(error) => self.record_error(error.to_string()),
                     }
-                    cx.notify();
-                });
-            })
-            .detach();
+                    for summary in &mut missions {
+                        for (id, status) in &mut summary.session_statuses {
+                            if let Some(current) = self.session_statuses.get(id) {
+                                *status = current.clone();
+                            }
+                        }
+                    }
+                    self.missions = missions;
+                    self.revisions.missions = self.revisions.missions.wrapping_add(1);
+                }
+                Err(error) => self.record_error(error.to_string()),
+            }
         }
-        self.refresh_render_snapshots();
-        cx.notify();
+        if let Some(activity) = fetched.activity {
+            crate::stall_watchdog::breadcrumb("store.apply_refresh.activity");
+            match activity.counts {
+                Ok(counts) => {
+                    self.live_session_count = counts.values().sum();
+                    if !self.daemon_disconnected {
+                        self.stopped_session_count = self.live_session_count;
+                    }
+                }
+                Err(_) => self.live_session_count = 0,
+            }
+            if self.session_activity_epoch == started_activity_epoch {
+                self.session_activity = activity.activity;
+                match activity.statuses {
+                    Ok(statuses) => {
+                        for summary in &mut self.missions {
+                            for (id, status) in &mut summary.session_statuses {
+                                if let Some(current) = statuses.get(id) {
+                                    *status = current.clone();
+                                }
+                            }
+                        }
+                        self.session_statuses = statuses;
+                    }
+                    Err(error) => self.record_error(error.to_string()),
+                }
+            }
+            self.revisions.activity = self.revisions.activity.wrapping_add(1);
+        }
+        if !self.window_coordinator.in_flight
+            && !self.window_coordinator.has_pending_work()
+            && self.window_entries_epoch == started_window_epoch
+        {
+            let mut entries = fetched.render.window_entries;
+            entries.retain(|entry| {
+                !self
+                    .window_coordinator
+                    .should_exclude_from_snapshot(&entry.label)
+            });
+            self.window_entries = entries;
+        }
+        self.usage = fetched.render.usage;
+        self.claude_accounts = fetched.render.claude_accounts;
+        self.claude_account_usage = fetched.render.claude_account_usage;
+        self.file_link_environment = fetched.render.file_link_environment;
     }
 
     pub(crate) fn refresh_sessions(&mut self, cx: &mut Context<Self>) {
         self.refresh_sessions_inner();
+        self.sync_worktree_checkouts(cx);
         cx.notify();
     }
 
@@ -816,9 +1285,12 @@ impl AppStore {
     ) -> std::result::Result<(), runner_core::protocol::ClientError> {
         match self.client.node_list() {
             Ok(nodes) => {
-                self.nodes = nodes;
                 self.revisions.nodes = self.revisions.nodes.wrapping_add(1);
+                self.full_nodes_replaced_revision = self.revisions.nodes;
+                self.node_row_revisions.clear();
+                self.nodes = nodes;
                 self.revisions.tab_rows = self.revisions.tab_rows.wrapping_add(1);
+                self.sync_worktree_checkouts(cx);
                 cx.notify();
                 Ok(())
             }
@@ -833,21 +1305,54 @@ impl AppStore {
     }
 
     pub(crate) fn replace_nodes(&mut self, nodes: Vec<NodeRow>, cx: &mut Context<Self>) {
-        self.nodes = nodes;
         self.revisions.nodes = self.revisions.nodes.wrapping_add(1);
+        self.full_nodes_replaced_revision = self.revisions.nodes;
+        self.node_row_revisions.clear();
+        self.nodes = nodes;
         self.revisions.tab_rows = self.revisions.tab_rows.wrapping_add(1);
+        self.sync_worktree_checkouts(cx);
         cx.notify();
     }
 
+    #[cfg(test)]
     pub(crate) fn replace_node(&mut self, node: NodeRow, cx: &mut Context<Self>) {
+        self.revisions.nodes = self.revisions.nodes.wrapping_add(1);
+        let rev = self.revisions.nodes;
+        self.node_row_revisions.insert(node.id.clone(), rev);
         if let Some(current) = self.nodes.iter_mut().find(|current| current.id == node.id) {
             *current = node;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn apply_node_viewed(
+        &mut self,
+        node_id: &str,
+        last_viewed_at: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(viewed_at) = last_viewed_at.as_deref() {
+            let update_floor = self
+                .node_viewed_floors
+                .get(node_id)
+                .is_none_or(|prev| newer_viewed_timestamp(Some(viewed_at), Some(prev.as_str())));
+            if update_floor {
+                self.node_viewed_floors
+                    .insert(node_id.to_owned(), viewed_at.to_owned());
+            }
+        }
+        if let Some(current) = self.nodes.iter_mut().find(|current| current.id == node_id) {
+            if newer_viewed_timestamp(last_viewed_at.as_deref(), current.last_viewed_at.as_deref())
+            {
+                current.last_viewed_at = last_viewed_at;
+            }
         }
         self.revisions.nodes = self.revisions.nodes.wrapping_add(1);
         cx.notify();
     }
 
     pub(crate) fn remove_session_activity(&mut self, session_id: &str, cx: &mut Context<Self>) {
+        self.session_activity_epoch = self.session_activity_epoch.wrapping_add(1);
         self.session_activity.remove(session_id);
         self.session_statuses.remove(session_id);
         self.revisions.activity = self.revisions.activity.wrapping_add(1);
@@ -906,15 +1411,17 @@ impl AppStore {
         if !update(&mut self.settings) {
             return false;
         }
+        self.desired_skill_enabled
+            .store(self.settings.runner_skill_enabled, Ordering::Release);
+        self.command_install_initialized
+            .store(self.settings.initialized_command_install, Ordering::Release);
         if agent_settings
             != (
                 self.settings.enabled_agents.clone(),
                 self.settings.disabled_agents.clone(),
             )
         {
-            self.initialize_mcp_removal();
-            self.initialize_skill_defaults();
-            self.initialize_command_default();
+            self.refresh(StoreRefreshKind::Runtimes, cx);
         }
         if self.settings.language != language {
             self.sync_locale(cx);
@@ -953,7 +1460,7 @@ impl AppStore {
         }
     }
 
-    fn refresh_roles_inner(&mut self) {
+    pub(crate) fn refresh_roles_inner(&mut self) {
         match self.client.role_list() {
             Ok(roles) => {
                 self.roles = roles;
@@ -963,7 +1470,7 @@ impl AppStore {
         }
     }
 
-    fn refresh_crews_inner(&mut self) {
+    pub(crate) fn refresh_crews_inner(&mut self) {
         let result = self.client.crew_list_all();
         match result {
             Ok(crews) => {
@@ -971,6 +1478,35 @@ impl AppStore {
                 self.revisions.crews = self.revisions.crews.wrapping_add(1);
             }
             Err(error) => self.record_error(error.to_string()),
+        }
+    }
+
+    pub(crate) fn onboarding_completed(&self) -> bool {
+        self.onboarding.completed
+    }
+
+    pub(crate) fn has_crews(&self) -> bool {
+        self.onboarding.has_crews || !self.crews.is_empty()
+    }
+
+    pub(crate) fn refresh_onboarding_inner(&mut self) {
+        if let Ok(next) = self.client.onboarding_status() {
+            if self.onboarding != next {
+                self.onboarding = next;
+                self.revisions.onboarding = self.revisions.onboarding.wrapping_add(1);
+            }
+        }
+    }
+
+    pub(crate) fn set_telemetry_status(
+        &mut self,
+        status: runner_core::protocol::TelemetryStatus,
+        cx: &mut Context<Self>,
+    ) {
+        if self.telemetry.as_ref() != Some(&status) {
+            self.telemetry = Some(status);
+            self.revisions.telemetry = self.revisions.telemetry.wrapping_add(1);
+            cx.notify();
         }
     }
 
@@ -999,8 +1535,11 @@ impl AppStore {
     fn refresh_missions_blocking_inner(&mut self) {
         match self.client.mission_list_summary_impl(None) {
             Ok(missions) => {
-                match mission_agent_ids(&self.client, &missions) {
-                    Ok(ids) => self.mission_agent_ids = ids,
+                match mission_sessions_and_agent_ids(&self.client, &missions) {
+                    Ok((ids, sessions)) => {
+                        self.mission_agent_ids = ids;
+                        self.mission_sessions = sessions;
+                    }
                     Err(error) => self.record_error(error.to_string()),
                 }
                 self.missions = missions;
@@ -1008,6 +1547,12 @@ impl AppStore {
             }
             Err(error) => self.record_error(error.to_string()),
         }
+    }
+
+    pub(crate) fn live_terminal_cwd(&self, session_id: &str) -> Option<&Path> {
+        self.terminal_labels
+            .get(session_id)
+            .and_then(|(_, cwd, _)| cwd.as_deref())
     }
 
     pub(crate) fn working_agent_count(&self) -> usize {
@@ -1084,19 +1629,214 @@ impl AppStore {
     }
 }
 
-fn mission_agent_ids(
+type MissionSessionIndex = (
+    BTreeSet<String>,
+    BTreeMap<String, Vec<runner_core::protocol::SessionRow>>,
+);
+
+fn newer_viewed_timestamp(candidate: Option<&str>, current: Option<&str>) -> bool {
+    let Some(candidate) = candidate else {
+        return false;
+    };
+    let Some(current) = current else {
+        return true;
+    };
+    match (
+        chrono::DateTime::parse_from_rfc3339(candidate),
+        chrono::DateTime::parse_from_rfc3339(current),
+    ) {
+        (Ok(cand), Ok(curr)) => cand > curr,
+        _ => candidate > current,
+    }
+}
+
+struct RuntimeRefreshInputs {
+    settings: AppSettings,
+    home_dir: Option<PathBuf>,
+    app_data_dir: PathBuf,
+    command_install_support: Option<CommandInstallSupport>,
+    desired_skill_enabled: Arc<AtomicBool>,
+    skill_status_seq: Arc<AtomicU64>,
+    skill_reconcile_lock: Arc<Mutex<()>>,
+    command_install_initialized: Arc<AtomicBool>,
+    command_status_seq: Arc<AtomicU64>,
+    command_reconcile_lock: Arc<Mutex<()>>,
+}
+
+struct RuntimeInitSnapshot {
+    mcp_completed: bool,
+    skill_outcome: skill_defaults::SkillReconcileOutcome,
+    command_default: command_default::CommandDefaultSnapshot,
+}
+
+struct ActivityRefreshSnapshot {
+    counts: runner_core::protocol::ClientResult<
+        std::collections::HashMap<runner_core::protocol::model::Runtime, usize>,
+    >,
+    activity: BTreeMap<String, SessionActivityState>,
+    statuses: runner_core::protocol::ClientResult<
+        BTreeMap<String, runner_core::protocol::status::AgentStatus>,
+    >,
+}
+
+struct RenderRefreshSnapshot {
+    window_entries: Vec<runner_core::protocol::WindowEntry>,
+    usage: runner_core::protocol::UsageSnapshot,
+    claude_accounts: runner_core::protocol::ClaudeAccounts,
+    claude_account_usage: BTreeMap<String, runner_core::protocol::RuntimeUsage>,
+    file_link_environment: (String, std::collections::HashMap<String, bool>),
+}
+
+type SessionsRefreshResult = runner_core::protocol::ClientResult<(
+    Vec<DirectSessionEntry>,
+    BTreeMap<String, DirectSessionEntry>,
+)>;
+
+type MissionsRefreshResult = runner_core::protocol::ClientResult<(
+    Vec<MissionSummary>,
+    runner_core::protocol::ClientResult<MissionSessionIndex>,
+)>;
+
+struct FetchedStoreRefresh {
+    onboarding: Option<runner_core::protocol::OnboardingStatus>,
+    telemetry: Option<runner_core::protocol::TelemetryStatus>,
+    runtime_init: Option<RuntimeInitSnapshot>,
+    roles: Option<runner_core::protocol::ClientResult<Vec<Role>>>,
+    crews: Option<runner_core::protocol::ClientResult<Vec<CrewListItem>>>,
+    sessions: Option<SessionsRefreshResult>,
+    nodes: Option<runner_core::protocol::ClientResult<Vec<NodeRow>>>,
+    activity: Option<ActivityRefreshSnapshot>,
+    projects: Option<runner_core::protocol::ClientResult<Vec<ProjectRow>>>,
+    missions: Option<MissionsRefreshResult>,
+    render: RenderRefreshSnapshot,
+}
+
+fn fetch_store_refresh(
+    client: DaemonClient,
+    refresh: StoreRefreshKind,
+    entity_refresh: EntityRefreshKind,
+    fetch_telemetry: bool,
+    runtime_inputs: Option<RuntimeRefreshInputs>,
+) -> FetchedStoreRefresh {
+    let onboarding = if matches!(
+        refresh,
+        StoreRefreshKind::Onboarding | StoreRefreshKind::All
+    ) || entity_refresh.crews()
+    {
+        client.onboarding_status().ok()
+    } else {
+        None
+    };
+
+    let telemetry = fetch_telemetry
+        .then(|| client.telemetry_status().ok())
+        .flatten();
+
+    let runtime_init = runtime_inputs.map(|inputs| {
+        let mcp_completed = mcp_removal::compute_mcp_removal(
+            &client,
+            inputs.settings.clone(),
+            inputs.home_dir.as_deref(),
+            &inputs.app_data_dir,
+        );
+        let skill_outcome = skill_defaults::reconcile_skill_defaults_serialized(
+            &client,
+            inputs.home_dir.as_deref(),
+            &inputs.app_data_dir,
+            &inputs.desired_skill_enabled,
+            &inputs.skill_status_seq,
+            &inputs.skill_reconcile_lock,
+        );
+        let command_default = command_default::reconcile_command_default_serialized(
+            &client,
+            inputs.home_dir.as_deref(),
+            inputs.app_data_dir.as_path(),
+            inputs.command_install_support.as_ref(),
+            &inputs.command_install_initialized,
+            &inputs.command_status_seq,
+            &inputs.command_reconcile_lock,
+        );
+        RuntimeInitSnapshot {
+            mcp_completed,
+            skill_outcome,
+            command_default,
+        }
+    });
+
+    let roles = (entity_refresh == EntityRefreshKind::All).then(|| client.role_list());
+    let crews = entity_refresh.crews().then(|| client.crew_list_all());
+    let sessions = (refresh == StoreRefreshKind::All).then(|| {
+        client
+            .session_list_recent_direct()
+            .map(|sessions| (sessions, client.session_details().unwrap_or_default()))
+    });
+    let nodes = matches!(refresh, StoreRefreshKind::Nodes | StoreRefreshKind::All)
+        .then(|| client.node_list());
+    let activity = matches!(
+        refresh,
+        StoreRefreshKind::Activity | StoreRefreshKind::Nodes | StoreRefreshKind::All
+    )
+    .then(|| ActivityRefreshSnapshot {
+        counts: client.live_session_counts(),
+        activity: client.session_activity_snapshot().unwrap_or_default(),
+        statuses: client.session_status_snapshot(),
+    });
+    let projects = (refresh == StoreRefreshKind::All).then(|| client.project_list());
+    let missions =
+        matches!(refresh, StoreRefreshKind::Missions | StoreRefreshKind::All).then(|| {
+            client.mission_list_summary_impl(None).map(|missions| {
+                let idx = mission_sessions_and_agent_ids(&client, &missions);
+                (missions, idx)
+            })
+        });
+
+    let window_entries = client.window_snapshot().unwrap_or_default();
+    let usage = client.usage_snapshot().unwrap_or_default();
+    let claude_accounts = client.claude_accounts().unwrap_or_default();
+    let claude_account_usage = if claude_accounts.multiple() {
+        client.claude_account_usage().unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    let file_link_environment = client.file_link_environment().unwrap_or_default();
+
+    FetchedStoreRefresh {
+        onboarding,
+        telemetry,
+        runtime_init,
+        roles,
+        crews,
+        sessions,
+        nodes,
+        activity,
+        projects,
+        missions,
+        render: RenderRefreshSnapshot {
+            window_entries,
+            usage,
+            claude_accounts,
+            claude_account_usage,
+            file_link_environment,
+        },
+    }
+}
+
+fn mission_sessions_and_agent_ids(
     client: &DaemonClient,
     missions: &[MissionSummary],
-) -> runner_core::protocol::ClientResult<std::collections::BTreeSet<String>> {
+) -> runner_core::protocol::ClientResult<MissionSessionIndex> {
     let mut ids = std::collections::BTreeSet::new();
+    let mut by_mission = BTreeMap::new();
     for mission in missions {
-        for row in client.session_list(&mission.mission.id)? {
+        let rows = client.session_list(&mission.mission.id)?;
+        for row in &rows {
             if row.runtime != "shell" {
-                ids.insert(row.session.id);
+                ids.insert(row.session.id.clone());
             }
         }
+        by_mission.insert(mission.mission.id.clone(), rows);
     }
-    Ok(ids)
+    Ok((ids, by_mission))
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1139,498 +1879,15 @@ pub(crate) fn global_app_store(cx: &App) -> Entity<AppStore> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod tests;
 
-    #[test]
-    fn remote_status_shows_signed_in_surfaces_and_wakes_every_window() {
-        use runner_core::remote::{RemoteState, RemoteStatus, StopReason};
-        let temp = tempfile::tempdir().unwrap();
-        let mut cx = gpui::TestAppContext::single();
-        let store = super::test_lifecycle_store(&mut cx, temp.path());
-        cx.run_until_parked();
-        store.update(&mut cx, |store, _| {
-            for state in [
-                RemoteState::Connecting { attempt: 0 },
-                RemoteState::Connected {
-                    since: chrono::Utc::now(),
-                },
-                RemoteState::Reconnecting {
-                    attempt: 1,
-                    next_retry_at: chrono::Utc::now(),
-                },
-                RemoteState::Paused,
-                RemoteState::Stopped {
-                    reason: StopReason::Removed,
-                },
-                RemoteState::Off,
-            ] {
-                let previous = store.remote_signed_in();
-                let revision = store.revisions.shell_settings;
-                let status = RemoteStatus {
-                    state,
-                    host_id: Some("old-host".into()),
-                    account: Some(Default::default()),
-                    ..Default::default()
-                };
-                let signed_in = crate::surfaces::settings::remote::account::signed_in(&status);
-                store.apply_remote_update(super::RemoteUpdate::Status(status), false);
-                assert_eq!(store.remote_signed_in(), signed_in);
-                assert_eq!(
-                    store.revisions.shell_settings,
-                    revision + u64::from(previous != signed_in)
-                );
-            }
-        });
-    }
-
-    #[test]
-    fn restored_pin_lock_is_silent_on_startup_and_reconnect_but_later_locks_notify() {
-        use runner_core::remote::RemoteTrust;
-        let mut cx = gpui::TestAppContext::single();
-        let temp = tempfile::tempdir().unwrap();
-        let store = super::test_lifecycle_store(&mut cx, temp.path());
-        store.update(&mut cx, |store, _| {
-            let unlocked = RemoteTrust {
-                fingerprint: Some("630d cd29 66c4 3366 9112".into()),
-                pin_set: true,
-                ..Default::default()
-            };
-            let locked = RemoteTrust {
-                pin_locked: true,
-                ..unlocked.clone()
-            };
-            let baseline = store.revisions.remote_notice;
-            for cycle in 0..2 {
-                // Startup/reconnect reads the fast default while restore is held,
-                // then receives the restored state through the event stream.
-                store
-                    .apply_remote_update(super::RemoteUpdate::Trust(RemoteTrust::default()), false);
-                store.apply_remote_update(super::RemoteUpdate::Trust(locked.clone()), true);
-                assert!(store.remote_trust.as_ref().unwrap().pin_locked);
-                assert_eq!(store.revisions.remote_notice, baseline + cycle);
-                store.apply_remote_update(super::RemoteUpdate::Trust(locked.clone()), true);
-                assert_eq!(store.revisions.remote_notice, baseline + cycle);
-                store.apply_remote_update(super::RemoteUpdate::Trust(unlocked.clone()), true);
-                store.apply_remote_update(super::RemoteUpdate::Trust(locked.clone()), true);
-                assert_eq!(store.revisions.remote_notice, baseline + cycle + 1);
-                assert!(matches!(
-                    store.remote_warning,
-                    Some(super::RemoteWarning::PinLocked)
-                ));
-            }
-            // A fully restored snapshot at reconnect is silent as well.
-            store.apply_remote_update(super::RemoteUpdate::Trust(unlocked), false);
-            assert_eq!(store.revisions.remote_notice, baseline + 2);
-            store.apply_remote_update(super::RemoteUpdate::Trust(locked), true);
-            assert_eq!(store.revisions.remote_notice, baseline + 3);
-        });
-    }
-
-    #[test]
-    fn working_count_excludes_busy_shells_and_uses_effective_mission_runtime() {
-        use gpui::TestAppContext;
-        use runner_core::protocol::status::{Activity, Lifecycle};
-        let temp = tempfile::tempdir().unwrap();
-        let mut cx = TestAppContext::single();
-        let store = crate::app_store::test_lifecycle_store(&mut cx, temp.path());
-        store.update(&mut cx, |store, _| {
-            crate::app_store::seed_mixed_working_sessions(store);
-            assert!(store.error.is_none(), "{:?}", store.error);
-            assert_eq!(store.working_agent_count(), 2);
-            store
-                .session_statuses
-                .get_mut("direct-agent")
-                .unwrap()
-                .observation
-                .activity = Activity::Idle;
-            assert_eq!(store.working_agent_count(), 1);
-            store
-                .session_statuses
-                .get_mut("mission-agent")
-                .unwrap()
-                .lifecycle = Lifecycle::Stopped;
-            assert_eq!(store.working_agent_count(), 0);
-        });
-    }
-
-    fn event(name: &'static str) -> AppEvent {
-        AppEvent {
-            name: name.to_owned(),
-            payload: serde_json::Value::Null,
-        }
-    }
-
-    #[test]
-    fn daemon_notice_survives_refresh_errors_and_clears_on_reconnect() {
-        use gpui::{AppContext as _, TestAppContext};
-        use runner_daemon::{db, session, shell_path};
-        use std::sync::RwLock;
-        let root = tempfile::tempdir().unwrap();
-        let env = Arc::new(RwLock::new(shell_path::LoginShellEnv::default()));
-        let discovery = Arc::new(RwLock::new(shell_path::DiscoveryState::startup(None, None)));
-        let core = crate::test_support::core(
-            Arc::new(db::open_fixture_pool(&root.path().join("runner.db")).unwrap()),
-            root.path().into(),
-            session::SessionManager::new(
-                env.clone(),
-                discovery.clone(),
-                Arc::new(session::pty_runtime::PtyRuntime::new()),
-            ),
-            env,
-            discovery,
-        );
-        let events = core.events.clone();
-        let mut cx = TestAppContext::single();
-        let store = cx.new(|cx| {
-            AppStore::new(
-                core,
-                None,
-                None,
-                root.path().join("settings.json"),
-                AppSettings::default(),
-                None,
-                cx,
-            )
-        });
-        let before = store.read_with(&cx, |store, _| store.revisions.error);
-        events.emit(
-            "daemon/disconnected",
-            &serde_json::json!({"restart_limit":true}),
-        );
-        cx.run_until_parked();
-        store.update(&mut cx, |store, _| {
-            store.record_error("connection closed".into())
-        });
-        store.read_with(&cx, |store, _| {
-            assert!(store.error.is_none());
-            assert_eq!(
-                store.daemon_notice,
-                Some(runner_app::lifecycle::DaemonNotice::Repeated)
-            );
-            assert!(store.revisions.error > before);
-        });
-        events.emit("daemon/reconnected", &serde_json::Value::Null);
-        cx.run_until_parked();
-        store.read_with(&cx, |store, _| {
-            assert!(!store.daemon_disconnected);
-            assert!(store.error.is_none() && store.daemon_notice.is_none());
-        });
-        events.emit(
-            "daemon/disconnected",
-            &serde_json::json!({"restart_limit":true,"in_use":true}),
-        );
-        cx.run_until_parked();
-        store.read_with(&cx, |store, _| {
-            assert!(store.daemon_disconnected);
-            assert_eq!(
-                store.daemon_notice,
-                Some(runner_app::lifecycle::DaemonNotice::InUse)
-            );
-        });
-        events.emit("daemon/reconnected", &serde_json::Value::Null);
-        cx.run_until_parked();
-        store.read_with(&cx, |store, _| {
-            assert!(!store.daemon_disconnected);
-            assert!(store.error.is_none() && store.daemon_notice.is_none());
-        });
-        store.update(&mut cx, |store, _| {
-            store.live_session_count = 6;
-            store.stopped_session_count = 6;
-        });
-        events.emit("daemon/disconnected", &serde_json::Value::Null);
-        cx.run_until_parked();
-        store.read_with(&cx, |store, _| {
-            assert!(store.daemon_disconnected && store.error.is_none());
-        });
-        events.emit("daemon/reconnected", &serde_json::Value::Null);
-        cx.run_until_parked();
-        store.read_with(&cx, |store, _| {
-            assert!(!store.daemon_disconnected);
-            assert_eq!(
-                store
-                    .error
-                    .as_ref()
-                    .map(|error| error.resolve().to_string())
-                    .as_deref(),
-                Some("Background service restarted · 6 sessions stopped")
-            );
-        });
-    }
-
-    #[test]
-    fn refresh_kinds_preserve_each_data_dependency() {
-        assert_eq!(
-            StoreRefreshKind::for_event(&event("session/status")),
-            Some(StoreRefreshKind::Activity)
-        );
-        assert_eq!(
-            StoreRefreshKind::for_event(&event("chat/layout-changed")),
-            Some(StoreRefreshKind::Nodes)
-        );
-        assert_eq!(
-            StoreRefreshKind::for_event(&event("mission/changed")),
-            Some(StoreRefreshKind::All)
-        );
-        assert_eq!(
-            StoreRefreshKind::for_event(&event("session/fork-started")),
-            Some(StoreRefreshKind::All)
-        );
-        assert_eq!(StoreRefreshKind::for_event(&event("unrelated")), None);
-    }
-
-    #[test]
-    fn coalesced_refreshes_cannot_drop_a_data_domain() {
-        assert_eq!(
-            StoreRefreshKind::Activity.merge(StoreRefreshKind::Missions),
-            StoreRefreshKind::All
-        );
-        assert_eq!(
-            StoreRefreshKind::Nodes.merge(StoreRefreshKind::Nodes),
-            StoreRefreshKind::Nodes
-        );
-    }
-
-    #[test]
-    fn entity_refresh_events_match_role_and_crew_dependencies() {
-        assert_eq!(
-            EntityRefreshKind::for_event(&event("role/activity")),
-            EntityRefreshKind::Roles
-        );
-        for name in ["role/changed", "crew/changed", "slot/changed"] {
-            assert_eq!(
-                EntityRefreshKind::for_event(&event(name)),
-                EntityRefreshKind::All
-            );
-        }
-        assert_eq!(
-            EntityRefreshKind::for_event(&event("session/status")),
-            EntityRefreshKind::None
-        );
-    }
-
-    #[test]
-    fn entity_refresh_merge_covers_every_pair() {
-        use EntityRefreshKind::{All, None, Roles};
-
-        for (left, right, expected) in [
-            (None, None, None),
-            (None, Roles, Roles),
-            (None, All, All),
-            (Roles, None, Roles),
-            (Roles, Roles, Roles),
-            (Roles, All, All),
-            (All, None, All),
-            (All, Roles, All),
-            (All, All, All),
-        ] {
-            assert_eq!(left.merge(right), expected, "{left:?} + {right:?}");
-        }
-    }
-
-    #[test]
-    fn revision_reactions_match_root_side_effects() {
-        let before = StoreRevisions::default();
-        let mut after_settings = before;
-        after_settings.settings = 1;
-        assert_eq!(
-            after_settings.reactions_since(before),
-            StoreReactions {
-                notify: true,
-                ..Default::default()
-            }
-        );
-
-        let mut after_terminal_settings = before;
-        after_terminal_settings.settings = 1;
-        after_terminal_settings.terminal_settings = 1;
-        assert_eq!(
-            after_terminal_settings.reactions_since(before),
-            StoreReactions {
-                apply_terminal_settings: true,
-                notify: true,
-                notify_without_settings: true,
-                ..Default::default()
-            }
-        );
-
-        let mut after_tabs = before;
-        after_tabs.nodes = 1;
-        after_tabs.tab_rows = 1;
-        assert_eq!(
-            after_tabs.reactions_since(before),
-            StoreReactions {
-                reload_tabs: true,
-                notify: true,
-                notify_without_settings: true,
-                ..Default::default()
-            }
-        );
-
-        let mut after_full_refresh = before;
-        after_full_refresh.sessions = 1;
-        after_full_refresh.full_refresh = 1;
-        assert_eq!(
-            after_full_refresh.reactions_since(before),
-            StoreReactions {
-                prune_window_state: true,
-                notify: true,
-                notify_without_settings: true,
-                ..Default::default()
-            }
-        );
-
-        let mut after_mission_settings = before;
-        after_mission_settings.settings = 1;
-        after_mission_settings.mission_settings = 1;
-        let reactions = after_mission_settings.reactions_since(before);
-        assert!(reactions.mission_settings);
-        assert!(!reactions.notify_without_settings);
-        assert!(!reactions.notify_shell());
-
-        after_mission_settings.shell_settings = 1;
-        assert!(after_mission_settings
-            .reactions_since(before)
-            .notify_shell());
-
-        after_mission_settings.sessions = 1;
-        assert!(after_mission_settings
-            .reactions_since(before)
-            .notify_shell());
-    }
-
-    #[test]
-    fn role_data_and_surface_reload_revisions_are_independent() {
-        let before = StoreRevisions::default();
-        let mut after_data = before;
-        after_data.roles = 1;
-        assert!(!after_data.reactions_since(before).reload_role_surfaces);
-
-        let mut after_event = before;
-        after_event.role_surfaces = 1;
-        assert!(after_event.reactions_since(before).reload_role_surfaces);
-    }
-
-    #[test]
-    fn terminal_settings_snapshot_tracks_the_resolved_mode_and_both_picks() {
-        use crate::theme::ThemeVariant;
-        let settings = AppSettings::default();
-        assert_ne!(
-            TerminalSettingsSnapshot::for_variant(&settings, ThemeVariant::Carbon),
-            TerminalSettingsSnapshot::for_variant(&settings, ThemeVariant::RunnerLight)
-        );
-        assert_eq!(
-            TerminalSettingsSnapshot::for_variant(&settings, ThemeVariant::RunnerLight),
-            TerminalSettingsSnapshot::for_variant(&settings, ThemeVariant::CatppuccinLatte)
-        );
-        assert_eq!(
-            TerminalSettingsSnapshot::for_variant(&settings, ThemeVariant::Carbon),
-            TerminalSettingsSnapshot::for_variant(&settings, ThemeVariant::CatppuccinMocha)
-        );
-
-        let mut light_pick = settings.clone();
-        light_pick.light_app_theme = LightTheme::GruvboxLight;
-        let mut dark_pick = settings.clone();
-        dark_pick.dark_app_theme = DarkTheme::CatppuccinMocha;
-        for variant in [ThemeVariant::Carbon, ThemeVariant::RunnerLight] {
-            assert_ne!(
-                TerminalSettingsSnapshot::for_variant(&settings, variant),
-                TerminalSettingsSnapshot::for_variant(&light_pick, variant),
-                "{variant:?}"
-            );
-            assert_ne!(
-                TerminalSettingsSnapshot::for_variant(&settings, variant),
-                TerminalSettingsSnapshot::for_variant(&dark_pick, variant),
-                "{variant:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn font_family_names_invalidate_terminal_and_shell_settings() {
-        let mut settings = AppSettings {
-            terminal_font_family: TerminalFontFamily::new("SF Mono"),
-            ..AppSettings::default()
-        };
-        let terminal = TerminalSettingsSnapshot::from(&settings);
-        let shell = ShellSettingsSnapshot::from(&settings);
-        settings.terminal_font_family = TerminalFontFamily::new("Fira Code");
-        assert_ne!(terminal, TerminalSettingsSnapshot::from(&settings));
-        assert_ne!(shell, ShellSettingsSnapshot::from(&settings));
-    }
-
-    #[test]
-    fn terminal_settings_snapshot_ignores_unrelated_preferences() {
-        let before = AppSettings {
-            dark_app_theme: DarkTheme::CatppuccinMocha,
-            ..AppSettings::default()
-        };
-        let mut after = before.clone();
-        after.sidebar_width += 1.;
-        assert_eq!(
-            TerminalSettingsSnapshot::from(&before),
-            TerminalSettingsSnapshot::from(&after)
-        );
-
-        after.terminal_font_size += 1;
-        assert_ne!(
-            TerminalSettingsSnapshot::from(&before),
-            TerminalSettingsSnapshot::from(&after)
-        );
-    }
-
-    #[test]
-    fn mission_settings_snapshot_tracks_only_workspace_preferences() {
-        let before = AppSettings::default();
-        let mut after = before.clone();
-        after.sidebar_width += 1.;
-        assert_eq!(
-            MissionSettingsSnapshot::from(&before),
-            MissionSettingsSnapshot::from(&after)
-        );
-
-        after.mission_rail_width += 1.;
-        assert_ne!(
-            MissionSettingsSnapshot::from(&before),
-            MissionSettingsSnapshot::from(&after)
-        );
-    }
-
-    #[test]
-    fn shell_settings_snapshot_ignores_mission_preferences() {
-        let before = AppSettings {
-            dark_app_theme: DarkTheme::CatppuccinMocha,
-            ..AppSettings::default()
-        };
-        let mut after = before.clone();
-        after.mission_rail_width += 1.;
-        after
-            .last_mission_terminal_ids
-            .insert("mission".into(), "session".into());
-        assert_eq!(
-            ShellSettingsSnapshot::from(&before),
-            ShellSettingsSnapshot::from(&after)
-        );
-
-        after.sidebar_active_only = true;
-        assert_ne!(
-            ShellSettingsSnapshot::from(&before),
-            ShellSettingsSnapshot::from(&after)
-        );
-        after.sidebar_active_only = false;
-        after.sidebar_width += 1.;
-        assert_ne!(
-            ShellSettingsSnapshot::from(&before),
-            ShellSettingsSnapshot::from(&after)
-        );
-    }
-}
-
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum DaemonEvent {
     Disconnected(runner_app::lifecycle::DaemonNotice),
     Reconnected,
+    Lagged,
     Restarted(usize),
+    FilesRootChanged(PathBuf),
 }
 
 #[cfg(test)]
@@ -1638,12 +1895,21 @@ pub(crate) fn test_lifecycle_store(
     cx: &mut gpui::TestAppContext,
     root: &std::path::Path,
 ) -> gpui::Entity<crate::app_store::AppStore> {
+    test_lifecycle_store_with_telemetry(cx, root, None)
+}
+
+#[cfg(test)]
+pub(crate) fn test_lifecycle_store_with_telemetry(
+    cx: &mut gpui::TestAppContext,
+    root: &std::path::Path,
+    telemetry: Option<Arc<runner_daemon::telemetry::TelemetryService>>,
+) -> gpui::Entity<crate::app_store::AppStore> {
     use gpui::AppContext as _;
     use runner_daemon::{db, session, shell_path};
     use std::sync::RwLock;
     let env = Arc::new(RwLock::new(shell_path::LoginShellEnv::default()));
     let discovery = Arc::new(RwLock::new(shell_path::DiscoveryState::startup(None, None)));
-    let core = crate::test_support::core(
+    let mut core = crate::test_support::core(
         Arc::new(db::open_fixture_pool(&root.join("runner.db")).unwrap()),
         root.to_owned(),
         session::SessionManager::new(
@@ -1654,6 +1920,9 @@ pub(crate) fn test_lifecycle_store(
         env,
         discovery,
     );
+    if let Some(telemetry) = telemetry {
+        core.telemetry = telemetry;
+    }
     let store = cx.new(|cx| {
         crate::app_store::AppStore::new(
             core,

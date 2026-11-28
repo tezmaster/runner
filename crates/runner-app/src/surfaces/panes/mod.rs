@@ -5,6 +5,7 @@ mod header;
 mod pane;
 mod panel;
 mod start;
+mod state;
 mod tab;
 mod tree;
 
@@ -12,7 +13,12 @@ mod tree;
 pub(crate) use dialogs::{single_chat_with_missions_confirm_copy, tab_with_missions_confirm_copy};
 pub(crate) use drawer::*;
 use panel::*;
+pub(crate) use panel::{
+    ensure_info_branch_row, info_worktree_marker, remote_info_branch_row,
+    resolve_info_location_rows,
+};
 use start::*;
+pub(crate) use state::*;
 
 use super::*;
 
@@ -34,15 +40,13 @@ use crate::surfaces::chat_lifecycle::{
 
 use crate::surfaces::front_page::model::SessionDisplay;
 
-use crate::surfaces::profile_page::{
-    clamped_markdown, column_text, prompt_meta, setup_row, setup_value, ClickHandler,
-};
+use crate::surfaces::profile_page::{prompt_meta, ClickHandler};
 
 use crate::surfaces::roles::logic::{role_setting_label, runtime_display_name};
 
 use runner_app::ui::RoleAvatar;
 
-use crate::surfaces::side_panel::{self, PanelContext, PanelSubject, PanelSurface, PanelViewId};
+use crate::surfaces::side_panel::{self, PanelContext, PanelSubject, PanelSurface};
 
 const CHAT_PANEL_TRANSITION_MS: u64 = 200;
 
@@ -54,15 +58,6 @@ pub(crate) const MIN_SPLIT_PANE_WIDTH: f32 = 240.;
 pub(crate) const MIN_SPLIT_PANE_HEIGHT: f32 = 160.;
 
 const TOO_SMALL_TO_SPLIT: &str = "ui.too_small_to_split";
-
-impl NativeRoot {
-    pub(crate) fn reset_chat_panel_prompt(&mut self, selected: Option<String>) {
-        if self.chat_panel_prompt_session != selected {
-            self.chat_panel_prompt_session = selected;
-            self.chat_panel_prompt_expanded = false;
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) enum SplitMenuSurface {
@@ -128,7 +123,7 @@ fn split_tab_archiving(layout: &PaneLayout, archiving: impl Fn(&str) -> bool) ->
         && session_ids.iter().all(|session_id| archiving(session_id))
 }
 
-fn start_surface_visible(layout: Option<&PaneLayout>) -> bool {
+pub(crate) fn start_surface_visible(layout: Option<&PaneLayout>) -> bool {
     layout.is_none_or(|layout| {
         let leaves = layout.root.leaves();
         leaves.len() == 1 && leaves[0].session_id.is_none()
@@ -280,7 +275,7 @@ fn starting_overlay_label(runtime: &str, fork_materializing: bool) -> Option<&'s
     }
 }
 
-fn side_panel_surface(terminal_tab: bool) -> PanelSurface {
+pub(crate) fn side_panel_surface(terminal_tab: bool) -> PanelSurface {
     if terminal_tab {
         PanelSurface::Terminal
     } else {
@@ -290,7 +285,7 @@ fn side_panel_surface(terminal_tab: bool) -> PanelSurface {
 
 /// Whether `surface`'s panel can show at all: Settings → Side panel shows
 /// the panel and turns on at least one of its views.
-fn side_panel_available(settings: &AppSettings, surface: PanelSurface) -> bool {
+pub(crate) fn side_panel_available(settings: &AppSettings, surface: PanelSurface) -> bool {
     settings.show_side_panel && side_panel::views(surface, settings).next().is_some()
 }
 
@@ -382,11 +377,12 @@ enum PaneMenuAction {
     Rename,
     Fork,
     Pin,
+    Archive,
 }
 
-/// The title menu's actions: the sidebar row's chat operations minus
-/// Archive, which the pane's × already does. A terminal cannot be forked,
-/// and a secondary pane leaves forking to the window that controls it.
+/// The title menu's actions: chat panes offer Rename, Fork, Pin, and Archive
+/// below the S2 Info card (#1403); terminals cannot be forked or archived.
+/// A secondary pane leaves forking to the window that controls it.
 fn pane_menu_actions(
     runtime: &str,
     secondary: bool,
@@ -403,6 +399,9 @@ fn pane_menu_actions(
     if pinnable && supports(&["pin"]) {
         actions.push(PaneMenuAction::Pin);
     }
+    if runtime != "shell" && supports(&["archive", "layout"]) {
+        actions.push(PaneMenuAction::Archive);
+    }
     actions
 }
 
@@ -415,7 +414,8 @@ fn pane_menu_items(
 ) -> Vec<UiMenuItem> {
     actions
         .iter()
-        .map(|action| match action {
+        .enumerate()
+        .map(|(index, action)| match action {
             PaneMenuAction::Rename => {
                 UiMenuItem::new(crate::i18n::message("ui.rename_chat_action"))
                     .icon("pencil.svg")
@@ -437,41 +437,13 @@ fn pane_menu_items(
             })
             .icon(if pinned { "pin-off.svg" } else { "pin.svg" })
             .disabled(disabled),
+            PaneMenuAction::Archive => UiMenuItem::new(crate::i18n::message("ui.archive"))
+                .icon("archive.svg")
+                .separator_before(index > 0)
+                .destructive(true)
+                .disabled(disabled),
         })
         .collect()
-}
-
-/// The pane a tab shows alone. Maximize lasts only while that pane is in a
-/// split and holds the tab's focus, so anything that moves the focus to
-/// another pane, closes the pane or collapses the split shows the split again.
-pub(crate) fn maximized_leaf<'a>(
-    maximized: &HashMap<String, String>,
-    layout: &'a PaneLayout,
-) -> Option<&'a PaneLeaf> {
-    let pane_id = maximized.get(&layout.id)?;
-    let leaves = layout.root.leaves();
-    (leaves.len() > 1 && layout.focused_pane_id == *pane_id)
-        .then(|| leaves.into_iter().find(|leaf| leaf.id == *pane_id))
-        .flatten()
-}
-
-/// Maximizes `pane_id`, which the caller has focused, or restores the split
-/// when it already is maximized. Returns whether the pane is maximized now.
-pub(crate) fn toggle_maximized(
-    maximized: &mut HashMap<String, String>,
-    layout: &PaneLayout,
-    pane_id: &str,
-) -> bool {
-    if maximized_leaf(maximized, layout).is_some_and(|leaf| leaf.id == pane_id) {
-        maximized.remove(&layout.id);
-        return false;
-    }
-    maximized.insert(layout.id.clone(), pane_id.to_owned());
-    if maximized_leaf(maximized, layout).is_none() {
-        maximized.remove(&layout.id);
-        return false;
-    }
-    true
 }
 
 /// A maximized pane's measured size once its split is restored, from the
@@ -518,31 +490,12 @@ fn restored_pane_size(
         &layout.root,
         outer,
         pane_id,
-        px(runner_app::ui::resize::RESIZE_GRAB * zoom),
+        px(runner_app::ui::work_card::ISLAND_GAP * zoom),
     )
     .map_or(filled, |restored| Size {
         width: (restored.width - border).max(px(0.)),
         height: (restored.height - border).max(px(0.)),
     })
-}
-
-/// Whether a pane of `layout` shows `session_id`; a pane hidden behind a
-/// maximized neighbour does not, though it keeps running.
-pub(crate) fn pane_shows_session(
-    maximized: &HashMap<String, String>,
-    layout: &PaneLayout,
-    session_id: &str,
-) -> bool {
-    match maximized_leaf(maximized, layout) {
-        Some(leaf) => leaf.session_id.as_deref() == Some(session_id),
-        None => layout.contains_session(session_id),
-    }
-}
-
-pub(crate) fn prune_maximized(maximized: &mut HashMap<String, String>, layout: &PaneLayout) {
-    if maximized.contains_key(&layout.id) && maximized_leaf(maximized, layout).is_none() {
-        maximized.remove(&layout.id);
-    }
 }
 
 pub(crate) fn pane_fractions(node: &PaneNode, pane_id: &str) -> Option<(f32, f32)> {

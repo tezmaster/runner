@@ -19,6 +19,12 @@ pub struct SessionRow {
     /// (clear-on-resize for full-screen TUIs, etc.) without a second
     /// role lookup. See docs/impls/archive/0011 §"Per-runtime clear-on-resize".
     pub runtime: String,
+    /// Effective model from the session's launch definition, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_model: Option<String>,
+    /// Effective reasoning effort from the session's launch definition, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_effort: Option<String>,
     /// Legacy compatibility field; always false.
     pub lead: bool,
     /// Native agent conversation key captured from the spawned agent.
@@ -97,7 +103,6 @@ impl DirectSessionEntry {
             live,
             self.live_title.as_deref(),
             &self.agent_runtime,
-            self.handle.as_deref(),
             self.cwd.as_deref(),
         )
     }
@@ -138,7 +143,7 @@ pub struct AutoResumeReport {
     pub errors: Vec<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Default, Deserialize, Serialize)]
 pub struct StartDirectSessionArgs {
     /// Optional role ID. Omit it for a role-free runtime chat.
     #[serde(default)]
@@ -162,4 +167,19 @@ pub struct StartDirectSessionArgs {
     /// Optional working-directory override.
     #[serde(default)]
     pub cwd: Option<String>,
+    /// Optional git worktree to create (or reuse) before starting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree: Option<super::worktree::WorktreeSpec>,
+    /// Optional project scope for membership and cwd inference.
+    #[serde(default)]
+    pub scope: Option<super::project::ProjectScope>,
+    /// Optional initial terminal width in columns.
+    #[serde(default)]
+    pub cols: Option<u16>,
+    /// Optional initial terminal height in rows.
+    #[serde(default)]
+    pub rows: Option<u16>,
+    /// Optional first user turn sent once the direct chat starts.
+    #[serde(default)]
+    pub initial_prompt: Option<String>,
 }
