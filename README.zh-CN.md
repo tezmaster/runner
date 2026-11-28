@@ -115,7 +115,7 @@ https://github.com/user-attachments/assets/a45d2440-da17-4be4-8de5-0902f59eb1da
 
 **一级支持：** Claude Code、Codex、Antigravity CLI 和 pi。这四个运行时是 Runner 的一等公民，会持续开发、测试并跟进上游 CLI 变更。
 
-**社区支持：** Grok Build、GitHub Copilot CLI、Cursor、OpenCode v2 和 TRAE CLI（按需启用）。它们按尽力支持原则运行聊天和任务，排查故障与适配上游变更主要依赖社区[提交 issue](https://github.com/yicheng47/runner/issues/new) 或 PR。
+**社区支持：** Grok Build、GitHub Copilot CLI、Cursor、OpenCode v2、TRAE CLI（按需启用）和 Muse Code。它们按尽力支持原则运行聊天和任务，排查故障与适配上游变更主要依赖社区[提交 issue](https://github.com/yicheng47/runner/issues/new) 或 PR。
 
 各 agent 的功能和平台支持有所不同。
 

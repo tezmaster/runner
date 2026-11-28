@@ -2,7 +2,7 @@
 
 Runner 启动独立安装的智能体 CLI，并保留其原生终端界面。在 **设置 → 智能体（Settings → Agents）** 中启用智能体、检查检测到的可执行文件，或指定可执行文件覆盖。
 
-Runner 将智能体分为两级支持。**一级支持**的智能体是 Claude Code、Codex、Antigravity CLI 和 pi：这四个运行时是 Runner 的一等公民，会持续开发、测试并跟进上游 CLI 变更。**社区支持**的智能体是 Grok Build、GitHub Copilot CLI、Cursor、OpenCode v2 和 TRAE CLI：它们按尽力支持原则运行聊天和任务，排查故障与适配上游变更主要依赖社区[提交 issue](https://github.com/yicheng47/runner/issues/new) 或 PR。同一级别内，各智能体的功能仍有差异；下文分别说明每个智能体支持的功能。
+Runner 将智能体分为两级支持。**一级支持**的智能体是 Claude Code、Codex、Antigravity CLI 和 pi：这四个运行时是 Runner 的一等公民，会持续开发、测试并跟进上游 CLI 变更。**社区支持**的智能体是 Grok Build、GitHub Copilot CLI、Cursor、OpenCode v2、TRAE CLI 和 Muse Code：它们按尽力支持原则运行聊天和任务，排查故障与适配上游变更主要依赖社区[提交 issue](https://github.com/yicheng47/runner/issues/new) 或 PR。同一级别内，各智能体的功能仍有差异；下文分别说明每个智能体支持的功能。
 
 ## 智能体设置
 
@@ -51,6 +51,7 @@ Runner 在全平台都按 shell 词法拆分 **自定义参数**，且不展开 
 | Grok Build | `grok` | [Grok Build 设置](https://docs.x.ai/build/overview)；使用已有 grok.com 登录；自动更新 |
 | OpenCode v2 | `opencode` | [OpenCode v2 文档](https://opencode.ai/v2/docs)；配置可用提供商与模型 |
 | TRAE CLI | `trae` | 需主动启用；安装配置 CLI 后在设置 → 智能体中开启 |
+| Muse Code | `muse` | Meta Muse；在 Runner 中启动前先通过 `muse` CLI 登录 |
 
 除 TRAE 外，列出的运行时被检测到后默认启用。运行时名称是 Runner 标识，不一定等于可执行文件名称。例如 Claude Code 的运行时为 `claude-code`，可执行文件为 `claude`。
 
@@ -86,6 +87,8 @@ Runner 在全平台都按 shell 词法拆分 **自定义参数**，且不展开 
 **OpenCode v2** 支持聊天、角色、小队、精确会话标识、动态模型与模型变体、OSC 7501 程序状态（2.1.0+，含审批与问题等待以及 `opencode.db` 失败/中断结果）、技能目录、MCP 设置、Runner 技能以及针对过旧 2.0.x 安装的 `opencode upgrade` 恢复。没有聊天分叉、用量指示器或全局技能开关。后端/原生数据检查覆盖回复、协调与停止/恢复；Windows 检查尚未验证。任务使用其自动权限模式。
 
 **TRAE CLI** 仍需主动启用。提供技能目录、MCP 配置与任务权限支持。不要假定它与主要运行时具有相同功能或平台支持。
+
+**Muse Code** 支持聊天、角色、小队、任务权限绕过，以及通过 `muse resume` 恢复已保存的会话。模型选择沿用 CLI 默认值；推理强度映射到 `--reasoning-effort`。提供技能目录，但没有全局技能开关、MCP 设置、用量指示、分叉或更新控制。状态基于终端活动（无钩子或 OSC 7501）。macOS 为已验证平台；Windows 尚未验证。
 
 ## 平台与恢复说明
 

@@ -298,7 +298,7 @@ pub(super) fn apply_migration(
         if version == 26 {
             backfill_0026_launch_definitions(&tx)?;
         }
-        if version == 31 {
+        if version == 35 {
             backfill_0031_onboarding_completed(&tx)?;
         }
         if foreign_keys_off {

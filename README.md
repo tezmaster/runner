@@ -117,7 +117,7 @@ If Runner is useful to you, consider supporting its ongoing development and main
 
 **First-tier:** Claude Code, Codex, Antigravity CLI and pi. These four runtimes are Runner's first-class citizens — actively developed, tested, and maintained against upstream CLI changes.
 
-**Community-supported:** Grok Build, GitHub Copilot CLI, Cursor, OpenCode v2 and TRAE CLI (opt-in). They run chats and missions on a best-effort basis, and Runner relies mainly on community [issues](https://github.com/yicheng47/runner/issues/new) and pull requests to catch regressions and keep their adapters up to date.
+**Community-supported:** Grok Build, GitHub Copilot CLI, Cursor, OpenCode v2, TRAE CLI (opt-in) and Muse Code. They run chats and missions on a best-effort basis, and Runner relies mainly on community [issues](https://github.com/yicheng47/runner/issues/new) and pull requests to catch regressions and keep their adapters up to date.
 
 Features and platform support vary by agent.
 

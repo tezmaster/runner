@@ -246,8 +246,9 @@ pub(super) fn build_chart(
             let group_value: f64 = members.iter().map(|call| value(call)).sum();
             let points = members
                 .iter()
-                .map(|call| pair_of(call))
-                .try_fold(Pair::default(), |sum, next| add_pair(Some(sum), next))
+                .try_fold(Pair::default(), |sum, call| {
+                    add_pair(Some(sum), pair_of(call))
+                })
                 .map(Pair::range);
             let tokens: i64 = members.iter().map(|call| token_total(call)).sum();
             // The biggest calls, shown in the order they happened.
@@ -288,8 +289,9 @@ pub(super) fn build_chart(
                 rest_calls: rest.len(),
                 rest_points: rest
                     .iter()
-                    .map(|call| pair_of(call))
-                    .try_fold(Pair::default(), |sum, next| add_pair(Some(sum), next))
+                    .try_fold(Pair::default(), |sum, call| {
+                        add_pair(Some(sum), pair_of(call))
+                    })
                     .map(Pair::range),
                 rest_tokens: rest.iter().map(|call| token_total(call)).sum(),
                 rest_share: share(rest_value),

@@ -1979,18 +1979,19 @@ fn migration_0030_adds_a_saved_files_root_that_goes_with_its_row() {
 
 #[test]
 fn migration_0031_marks_existing_user_history_and_leaves_fresh_and_seed_only_unset() {
-    // 1. Fresh DB at 30 -> 31 leaves onboarding unset.
+    // Fork: upstream's 0031 onboarding migration is applied as version 35.
+    // 1. Fresh DB at 34 -> 35 leaves onboarding unset.
     let mut fresh = Connection::open_in_memory().unwrap();
-    run_migrations_up_to(&mut fresh, 30).unwrap();
-    run_migrations_up_to(&mut fresh, 31).unwrap();
+    run_migrations_up_to(&mut fresh, 34).unwrap();
+    run_migrations_up_to(&mut fresh, 35).unwrap();
     assert_eq!(
         super::app_state::onboarding_completed_at_conn(&fresh).unwrap(),
         None
     );
 
-    // 2. Seed-only DB at 30 -> 31 leaves onboarding unset.
+    // 2. Seed-only DB at 34 -> 35 leaves onboarding unset.
     let mut seed_only = Connection::open_in_memory().unwrap();
-    run_migrations_up_to(&mut seed_only, 30).unwrap();
+    run_migrations_up_to(&mut seed_only, 34).unwrap();
     seed_only
         .execute(
             "INSERT INTO crews (id, name, created_at, updated_at) VALUES (?1, 'Pair coding crew', '2026-08-01T00:00:00Z', '2026-08-01T00:00:00Z')",
@@ -2005,7 +2006,7 @@ fn migration_0031_marks_existing_user_history_and_leaves_fresh_and_seed_only_uns
             params![SEED_CODER_ROLE_ID, SEED_REVIEWER_ROLE_ID],
         )
         .unwrap();
-    run_migrations_up_to(&mut seed_only, 31).unwrap();
+    run_migrations_up_to(&mut seed_only, 35).unwrap();
     assert_eq!(
         super::app_state::onboarding_completed_at_conn(&seed_only).unwrap(),
         None
@@ -2013,14 +2014,14 @@ fn migration_0031_marks_existing_user_history_and_leaves_fresh_and_seed_only_uns
 
     // 3. Any session marks onboarding completed.
     let mut with_session = Connection::open_in_memory().unwrap();
-    run_migrations_up_to(&mut with_session, 30).unwrap();
+    run_migrations_up_to(&mut with_session, 34).unwrap();
     with_session
         .execute(
             "INSERT INTO sessions (id, status) VALUES ('s1', 'stopped')",
             [],
         )
         .unwrap();
-    run_migrations_up_to(&mut with_session, 31).unwrap();
+    run_migrations_up_to(&mut with_session, 35).unwrap();
     assert!(
         super::app_state::onboarding_completed_at_conn(&with_session)
             .unwrap()
@@ -2029,14 +2030,14 @@ fn migration_0031_marks_existing_user_history_and_leaves_fresh_and_seed_only_uns
 
     // 4. Any mission marks onboarding completed.
     let mut with_mission = Connection::open_in_memory().unwrap();
-    run_migrations_up_to(&mut with_mission, 30).unwrap();
+    run_migrations_up_to(&mut with_mission, 34).unwrap();
     with_mission
         .execute(
             "INSERT INTO missions (id, title, status, started_at) VALUES ('m1', 'M', 'running', '2026-11-02T00:00:00Z')",
             [],
         )
         .unwrap();
-    run_migrations_up_to(&mut with_mission, 31).unwrap();
+    run_migrations_up_to(&mut with_mission, 35).unwrap();
     assert!(
         super::app_state::onboarding_completed_at_conn(&with_mission)
             .unwrap()
@@ -2045,16 +2046,16 @@ fn migration_0031_marks_existing_user_history_and_leaves_fresh_and_seed_only_uns
 
     // 5. Any non-seed crew marks onboarding completed.
     let mut with_crew = Connection::open_in_memory().unwrap();
-    run_migrations_up_to(&mut with_crew, 30).unwrap();
+    run_migrations_up_to(&mut with_crew, 34).unwrap();
     insert_crew(&with_crew, "custom");
-    run_migrations_up_to(&mut with_crew, 31).unwrap();
+    run_migrations_up_to(&mut with_crew, 35).unwrap();
     assert!(super::app_state::onboarding_completed_at_conn(&with_crew)
         .unwrap()
         .is_some());
 
     // 6. Any non-seed role marks onboarding completed (even if seed crew exists).
     let mut with_role = Connection::open_in_memory().unwrap();
-    run_migrations_up_to(&mut with_role, 30).unwrap();
+    run_migrations_up_to(&mut with_role, 34).unwrap();
     with_role
         .execute(
             "INSERT INTO crews (id, name, created_at, updated_at) VALUES (?1, 'Pair coding crew', '2026-08-01T00:00:00Z', '2026-08-01T00:00:00Z')",
@@ -2062,7 +2063,7 @@ fn migration_0031_marks_existing_user_history_and_leaves_fresh_and_seed_only_uns
         )
         .unwrap();
     insert_role(&with_role, "custom-role", "helper").unwrap();
-    run_migrations_up_to(&mut with_role, 31).unwrap();
+    run_migrations_up_to(&mut with_role, 35).unwrap();
     assert!(super::app_state::onboarding_completed_at_conn(&with_role)
         .unwrap()
         .is_some());
