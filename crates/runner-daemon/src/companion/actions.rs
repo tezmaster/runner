@@ -462,6 +462,7 @@ impl DaemonCore {
                     p::crew::CreateCrewInput {
                         name: value,
                         system_prompt_addendum: conventions,
+                        ..Default::default()
                     },
                 )
                 .map_err(failed)?;
@@ -482,6 +483,7 @@ impl DaemonCore {
                     p::crew::UpdateCrewInput {
                         name: Some(value),
                         system_prompt_addendum: Some(conventions),
+                        ..Default::default()
                     },
                 )
                 .map_err(failed)?;

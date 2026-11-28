@@ -969,6 +969,7 @@ mod tests {
                 id: "crew".into(),
                 name: "Test crew".into(),
                 system_prompt_addendum: None,
+                default_budget_points: None,
                 created_at: now,
                 updated_at: now,
             },

@@ -9,6 +9,11 @@ pub struct CreateCrewInput {
     /// existing" semantic. See #54.
     #[serde(default)]
     pub system_prompt_addendum: Option<String>,
+    /// Optional default spend budget for missions started with this crew,
+    /// in points of the Week allowance window. None = unlimited until the
+    /// mission sets its own limit.
+    #[serde(default)]
+    pub default_budget_points: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -24,6 +29,14 @@ pub struct UpdateCrewInput {
         deserialize_with = "super::double_option"
     )]
     pub system_prompt_addendum: Option<Option<String>>,
+    /// Outer None = leave untouched; outer Some(inner) = write inner
+    /// (None clears back to unlimited).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::double_option"
+    )]
+    pub default_budget_points: Option<Option<f64>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -4,7 +4,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::{Error, Result};
-use runner_core::protocol::{MissionRating, RatingVerdict, SlotUsage};
+use runner_core::protocol::{MissionBudgetConfig, MissionRating, RatingVerdict, SlotUsage};
 
 pub fn set_rating(
     conn: &Connection,
@@ -56,6 +56,90 @@ pub fn get_rating(conn: &Connection, mission_id: &str) -> Result<Option<MissionR
     .transpose()
 }
 
+/// A mission's spend budget (CR-014). `None` when the mission never set one:
+/// callers fall back to the crew default, then to unlimited.
+pub fn get_budget_config(
+    conn: &Connection,
+    mission_id: &str,
+) -> Result<Option<MissionBudgetConfig>> {
+    conn.query_row(
+        "SELECT limit_points, threshold, paused, paused_at, paused_reason
+           FROM mission_budget_config WHERE mission_id = ?1",
+        params![mission_id],
+        |row| {
+            Ok(MissionBudgetConfig {
+                mission_id: mission_id.to_string(),
+                limit_points: row.get::<_, Option<f64>>(0)?,
+                threshold: row.get(1)?,
+                paused: row.get::<_, i64>(2)? != 0,
+                paused_at: row.get(3)?,
+                paused_reason: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Error::from)
+}
+
+/// Insert or replace the mission's budget. A `None` limit clears back to
+/// unlimited (the row stays so the threshold choice survives).
+pub fn set_budget_config(
+    conn: &Connection,
+    mission_id: &str,
+    limit_points: Option<f64>,
+    threshold: f64,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO mission_budget_config
+             (mission_id, limit_points, threshold, paused, paused_at, paused_reason, paused_question_id)
+         VALUES (?1, ?2, ?3, 0, NULL, NULL, NULL)
+         ON CONFLICT(mission_id) DO UPDATE SET
+             limit_points = excluded.limit_points, threshold = excluded.threshold",
+        params![mission_id, limit_points, threshold],
+    )?;
+    Ok(())
+}
+
+/// Mark the mission paused by its budget, with the reason and the
+/// human_question card id for audit. Returns false when already paused.
+pub fn set_budget_paused(
+    conn: &Connection,
+    mission_id: &str,
+    at: &str,
+    reason: &str,
+    question_id: Option<&str>,
+) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE mission_budget_config
+            SET paused = 1, paused_at = ?2, paused_reason = ?3, paused_question_id = ?4
+          WHERE mission_id = ?1 AND paused = 0",
+        params![mission_id, at, reason, question_id],
+    )? > 0)
+}
+
+/// Clear a budget pause (limit raised or mission stopped). Returns false
+/// when the mission was not paused.
+pub fn clear_budget_paused(conn: &Connection, mission_id: &str) -> Result<bool> {
+    Ok(conn.execute(
+        "UPDATE mission_budget_config
+            SET paused = 0, paused_at = NULL, paused_reason = NULL, paused_question_id = NULL
+          WHERE mission_id = ?1 AND paused != 0",
+        params![mission_id],
+    )? > 0)
+}
+
+/// The human_question card id recorded with the pause, if any.
+pub fn budget_pause_question_id(conn: &Connection, mission_id: &str) -> Result<Option<String>> {
+    conn.query_row(
+        "SELECT paused_question_id FROM mission_budget_config WHERE mission_id = ?1",
+        params![mission_id],
+        |row| row.get::<_, Option<String>>(0),
+    )
+    .optional()
+    .map_err(Error::from)
+    .map(|row| row.flatten())
+}
+
 /// Delete the rating and recorded usage of `mission_ids`, ahead of deleting
 /// the missions themselves (the foreign keys are RESTRICT).
 pub fn delete_for_missions(conn: &Connection, mission_ids: &[String]) -> Result<()> {
@@ -69,6 +153,7 @@ pub fn delete_for_missions(conn: &Connection, mission_ids: &[String]) -> Result<
         "mission_budget_sample",
         "mission_budget_basis",
         "mission_usage_call",
+        "mission_budget_config",
     ] {
         conn.execute(
             &format!("DELETE FROM {table} WHERE mission_id IN ({placeholders})"),
@@ -198,13 +283,16 @@ pub fn list_budget_samples(conn: &Connection, mission_id: &str) -> Result<Vec<Bu
     Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
 }
 
-/// The agent sessions that are not part of `mission_id`, on `runtime`: their
-/// start, their stop (None while running) and whether they are still live.
+/// A session overlapping the mission's window: its start, its stop (None
+/// while running) and whether it is still live.
+pub type OverlappingSession = (Option<String>, Option<String>, bool);
+
+/// The agent sessions that are not part of `mission_id`, on `runtime`.
 pub fn other_sessions_on_runtime(
     conn: &Connection,
     mission_id: &str,
     runtime: &str,
-) -> Result<Vec<(Option<String>, Option<String>, bool)>> {
+) -> Result<Vec<OverlappingSession>> {
     let mut stmt = conn.prepare(
         "SELECT started_at, stopped_at, status = 'running'
          FROM sessions
@@ -254,7 +342,11 @@ pub struct BudgetBasisRow {
     pub machine: Tokens,
 }
 
-pub fn insert_budget_basis(conn: &Connection, mission_id: &str, row: &BudgetBasisRow) -> Result<()> {
+pub fn insert_budget_basis(
+    conn: &Connection,
+    mission_id: &str,
+    row: &BudgetBasisRow,
+) -> Result<()> {
     conn.execute(
         "INSERT OR REPLACE INTO mission_budget_basis (
              mission_id, runtime, read_at, week_start,
@@ -310,7 +402,11 @@ pub fn list_budget_basis(conn: &Connection, mission_id: &str) -> Result<Vec<Budg
 
 /// The agent session keys of a mission's sessions, which tie them to a
 /// runtime's own logs.
-pub fn mission_session_keys(conn: &Connection, mission_id: &str, runtime: &str) -> Result<Vec<String>> {
+pub fn mission_session_keys(
+    conn: &Connection,
+    mission_id: &str,
+    runtime: &str,
+) -> Result<Vec<String>> {
     let mut stmt = conn.prepare(
         "SELECT agent_session_key FROM sessions
          WHERE mission_id = ?1 AND agent_runtime = ?2 AND agent_session_key IS NOT NULL",

@@ -144,6 +144,22 @@ pub struct MissionBudget {
     pub share_high: Option<f64>,
 }
 
+/// A mission's spend budget (CR-014): points of the Week allowance window,
+/// with the fraction of the limit that pauses the mission's agents.
+/// `limit_points` of `None` is unlimited: no crew default and no mission
+/// limit were set. `paused` mirrors `mission_budget_config`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MissionBudgetConfig {
+    pub mission_id: String,
+    pub limit_points: Option<f64>,
+    pub threshold: f64,
+    pub paused: bool,
+    #[serde(default)]
+    pub paused_at: Option<String>,
+    #[serde(default)]
+    pub paused_reason: Option<String>,
+}
+
 /// One model call of a mission, with the points of the allowance it used,
 /// split by tokens the same way as the mission's total.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

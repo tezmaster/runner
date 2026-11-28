@@ -111,6 +111,7 @@ pub(super) fn custom_flags_placeholder(runtime: Runtime) -> &'static str {
     match runtime {
         Runtime::Codex => "--search -c model_verbosity=high",
         Runtime::ClaudeCode => "--verbose --max-budget-usd 5",
+        Runtime::Muse => "--parallel-tool-calls",
         Runtime::Antigravity => "--verbose",
         Runtime::Pi => "--no-tools --verbose",
         Runtime::Copilot => "--no-color",

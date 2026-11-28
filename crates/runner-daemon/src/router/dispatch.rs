@@ -210,6 +210,10 @@ impl Dispatcher {
         if self.stopped {
             return None;
         }
+        // A spend budget pause (CR-014) holds new injections: in-flight
+        // turns finish on their own and idle out. Bookkeeping below keeps
+        // running so a resume reconciles cleanly.
+        let paused = router.budget_paused();
         for (handle, subscriber) in &mut self.subscribers {
             let unread = backlogs.get(handle).copied().unwrap_or(0);
             if subscriber.retry.is_some_and(|deadline| now >= deadline) {
@@ -223,11 +227,15 @@ impl Dispatcher {
                     {
                         attempt.probe.locate(&current.rows);
                     }
-                    let submitted = router.injector.inject_reserved(
-                        &subscriber.session_id,
-                        attempt.token,
-                        b"\r",
-                    );
+                    let submitted = if paused {
+                        Ok(false)
+                    } else {
+                        router.injector.inject_reserved(
+                            &subscriber.session_id,
+                            attempt.token,
+                            b"\r",
+                        )
+                    };
                     router
                         .injector
                         .finish_delivery(&subscriber.session_id, attempt.token);
@@ -372,6 +380,22 @@ impl Dispatcher {
                 if state == ProbeState::Present {
                     unsent.seen = true;
                     subscriber.input_cleared = false;
+                }
+                // A budget pause holds resubmits like first attempts: the
+                // unsent notice stays queued until resume.
+                if paused {
+                    subscriber.unsent = Some(unsent);
+                    subscriber.pause_check = Some(now + CONFIRM_WINDOW);
+                    Self::hold(
+                        router,
+                        handle,
+                        subscriber,
+                        (unread > 0).then_some(DeliveryReadiness::Unsent),
+                        unread,
+                        now,
+                    );
+                    Self::blocked(router, handle, subscriber, unread, Some("unsubmitted"));
+                    continue;
                 }
                 unsent.tracked |= tracked || current.as_ref().is_some_and(|current| current.held);
                 let readiness = router.injector.delivery_readiness(&subscriber.session_id);
@@ -533,7 +557,10 @@ impl Dispatcher {
                 blocked_reason(readiness),
             );
             match readiness {
-                DeliveryReadiness::Ready { idle: true } | DeliveryReadiness::Working => {
+                // A budget pause holds new reservations: idle agents stay
+                // idle until resume. Paused subscribers fall through to the
+                // no-op arm with their queue intact.
+                DeliveryReadiness::Ready { idle: true } | DeliveryReadiness::Working if !paused => {
                     match router.injector.reserve_delivery(&subscriber.session_id) {
                         Ok(DeliveryReservation::Ready(token)) => {
                             let unread = router

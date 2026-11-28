@@ -66,6 +66,8 @@ pub use mcp::*;
 
 pub use discovery::DiscoverySnapshot;
 
+pub mod addon;
+pub use addon::*;
 pub mod agent_skill;
 
 pub mod runtime_paths;

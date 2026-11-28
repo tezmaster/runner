@@ -301,7 +301,8 @@ fn slot_runtime_select_restores_role_and_override_in_selector_order() {
             "trae",
             "cursor",
             "grok",
-            "opencode"
+            "opencode",
+            "muse"
         ]
     );
 }
@@ -585,6 +586,7 @@ impl CrewPageHarness {
             runner_daemon::ops::crew::CreateCrewInput {
                 name: name.into(),
                 system_prompt_addendum: conventions.map(str::to_owned),
+                ..Default::default()
             },
         )
         .unwrap();

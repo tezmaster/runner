@@ -118,6 +118,7 @@ impl NativeRoot {
         let input = CreateCrewInput {
             name,
             system_prompt_addendum: super::logic::trimmed_option(form.conventions.read(cx).text()),
+            ..Default::default()
         };
         let core = self.core(cx).clone();
         let task = cx.background_spawn(async move {

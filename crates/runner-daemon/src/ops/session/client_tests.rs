@@ -358,6 +358,7 @@ fn mission_session_detail_resolves_inherited_runtime_and_keeps_speed_source() {
                 id: "crew".into(),
                 name: "Pair".into(),
                 system_prompt_addendum: None,
+                default_budget_points: None,
                 created_at: now,
                 updated_at: now,
             },

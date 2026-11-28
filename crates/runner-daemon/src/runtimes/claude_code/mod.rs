@@ -1,3 +1,4 @@
+pub(crate) mod history;
 pub(crate) mod launch;
 pub(crate) mod models;
 pub(crate) mod onboarding;
@@ -309,6 +310,9 @@ impl RuntimeAdapter for ClaudeCode {
     fn usage(&self) -> Option<&'static UsageSource> {
         Some(&USAGE)
     }
+    fn token_history(&self) -> Option<&'static TokenHistory> {
+        Some(&HISTORY)
+    }
 
     fn skills(&self) -> SkillSupport {
         SkillSupport {
@@ -542,6 +546,10 @@ static USAGE: UsageSource = UsageSource {
             usage::fetch_claude(env).map(Into::into)
         }
     },
+};
+
+static HISTORY: TokenHistory = TokenHistory {
+    read: history::read_since,
 };
 
 static MCP: McpConfig = McpConfig {

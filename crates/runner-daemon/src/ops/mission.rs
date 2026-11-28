@@ -969,6 +969,18 @@ fn mount_mission_router(state: &AppCore, mission: &Mission, mount: Mount<'_>) ->
         router.reconstruct_from_log()?;
     }
 
+    // A budget pause survives restarts: the dispatcher holds deliveries
+    // until the limit is raised (CR-014).
+    {
+        let conn = state.db.get()?;
+        let paused = repo::mission_review::get_budget_config(&conn, &mission.id)?
+            .map(|config| config.paused)
+            .unwrap_or(false);
+        if paused {
+            router.set_budget_paused(true);
+        }
+    }
+
     let roster_handles: Vec<String> = roster.iter().map(|m| m.slot.slot_handle.clone()).collect();
     let channel_emitter: Arc<dyn BusEmitter> = Arc::new(ChannelBusEvents(state.events.clone()));
     let router_emitter: Arc<dyn BusEmitter> = Arc::new(RouterSubscriber(Arc::clone(&router)));

@@ -165,7 +165,8 @@ record!(CommandInstallInputs {
 variant!(CommandPlatform => Self::Unix);
 record!(CreateCrewInput {
     name,
-    system_prompt_addendum
+    system_prompt_addendum,
+    default_budget_points
 });
 record!(CreateRoleInput {
     handle,
@@ -192,6 +193,7 @@ record!(Crew {
     id,
     name,
     system_prompt_addendum,
+    default_budget_points,
     created_at,
     updated_at
 });
@@ -747,7 +749,16 @@ variant!(TurnOutcome => Self::Completed);
 variant!(UnavailableReason => Self::SignIn);
 record!(UpdateCrewInput {
     name,
-    system_prompt_addendum
+    system_prompt_addendum,
+    default_budget_points
+});
+record!(MissionBudgetConfig {
+    mission_id,
+    limit_points,
+    threshold,
+    paused,
+    paused_at,
+    paused_reason
 });
 record!(UpdateRoleInput {
     display_name,

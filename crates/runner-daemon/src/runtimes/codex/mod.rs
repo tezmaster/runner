@@ -3,6 +3,7 @@ pub(crate) mod codex_status;
 pub(crate) mod codex_trust;
 mod conversation;
 pub(crate) mod fork;
+pub(crate) mod history;
 pub(crate) mod models;
 mod program_status;
 pub(crate) mod skills;
@@ -278,6 +279,9 @@ impl RuntimeAdapter for Codex {
     fn usage(&self) -> Option<&'static UsageSource> {
         Some(&USAGE)
     }
+    fn token_history(&self) -> Option<&'static TokenHistory> {
+        Some(&HISTORY)
+    }
 
     fn skills(&self) -> SkillSupport {
         SkillSupport {
@@ -478,6 +482,10 @@ static DISCOVERY: ModelDiscoverySource = ModelDiscoverySource {
 
 static USAGE: UsageSource = UsageSource {
     fetch: |command, env, _denied| usage::fetch_codex(command, env),
+};
+
+static HISTORY: TokenHistory = TokenHistory {
+    read: history::read_since,
 };
 
 static MCP: McpConfig = McpConfig {

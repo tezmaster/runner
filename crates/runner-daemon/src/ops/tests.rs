@@ -30,7 +30,18 @@ fn every_delete_leaves_foreign_key_check_empty_on_a_real_database() {
         .unwrap();
     let expected = [
         ("mission_budget_basis", "mission_id", "missions", "RESTRICT"),
-        ("mission_budget_sample", "mission_id", "missions", "RESTRICT"),
+        (
+            "mission_budget_config",
+            "mission_id",
+            "missions",
+            "RESTRICT",
+        ),
+        (
+            "mission_budget_sample",
+            "mission_id",
+            "missions",
+            "RESTRICT",
+        ),
         ("mission_rating", "mission_id", "missions", "RESTRICT"),
         ("mission_slot_usage", "mission_id", "missions", "RESTRICT"),
         ("mission_usage_call", "mission_id", "missions", "RESTRICT"),
@@ -86,6 +97,14 @@ fn every_delete_leaves_foreign_key_check_empty_on_a_real_database() {
          UPDATE missions SET linked_session_id = 'chat-deleted' WHERE id = 'm-kept';",
         p = project.id
     ))
+    .unwrap();
+    // A budget config on the deleted mission: the mission delete must take
+    // it with it (foreign keys are RESTRICT).
+    conn.execute(
+        "INSERT INTO mission_budget_config (mission_id, limit_points, threshold, paused)
+         VALUES ('m-deleted', 5.0, 0.85, 0)",
+        [],
+    )
     .unwrap();
     for (id, crew, role, handle, position, lead) in [
         ("s-doomed-crew", "c-doomed", "r-kept", "lead", 0, true),

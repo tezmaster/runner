@@ -41,6 +41,10 @@ pub struct Crew {
     /// direct chats ignore it. NULL / empty = no splice. See #54.
     #[serde(default)]
     pub system_prompt_addendum: Option<String>,
+    /// Default spend budget for missions started with this crew, in points
+    /// of the Week allowance window. None = unlimited until set.
+    #[serde(default)]
+    pub default_budget_points: Option<f64>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }

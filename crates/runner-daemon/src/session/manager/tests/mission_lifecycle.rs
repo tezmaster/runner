@@ -486,6 +486,7 @@ async fn mission_start_spawn_failure_leaves_live_siblings_and_spawns_later_slots
             crate::ops::crew::CreateCrewInput {
                 name: "Independent slots".into(),
                 system_prompt_addendum: None,
+                ..Default::default()
             },
         )
         .unwrap();

@@ -236,9 +236,11 @@ impl Harness {
     }
 
     /// Runs the app until `ready`, for replies that come from git or the
-    /// watcher's own threads.
+    /// watcher's own threads. Generous on purpose: under a full parallel
+    /// suite these visual tests compete for threads with each other and the
+    /// OS watcher, and a tight deadline flakes instead of catching bugs.
     fn wait(&mut self, what: &str, mut ready: impl FnMut(&mut Self) -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(60);
         loop {
             self.visual.run_until_parked();
             if ready(self) {

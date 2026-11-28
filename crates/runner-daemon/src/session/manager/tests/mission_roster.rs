@@ -61,6 +61,7 @@ async fn mission_start_spawns_the_snapshot_even_when_the_crew_changes() {
             crate::ops::crew::CreateCrewInput {
                 name: "Original".into(),
                 system_prompt_addendum: Some("ORIGINAL_RULES".into()),
+                ..Default::default()
             },
         )
         .unwrap();
