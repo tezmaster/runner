@@ -184,6 +184,16 @@ pub(crate) fn sample_with(
                         machine: tokens(machine),
                     },
                 )?;
+                // CR-025: one `usage_reported` event per slot handle with nonzero tokens (best-effort).
+                super::usage_events::emit_usage_reported(
+                    &conn,
+                    &core.app_data_dir,
+                    mission_id,
+                    &runtime,
+                    &scan,
+                    &own,
+                    now,
+                );
             }
         }
     }

@@ -136,6 +136,97 @@ impl ForwarderEmitCtx {
             .append(self.session_status_draft(state, source, status))
             .map(|_| ())
     }
+
+    /// Draft for `slot_started` (CR-025): the slot's agent run began.
+    /// Token fields are zero; quantities flow through `usage_reported`.
+    pub(super) fn slot_started_draft(
+        &self,
+        runtime: Option<&str>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> EventDraft {
+        crate::ops::mission::usage_events::slot_started_draft(
+            self.crew_id.as_deref(),
+            &self.mission_id,
+            &self.handle,
+            runtime,
+            at,
+        )
+    }
+
+    /// Draft for `slot_stopped` (CR-025): the slot's agent run ended.
+    pub(super) fn slot_stopped_draft(
+        &self,
+        runtime: Option<&str>,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> EventDraft {
+        crate::ops::mission::usage_events::slot_stopped_draft(
+            self.crew_id.as_deref(),
+            &self.mission_id,
+            &self.handle,
+            runtime,
+            at,
+        )
+    }
+
+    /// Blocking append of a `slot_started` row. Callers are the spawn
+    /// path and other blocking contexts — never the forwarder consumer
+    /// thread (see `try_append_slot_stopped`).
+    pub(super) fn append_slot_started(&self, runtime: Option<&str>) {
+        if let Err(error) = self
+            .event_log
+            .append(self.slot_started_draft(runtime, chrono::Utc::now()))
+        {
+            log::warn!("slot_started emit failed for {}: {error}", self.handle);
+        }
+    }
+
+    /// Blocking append of a `slot_stopped` row for blocking contexts
+    /// (e.g. archive). The forwarder consumer thread must use
+    /// `try_append_slot_stopped` instead.
+    pub(super) fn append_slot_stopped(&self, runtime: Option<&str>) {
+        if let Err(error) = self
+            .event_log
+            .append(self.slot_stopped_draft(runtime, chrono::Utc::now()))
+        {
+            log::warn!("slot_stopped emit failed for {}: {error}", self.handle);
+        }
+    }
+
+    /// Non-blocking append of a `slot_stopped` row for the forwarder
+    /// consumer thread, which shares its receiver with the terminal
+    /// output stream and the exit reap — a stuck flock would freeze
+    /// them. Mirrors `try_append_session_status`.
+    pub(super) fn try_append_slot_stopped(&self, runtime: Option<&str>) {
+        match self.try_append_with_retry(self.slot_stopped_draft(runtime, chrono::Utc::now())) {
+            Ok(()) => {}
+            Err(TryAppendError::Contended) => {
+                log::warn!("slot_stopped emit contended for {}", self.handle);
+            }
+            Err(TryAppendError::Failed(error)) => {
+                log::warn!("slot_stopped emit failed for {}: {error}", self.handle);
+            }
+        }
+    }
+}
+
+impl CoreSessionEvents {
+    /// Mission slot sink for CR-025 usage events, cloned from live
+    /// session state. `None` for direct chats and unknown sessions.
+    fn mission_sink(&self, session_id: &str) -> Option<ForwarderEmitCtx> {
+        let sessions = self.sessions.upgrade()?;
+        let state = sessions.session_state(session_id)?;
+        state.lock().unwrap().mission_status_sink.clone()
+    }
+
+    /// Best-effort runtime label for the usage-event `source` field,
+    /// read off the session row. `None` falls back to
+    /// `token_history:unknown` in the draft constructors.
+    fn session_runtime(&self, session_id: &str) -> Option<String> {
+        let conn = self.db.get().ok()?;
+        crate::repo::session::get_row(&conn, session_id)
+            .ok()?
+            .and_then(|row| row.agent_runtime)
+    }
 }
 
 /// Streak indices at which the forwarder consumer logs a WARN about
@@ -313,6 +404,13 @@ impl SessionEvents for CoreSessionEvents {
             observer.spawned(ev);
         }
         self.events.emit("session/spawned", ev);
+        // CR-025: the slot's agent run began. Blocking context, so a
+        // blocking append is safe. Direct chats carry no sink and skip.
+        if ev.mission_id.is_some()
+            && let Some(sink) = self.mission_sink(&ev.session_id)
+        {
+            sink.append_slot_started(self.session_runtime(&ev.session_id).as_deref());
+        }
     }
     fn fork_started(&self, ev: &SessionForkStartedEvent) {
         self.events.emit("session/fork-started", ev);
@@ -322,12 +420,28 @@ impl SessionEvents for CoreSessionEvents {
             observer.exit(ev);
         }
         self.events.emit("session/exit", ev);
+        // CR-025: the slot's agent run ended. This handler runs on the
+        // forwarder consumer thread, so the append must not block.
+        if ev.mission_id.is_some()
+            && let Some(sink) = self.mission_sink(&ev.session_id)
+        {
+            sink.try_append_slot_stopped(self.session_runtime(&ev.session_id).as_deref());
+        }
     }
     fn archived(&self, ev: &SessionUpdatedEvent) {
         if let Some(observer) = self.observer.observer() {
             observer.archived(ev);
         }
         self.events.emit("session/archived", ev);
+        // CR-025: session archived after its run ended. Blocking
+        // context. Today's callers archive direct chats only
+        // (`mission_id: None`, state already forgotten), so this is a
+        // no-op until a mission-archive path carries a mission id.
+        if ev.mission_id.is_some()
+            && let Some(sink) = self.mission_sink(&ev.session_id)
+        {
+            sink.append_slot_stopped(self.session_runtime(&ev.session_id).as_deref());
+        }
     }
     fn updated(&self, ev: &SessionUpdatedEvent) {
         if let Some(observer) = self.observer.observer() {
