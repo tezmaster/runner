@@ -7,6 +7,7 @@ pub mod report;
 pub mod review;
 pub mod roles;
 pub mod roster;
+pub mod slot_attribution;
 
 pub fn mission_set_project(
     state: &AppCore,
