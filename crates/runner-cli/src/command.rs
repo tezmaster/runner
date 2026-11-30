@@ -26,6 +26,7 @@ mod project;
 mod role;
 mod session;
 mod shared;
+mod standing;
 mod status;
 mod worktree;
 
@@ -42,6 +43,7 @@ use project::*;
 use role::*;
 use session::*;
 use shared::*;
+use standing::*;
 use status::*;
 use worktree::*;
 
@@ -486,6 +488,7 @@ async fn run_connected(
         Command::Role { command } => run_role(client, command).await,
         Command::Crew { command } => run_crew(client, command).await,
         Command::Mission { command } => run_mission(client, command, context, session).await,
+        Command::Standing { command } => run_standing(client, command).await,
         Command::Chat { command } => run_chat(client, command).await,
         Command::Session { command } => run_session(client, command).await,
         Command::Msg { command } => run_msg(client, command, context).await,

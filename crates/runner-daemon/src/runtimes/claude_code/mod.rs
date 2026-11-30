@@ -66,7 +66,11 @@ fn claude_launch_settings(role_args: &[String], app_data_dir: &Path) -> Vec<Stri
         "theme": "auto",
         "hooks": {},
     });
-    for &event in claude_status::EVENTS {
+    // PreToolUse is policy-only, not status: the reporter evaluates the
+    // deny baseline (runner-core::policy) and prints a blocking verdict on
+    // stdout for matched tool calls. The status parser ignores this event
+    // (it is not in EVENTS), so this registration has no status impact.
+    for event in claude_status::EVENTS.iter().chain(&["PreToolUse"]).copied() {
         if !ClaudeCode
             .status_hooks()
             .is_some_and(|hooks| hooks.supported(cfg!(windows)))

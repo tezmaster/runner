@@ -30,6 +30,13 @@ pub enum View {
     MissionUsageList,
     MissionBackfill,
     MissionFeed,
+    MissionVerify,
+    Standing,
+    StandingList,
+    StandingMemory,
+    StandingMemoryList,
+    StandingMemoryHarvest,
+    StandingSchedule,
     SessionList,
     SessionShow,
     SessionArchive,
@@ -146,6 +153,13 @@ fn render_default(view: View, value: &Value) -> Vec<String> {
         View::MissionUsageList => render_mission_usage_list(value),
         View::MissionBackfill => render_mission_backfill(value),
         View::MissionFeed => render_mission_feed(value),
+        View::MissionVerify => render_mission_verify(value),
+        View::Standing => render_standing(value),
+        View::StandingList => render_standing_list(value),
+        View::StandingMemory => render_standing_memory(value),
+        View::StandingMemoryList => render_standing_memory_list(value),
+        View::StandingMemoryHarvest => render_standing_harvest(value),
+        View::StandingSchedule => render_standing_schedule(value),
         View::SessionList => render_session_list(value),
         View::SessionShow => render_session_show(value),
         View::SessionArchive => render_session_archive(value),
@@ -903,6 +917,198 @@ fn displayed_mission_status(
     } else {
         cell(status)
     }
+}
+
+fn render_schedule(value: &Value) -> String {
+    let schedule = value.get("schedule").unwrap_or(&Value::Null);
+    if schedule.is_null() {
+        return "-".to_string();
+    }
+    let mut text = format!(
+        "{} ({})",
+        text(schedule.get("cron_expr")),
+        text(schedule.get("timezone"))
+    );
+    if !schedule
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        text.push_str(" [held]");
+    }
+    text
+}
+
+fn render_standing(value: &Value) -> Vec<String> {
+    let limits = value
+        .get("action_limits")
+        .and_then(Value::as_array)
+        .map(|limits| {
+            limits
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .filter(|limits| !limits.is_empty())
+        .unwrap_or_else(|| "-".to_string());
+    let paused = value
+        .get("paused")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    key_values(&[
+        ("ID", value.get("id")),
+        ("NAME", value.get("name")),
+        ("SPECIALTY", value.get("specialty")),
+        ("CREW", value.get("crew_id")),
+        ("GOAL", value.get("goal_template")),
+        ("LIMITS", Some(&Value::String(limits))),
+        ("PAUSED", Some(&Value::String(paused.to_string()))),
+        ("SCHEDULE", Some(&Value::String(render_schedule(value)))),
+    ])
+}
+
+fn render_standing_schedule(value: &Value) -> Vec<String> {
+    let enabled = value
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    key_values(&[
+        ("STANDING", value.get("standing_id")),
+        ("CRON", value.get("cron_expr")),
+        ("TIMEZONE", value.get("timezone")),
+        (
+            "STATE",
+            Some(&Value::String(if enabled {
+                "active".to_string()
+            } else {
+                "held".to_string()
+            })),
+        ),
+    ])
+}
+
+fn render_standing_memory(value: &Value) -> Vec<String> {
+    key_values(&[
+        ("ID", value.get("id")),
+        ("SCOPE", value.get("scope_kind")),
+        ("TEXT", value.get("text")),
+        ("SOURCE", value.get("source_mission_id")),
+    ])
+}
+
+fn render_standing_memory_list(value: &Value) -> Vec<String> {
+    let rows = array(value)
+        .iter()
+        .map(|row| {
+            vec![
+                cell(row.get("scope_kind")),
+                cell(row.get("text")),
+                cell(row.get("id")),
+            ]
+        })
+        .collect();
+    table(&["SCOPE", "TEXT", "ID"], rows)
+}
+
+fn render_standing_harvest(value: &Value) -> Vec<String> {
+    let mut lines = vec![format!(
+        "added      {}",
+        value
+            .get("added")
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0)
+    )];
+    lines.push(format!(
+        "skipped    {}",
+        value.get("skipped").and_then(Value::as_u64).unwrap_or(0)
+    ));
+    for entry in value
+        .get("added")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        lines.push(format!("+ {}", text(entry.get("text"))));
+    }
+    lines
+}
+
+fn render_standing_list(value: &Value) -> Vec<String> {
+    let rows = array(value)
+        .iter()
+        .map(|row| {
+            let limits = row
+                .get("action_limits")
+                .and_then(Value::as_array)
+                .map(|limits| limits.len().to_string())
+                .unwrap_or_default();
+            let paused = row.get("paused").and_then(Value::as_bool).unwrap_or(false);
+            vec![
+                cell(row.get("name")),
+                cell(row.get("specialty")),
+                cell(row.get("crew_id")),
+                limits,
+                paused.to_string(),
+                render_schedule(row),
+                cell(row.get("id")),
+            ]
+        })
+        .collect();
+    table(
+        &[
+            "NAME",
+            "SPECIALTY",
+            "CREW",
+            "LIMITS",
+            "PAUSED",
+            "SCHEDULE",
+            "ID",
+        ],
+        rows,
+    )
+}
+
+fn render_mission_verify(value: &Value) -> Vec<String> {
+    let mut lines = vec![
+        format!(
+            "checked      {}",
+            value
+                .get("checked")
+                .and_then(Value::as_u64)
+                .unwrap_or_default()
+        ),
+        format!(
+            "unsigned     {}",
+            value
+                .get("unsigned")
+                .and_then(Value::as_u64)
+                .unwrap_or_default()
+        ),
+    ];
+    match value.get("failure") {
+        None | Some(Value::Null) => lines.push("chain intact".to_string()),
+        Some(failure) => {
+            lines.push("CHAIN BREAK".to_string());
+            if let Some(line) = failure.get("event_line").and_then(Value::as_u64) {
+                lines.push(format!("event line   {line}"));
+            } else {
+                lines.push("event line   missing (deleted or truncated)".to_string());
+            }
+            if let Some(line) = failure.get("chain_line").and_then(Value::as_u64) {
+                lines.push(format!("chain line   {line}"));
+            }
+            if let Some(id) = failure.get("id").and_then(Value::as_str) {
+                if !id.is_empty() {
+                    lines.push(format!("event id     {id}"));
+                }
+            }
+            lines.push(format!("expected     {}", text(failure.get("expected"))));
+            lines.push(format!("found        {}", text(failure.get("found"))));
+        }
+    }
+    lines
 }
 
 fn render_mission_feed(value: &Value) -> Vec<String> {

@@ -66,6 +66,11 @@ pub(super) enum Command {
         #[command(subcommand)]
         command: MissionCommand,
     },
+    /// Manage standing crews (durable owners for recurring work).
+    Standing {
+        #[command(subcommand)]
+        command: StandingCommand,
+    },
     /// Start direct chats.
     Chat {
         #[command(subcommand)]
@@ -389,6 +394,8 @@ pub(super) enum MissionCommand {
     },
     /// Show an operational mission snapshot.
     Show { mission: Option<String> },
+    /// Verify a mission's event-log hash chain (tamper evidence).
+    Verify { mission: Option<String> },
     /// Start a mission.
     Start {
         /// Crew ID or exact name.
@@ -550,6 +557,130 @@ pub(super) enum MissionCommand {
         /// Read the note from a file, or from stdin with `-`.
         #[arg(long, conflicts_with = "note")]
         note_file: Option<PathBuf>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(super) enum StandingCommand {
+    /// List standing crews.
+    List,
+    /// Show a standing crew by ID or name.
+    Show { standing: String },
+    /// Create a standing crew.
+    Create {
+        name: String,
+        /// Roster template: crew ID or exact name.
+        #[arg(long)]
+        crew: String,
+        /// One specialty, e.g. "pipeline health".
+        #[arg(long)]
+        specialty: Option<String>,
+        /// Goal text stamped onto spawned missions.
+        #[arg(long, conflicts_with = "goal_file")]
+        goal: Option<String>,
+        /// Read the goal template from a file, or from stdin with `-`.
+        #[arg(long, conflicts_with = "goal")]
+        goal_file: Option<PathBuf>,
+        /// Declared action limit; repeat as needed.
+        #[arg(long = "limit")]
+        limits: Vec<String>,
+    },
+    /// Update a standing crew by ID or name.
+    Update {
+        standing: String,
+        /// Rename the standing crew.
+        #[arg(long)]
+        name: Option<String>,
+        /// Point at a different roster crew (ID or exact name).
+        #[arg(long)]
+        crew: Option<String>,
+        /// Replace the specialty text.
+        #[arg(long)]
+        specialty: Option<String>,
+        /// Replace the goal template.
+        #[arg(long, conflicts_with = "goal_file")]
+        goal: Option<String>,
+        /// Read the replacement goal template from a file, or `-` for stdin.
+        #[arg(long, conflicts_with = "goal")]
+        goal_file: Option<PathBuf>,
+        /// Replace the action limits; repeat as needed.
+        #[arg(long = "limit")]
+        limits: Option<Vec<String>>,
+        /// Hold spawning.
+        #[arg(long, conflicts_with = "unpause")]
+        pause: bool,
+        /// Resume spawning.
+        #[arg(long, conflicts_with = "pause")]
+        unpause: bool,
+    },
+    /// Delete a standing crew by ID or name.
+    Delete { standing: String },
+    /// Spawn a mission from a standing crew by ID or name.
+    Spawn { standing: String },
+    /// Set (or replace) a standing crew's heartbeat schedule.
+    Schedule {
+        standing: String,
+        /// Cron expression: `minute hour dom month dow` (UTC wall clock unless --timezone).
+        #[arg(long)]
+        cron: String,
+        /// `UTC` or `local`.
+        #[arg(long, default_value = "UTC")]
+        timezone: String,
+        /// Create the schedule held instead of active.
+        #[arg(long)]
+        hold: bool,
+    },
+    /// Remove a standing crew's heartbeat schedule.
+    Unschedule { standing: String },
+    /// Inspect or edit standing-crew memory.
+    Memory {
+        /// Use global memory instead of a crew's.
+        #[arg(long, conflicts_with = "crew")]
+        global: bool,
+        /// Standing crew ID or exact name.
+        #[arg(long, conflicts_with = "global")]
+        crew: Option<String>,
+        #[command(subcommand)]
+        command: StandingMemoryCommand,
+    },
+    /// Export a standing crew to a portable TOML file.
+    Export {
+        standing: String,
+        /// Write the file atomically to this path instead of stdout.
+        #[arg(short = 'o', long = "output")]
+        output: Option<PathBuf>,
+    },
+    /// Import a standing crew from a TOML file.
+    Import {
+        /// Path to a local TOML file, or `-` for stdin.
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub(super) enum StandingMemoryCommand {
+    /// List memory entries (global entries first, then the crew's).
+    List,
+    /// Add a memory entry.
+    Add {
+        /// Text of the entry.
+        text: String,
+        /// Provenance: mission ID this was learned from.
+        #[arg(long)]
+        from_mission: Option<String>,
+    },
+    /// Forget a memory entry by ID.
+    Forget { id: String },
+    /// Replace a memory entry's text by ID (scope and provenance stay).
+    Update { id: String, text: String },
+    /// Harvest `LESSON?` lines from a mission's messages into a crew.
+    Harvest {
+        /// Mission to scan.
+        #[arg(long)]
+        mission: String,
+        /// Standing crew ID or exact name to credit.
+        #[arg(long)]
+        crew: String,
     },
 }
 

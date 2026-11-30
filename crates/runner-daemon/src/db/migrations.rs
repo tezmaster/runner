@@ -245,6 +245,26 @@ pub(super) const MIGRATIONS: &[(i64, &str, bool)] = &[
         include_str!("../../migrations/0036_mission_budget_config.sql"),
         false,
     ),
+    (
+        37,
+        include_str!("../../migrations/0037_standing_crews.sql"),
+        false,
+    ),
+    (
+        38,
+        include_str!("../../migrations/0038_standing_schedules.sql"),
+        false,
+    ),
+    (
+        39,
+        include_str!("../../migrations/0039_memory_entries.sql"),
+        false,
+    ),
+    (
+        40,
+        include_str!("../../migrations/0040_standing_watches.sql"),
+        false,
+    ),
 ];
 
 pub(super) fn run_migrations(conn: &mut Connection) -> Result<()> {

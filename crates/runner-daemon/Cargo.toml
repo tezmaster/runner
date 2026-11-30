@@ -54,6 +54,10 @@ tokio-util = { version = "0.7", features = ["rt"] }
 # Codex MCP config lives in ~/.codex/config.toml; toml_edit preserves
 # user-authored comments + formatting on round-trip writes.
 toml_edit = "0.25"
+# Watch output matching (KIRO-02). Same 1.x the CLI already uses.
+regex = "1"
+# Standing-crew export/import files (KIRO-01). Same 0.8.23 the app uses.
+toml = "=0.8.23"
 portable-pty = "0.9"
 reqwest = { package = "zed-reqwest", version = "0.12.15-zed", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots", "socks", "macos-system-configuration"] }
 unicode-normalization = "0.1"

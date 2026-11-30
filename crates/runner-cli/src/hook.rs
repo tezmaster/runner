@@ -59,9 +59,13 @@ pub fn run(command: &Command) -> i32 {
                     }
                 }
             }
-            let neutral = neutral(provider, event);
-            if !neutral.is_empty() {
-                println!("{neutral}");
+            if let Some(verdict) = pre_tool_use_verdict(provider, event, &bytes) {
+                println!("{verdict}");
+            } else {
+                let neutral = neutral(provider, event);
+                if !neutral.is_empty() {
+                    println!("{neutral}");
+                }
             }
             if *acknowledge && !admitted {
                 return 1;
@@ -125,6 +129,34 @@ fn command_caller_thread_id(runtime: Runtime, event: &str, payload: &Value) -> O
         .as_str()
         .filter(|id| !id.trim().is_empty())
         .map(str::to_owned)
+}
+
+/// Blocking verdict for Claude Code `PreToolUse` hook calls. The hook wrapper
+/// discards stderr and swallows exit codes (`2>/dev/null || :`), so stdout
+/// JSON is the only channel Claude honors: a deny prints a
+/// `hookSpecificOutput.permissionDecision = deny` verdict, anything else
+/// returns None (fall back to the neutral output). The daemon delivery above
+/// stays best-effort telemetry; the decision is local so it holds when the
+/// daemon is unreachable. All other runtimes and events return None —
+/// behavior there is unchanged.
+fn pre_tool_use_verdict(provider: &str, event: &str, stdin_bytes: &[u8]) -> Option<String> {
+    if Runtime::parse(provider) != Some(Runtime::ClaudeCode) || event != "PreToolUse" {
+        return None;
+    }
+    let payload: Value = serde_json::from_slice(stdin_bytes).ok()?;
+    let tool_name = payload.get("tool_name").and_then(Value::as_str)?;
+    let input = payload.get("tool_input").unwrap_or(&Value::Null);
+    match runner_core::policy::evaluate_pre_tool_use(tool_name, input) {
+        runner_core::policy::Decision::Allow => None,
+        runner_core::policy::Decision::Deny { reason, .. } => Some(
+            serde_json::json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }})
+            .to_string(),
+        ),
+    }
 }
 
 fn neutral(runtime: &str, _event: &str) -> String {

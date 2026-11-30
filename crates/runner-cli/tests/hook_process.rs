@@ -77,6 +77,71 @@ fn acknowledged_opencode_reports_fail_silently_when_bridge_is_absent() {
     assert!(result.stdout.is_empty() && result.stderr.is_empty());
 }
 
+/// The deny baseline decides locally: even with the daemon unreachable, a
+/// matched Claude `PreToolUse` prints a blocking verdict on stdout (the only
+/// channel the hook wrapper preserves), while benign calls stay silent.
+#[test]
+fn claude_pre_tool_use_deny_is_local_and_silent_when_allowed() {
+    let root = tempfile::tempdir().unwrap();
+    let run = |payload: &[u8]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_runner-agent-cli"))
+            .args([
+                "hook",
+                "report",
+                "--runtime",
+                "claude-code",
+                "--event",
+                "PreToolUse",
+            ])
+            .env(hook::ENDPOINT_ENV, root.path().join("absent.sock"))
+            .env(hook::SESSION_ENV, "owned")
+            .env(hook::GENERATION_ENV, "current")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(payload).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let denied = run(br#"{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}"#);
+    assert!(denied.status.success());
+    let verdict: Value = serde_json::from_slice(&denied.stdout).unwrap();
+    assert_eq!(verdict["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(verdict["hookSpecificOutput"]["permissionDecisionReason"]
+        .as_str()
+        .unwrap()
+        .contains("rm -rf /"));
+    let allowed = run(br#"{"tool_name":"Bash","tool_input":{"command":"rm -rf ./build"}}"#);
+    assert!(allowed.status.success());
+    assert!(allowed.stdout.is_empty(), "benign call stays silent");
+    // Other runtimes keep the old neutral behavior for the same payload.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_runner-agent-cli"))
+        .args([
+            "hook",
+            "report",
+            "--runtime",
+            "codex",
+            "--event",
+            "PreToolUse",
+        ])
+        .env(hook::ENDPOINT_ENV, root.path().join("absent.sock"))
+        .env(hook::SESSION_ENV, "owned")
+        .env(hook::GENERATION_ENV, "current")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(br#"{"tool_name":"Bash","tool_input":{"command":"rm -rf /"}}"#)
+        .unwrap();
+    let result = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8(result.stdout).unwrap().trim(), "{}");
+}
+
 #[tokio::test]
 async fn acknowledged_opencode_reports_confirm_admission_and_bridge_loss() {
     for lost in [false, true] {

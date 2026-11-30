@@ -418,6 +418,51 @@ pub fn call_daemon(
         }
         "mission_feed" => response(client.mission_feed(parse(args)?)),
         "mission_status" => response(client.mission_status(&argument::<String>(&args, "id")?)),
+        "mission_verify" => response(client.mission_verify(&argument::<String>(&args, "id")?)),
+        "standing_create" => response(client.standing_create(parse(args)?)),
+        "standing_get" => response(client.standing_get(&argument::<String>(&args, "id")?)),
+        "standing_list" => response(client.standing_list()),
+        "standing_update" => response(
+            client.standing_update(&argument::<String>(&args, "id")?, argument(&args, "input")?),
+        ),
+        "standing_delete" => response(client.standing_delete(&argument::<String>(&args, "id")?)),
+        "standing_spawn" => response(client.standing_spawn(&argument::<String>(&args, "id")?)),
+        "standing_export" => response(client.standing_export(&argument::<String>(&args, "id")?)),
+        "standing_import" => response(client.standing_import(argument::<String>(&args, "toml")?)),
+        "standing_schedule_set" => response(client.standing_schedule_set(
+            &argument::<String>(&args, "standing_id")?,
+            &argument::<String>(&args, "cron_expr")?,
+            &argument::<String>(&args, "timezone")?,
+            argument::<bool>(&args, "enabled")?,
+        )),
+        "standing_schedule_get" => {
+            response(client.standing_schedule_get(&argument::<String>(&args, "standing_id")?))
+        }
+        "standing_schedule_list" => response(client.standing_schedule_list()),
+        "standing_unschedule" => {
+            response(client.standing_unschedule(&argument::<String>(&args, "standing_id")?))
+        }
+        "standing_memory_add" => response(client.standing_memory_add(
+            &argument::<String>(&args, "scope_kind")?,
+            argument::<Option<String>>(&args, "scope_id")?,
+            &argument::<String>(&args, "text")?,
+            argument::<Option<String>>(&args, "source_mission_id")?,
+        )),
+        "standing_memory_list" => response(client.standing_memory_list(
+            &argument::<String>(&args, "scope_kind")?,
+            argument::<Option<String>>(&args, "scope_id")?,
+        )),
+        "standing_memory_forget" => {
+            response(client.standing_memory_forget(&argument::<String>(&args, "id")?))
+        }
+        "standing_memory_update" => response(client.standing_memory_update(
+            &argument::<String>(&args, "id")?,
+            &argument::<String>(&args, "text")?,
+        )),
+        "standing_memory_harvest" => response(client.standing_memory_harvest(
+            &argument::<String>(&args, "mission_id")?,
+            &argument::<String>(&args, "standing_id")?,
+        )),
         "mission_get" => response(client.mission_get(&argument::<String>(&args, "id")?)),
         "mission_start" => response(client.mission_start_impl_with_size(
             parse::<runner_core::protocol::StartMissionInput>(args)?.into(),

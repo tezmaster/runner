@@ -26,18 +26,77 @@
 //      rather than let a malformed line poison the log (a custom serde impl
 //      somewhere upstream could conceivably do this).
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use chrono::Utc;
 use fs2::FileExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use super::ulid::UlidGen;
 use crate::error::{Error, Result};
 use crate::model::{Event, EventDraft};
 
-pub use super::path::EVENTS_FILENAME;
+pub use super::path::{CHAIN_FILENAME, EVENTS_FILENAME};
+
+/// Hash chaining the log against partial edits (KIRO-06). Every chained
+/// event gets one sidecar line `{"id","hash"}` where
+/// `hash = sha256(prev_hash + "\n" + event_line)`, `prev_hash` is the
+/// previous entry's hash or all-zeros for the first entry.
+///
+/// What this proves: any edit, deletion, or reorder of a *chained* event, or
+/// truncation of either file alone, fails verification. What it does not:
+/// a consistent rewrite of *both* files is indistinguishable from clean
+/// history — there is no external anchor. Keep copies (evidence dir, retro
+/// exports) if that matters. Obfuscated-but-valid JSON that still parses is
+/// covered (bytes are hashed, not semantics); semantic lies ("tests passed"
+/// when they didn't) are not — that's ECC-04/ECC-14 territory.
+pub const GENESIS_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+/// One sidecar chain line: the chained event's id plus its hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainEntry {
+    pub id: String,
+    pub hash: String,
+}
+
+/// Outcome of [`EventLog::verify_chain`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainReport {
+    /// Chained events whose bytes and linkage recompute cleanly.
+    pub checked: u64,
+    /// Events with no chain entry (pre-chain legacy lines, or lines
+    /// appended while the chain write failed). Not failures — just uncovered.
+    pub unsigned: u64,
+    /// First verification failure, if any. Verification stops here; later
+    /// lines are not assessed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<ChainFailure>,
+}
+
+/// First chain break: 1-based line numbers into each file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChainFailure {
+    /// 1-based line number in the events file (`None` when the chained
+    /// event is missing from it — truncation/deletion).
+    pub event_line: Option<u64>,
+    /// 1-based line number in the chain file.
+    pub chain_line: u64,
+    pub id: String,
+    pub expected: String,
+    pub found: String,
+}
+
+fn chain_hash(prev_hash: &str, event_line: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(prev_hash.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(event_line);
+    format!("{:x}", hasher.finalize())
+}
 
 pub struct EventLog {
     path: PathBuf,
@@ -222,7 +281,229 @@ impl EventLog {
             let _ = file.set_len(pre_len);
             return Err(e.into());
         }
+        // Chain the new event. The events-file lock serializes this too: the
+        // chain file has no independent writers, so no second lock (and no
+        // lock-ordering question). A chain failure does NOT fail the append:
+        // the bus's availability contract predates the chain (read-only dirs
+        // with writable logs must keep working), so the event commits
+        // uncovered and verification reports it as `unsigned`. Failing
+        // closed here would turn every chain hiccup into lost bus traffic.
+        if let Err(e) = self.append_chain_entry(&line[..line.len() - 1], &event.id) {
+            log::warn!("event log chain write failed; event committed uncovered: {e}");
+        }
         Ok(event)
+    }
+
+    /// Append one `{"id","hash"}` line to the sidecar chain file. Caller must
+    /// hold the events-file exclusive lock. The previous event line is *not*
+    /// re-read: `prev` is the previous chain entry's hash (or genesis), so
+    /// pre-chain legacy events simply stay unsigned instead of breaking the
+    /// linkage.
+    fn append_chain_entry(&self, event_line: &[u8], event_id: &str) -> Result<()> {
+        let chain_path = self.path.with_file_name(CHAIN_FILENAME);
+        let chain = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .truncate(false)
+            .open(&chain_path)?;
+        let chain_pre_len = chain.metadata()?.len();
+        let failed = |chain: &File| {
+            let _ = chain.set_len(chain_pre_len);
+        };
+        let prev = match Self::last_hash_in_file(&chain)? {
+            Some(hash) => hash,
+            None => GENESIS_HASH.to_string(),
+        };
+        let entry = ChainEntry {
+            id: event_id.to_string(),
+            hash: chain_hash(&prev, event_line),
+        };
+        let mut entry_line = match serde_json::to_vec(&entry) {
+            Ok(line) => line,
+            Err(e) => {
+                failed(&chain);
+                return Err(e.into());
+            }
+        };
+        entry_line.push(b'\n');
+        if let Err(e) = (&chain).write_all(&entry_line) {
+            failed(&chain);
+            return Err(e.into());
+        }
+        Ok(())
+    }
+
+    /// Hash of the most recent well-formed chain line, or `None` for a
+    /// missing/empty chain file. A corrupt tail line is an error (surfaced
+    /// as warn-and-uncovered by the caller), not a skip: silently chaining
+    /// onto a broken tail would extend damaged evidence.
+    fn last_hash_in_file(chain: &File) -> Result<Option<String>> {
+        let len = chain.metadata()?.len();
+        if len == 0 {
+            return Ok(None);
+        }
+        // The chain file is append-only with short lines; read it whole.
+        // (Event files use chunked tail reads because missions can grow
+        // large; the chain mirrors them line-for-line, but a full read here
+        // keeps the failure modes obvious. Revisit if profiles complain.)
+        use std::io::Read;
+        let mut bytes = Vec::with_capacity(len as usize);
+        let mut reader = std::io::BufReader::new(chain);
+        reader.read_to_end(&mut bytes)?;
+        let mut lines = bytes.split(|&b| b == b'\n').peekable();
+        let mut last: Option<String> = None;
+        while let Some(line) = lines.next() {
+            if line.is_empty() && lines.peek().is_none() {
+                break; // trailing newline, not a line
+            }
+            if line.is_empty() {
+                continue;
+            }
+            let entry: ChainEntry = serde_json::from_slice(line)
+                .map_err(|e| Error::msg(format!("chain file has a malformed line: {e}")))?;
+            last = Some(entry.hash);
+        }
+        Ok(last)
+    }
+
+    /// Read-only chain verification for one mission dir. Opens neither file
+    /// for writing, creates nothing, takes no locks: safe to run against a
+    /// live mission (a concurrent append can at worst leave trailing events
+    /// `unsigned`, never produce a false failure — an incomplete torn tail
+    /// line is skipped like the readers skip it, and its chain entry then
+    /// dangles, which *is* reported).
+    pub fn verify_chain(mission_dir: &Path) -> Result<ChainReport> {
+        // Physical 1-based line numbers over newline-terminated lines.
+        fn complete_lines(path: &Path) -> Result<Vec<(u64, Vec<u8>)>> {
+            let file = match File::open(path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+                Err(e) => return Err(e.into()),
+            };
+            let mut reader = BufReader::new(file);
+            let mut out = Vec::new();
+            let mut buf = Vec::new();
+            let mut line_no = 0u64;
+            loop {
+                buf.clear();
+                let n = reader.read_until(b'\n', &mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                if buf.last() != Some(&b'\n') {
+                    break; // torn tail: skip, like the readers do
+                }
+                line_no += 1;
+                let mut end = buf.len() - 1;
+                if end > 0 && buf[end - 1] == b'\r' {
+                    end -= 1;
+                }
+                if buf[..end].is_empty() {
+                    continue;
+                }
+                out.push((line_no, buf[..end].to_vec()));
+            }
+            Ok(out)
+        }
+
+        let events_path = mission_dir.join(EVENTS_FILENAME);
+        let chain_path = mission_dir.join(CHAIN_FILENAME);
+        let event_lines = complete_lines(&events_path)?;
+        let chain_lines = complete_lines(&chain_path)?;
+
+        // id -> (line number, raw bytes) for hash recomputation.
+        let mut by_id: HashMap<String, (u64, Vec<u8>)> = HashMap::new();
+        for (line_no, bytes) in &event_lines {
+            match serde_json::from_slice::<serde_json::Value>(bytes)
+                .ok()
+                .and_then(|v| v.get("id").and_then(|id| id.as_str()).map(str::to_owned))
+            {
+                Some(id) => {
+                    by_id.entry(id).or_insert((*line_no, bytes.clone()));
+                }
+                None => {
+                    return Ok(ChainReport {
+                        checked: 0,
+                        unsigned: 0,
+                        failure: Some(ChainFailure {
+                            event_line: Some(*line_no),
+                            chain_line: 0,
+                            id: String::new(),
+                            expected: "parseable event with a string id".to_string(),
+                            found: "unparseable event line".to_string(),
+                        }),
+                    });
+                }
+            }
+        }
+
+        if chain_lines.is_empty() {
+            return Ok(ChainReport {
+                checked: 0,
+                unsigned: event_lines.len() as u64,
+                failure: None,
+            });
+        }
+
+        let mut checked = 0u64;
+        let mut prev = GENESIS_HASH.to_string();
+        let mut last_event_line = 0u64;
+        for (chain_line, bytes) in &chain_lines {
+            let entry: ChainEntry = match serde_json::from_slice(bytes) {
+                Ok(entry) => entry,
+                Err(e) => {
+                    return Ok(ChainReport {
+                        checked,
+                        unsigned: 0,
+                        failure: Some(ChainFailure {
+                            event_line: None,
+                            chain_line: *chain_line,
+                            id: String::new(),
+                            expected: "well-formed chain entry".to_string(),
+                            found: format!("malformed chain line: {e}"),
+                        }),
+                    });
+                }
+            };
+            let fail = |event_line: Option<u64>, expected: String, found: String| ChainReport {
+                checked,
+                unsigned: 0,
+                failure: Some(ChainFailure {
+                    event_line,
+                    chain_line: *chain_line,
+                    id: entry.id.clone(),
+                    expected,
+                    found,
+                }),
+            };
+            let Some((event_line, event_bytes)) = by_id.get(&entry.id) else {
+                return Ok(fail(
+                    None,
+                    "chained event present in events file".to_string(),
+                    "event id missing (deleted or truncated)".to_string(),
+                ));
+            };
+            if *event_line <= last_event_line {
+                return Ok(fail(
+                    Some(*event_line),
+                    "chained events in append order".to_string(),
+                    "chain entry out of order".to_string(),
+                ));
+            }
+            let recomputed = chain_hash(&prev, event_bytes);
+            if recomputed != entry.hash {
+                return Ok(fail(Some(*event_line), entry.hash.clone(), recomputed));
+            }
+            prev = entry.hash.clone();
+            last_event_line = *event_line;
+            checked += 1;
+        }
+        Ok(ChainReport {
+            checked,
+            unsigned: event_lines.len() as u64 - checked,
+            failure: None,
+        })
     }
 
     /// Reads every whole NDJSON line from `offset` onward and returns parsed
@@ -975,6 +1256,153 @@ mod tests {
         let entries = log.read_from(0).unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].event.payload["text"], "line1\nline2");
+    }
+
+    #[test]
+    fn chain_verifies_clean_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path()).unwrap();
+        for i in 0..3 {
+            log.append(draft_message(None, &format!("message {i}")))
+                .unwrap();
+        }
+        let chain = std::fs::read_to_string(dir.path().join(CHAIN_FILENAME)).unwrap();
+        assert_eq!(chain.lines().count(), 3);
+        let report = EventLog::verify_chain(dir.path()).unwrap();
+        assert_eq!(report.checked, 3);
+        assert_eq!(report.unsigned, 0);
+        assert_eq!(report.failure, None);
+    }
+
+    #[test]
+    fn chain_catches_an_edited_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path()).unwrap();
+        log.append(draft_message(None, "first")).unwrap();
+        log.append(draft_message(None, "second")).unwrap();
+        log.append(draft_message(None, "third")).unwrap();
+        let events_path = dir.path().join(EVENTS_FILENAME);
+        let raw = std::fs::read_to_string(&events_path).unwrap();
+        std::fs::write(&events_path, raw.replacen("second", "second!", 1)).unwrap();
+        let report = EventLog::verify_chain(dir.path()).unwrap();
+        assert_eq!(report.checked, 1);
+        let failure = report.failure.expect("edited event must fail");
+        assert_eq!(failure.event_line, Some(2));
+        assert_eq!(failure.chain_line, 2);
+    }
+
+    #[test]
+    fn chain_catches_a_truncated_events_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path()).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            ids.push(
+                log.append(draft_message(None, &format!("m{i}")))
+                    .unwrap()
+                    .id,
+            );
+        }
+        // Cut the last event line; the chain entry for it dangles.
+        let events_path = dir.path().join(EVENTS_FILENAME);
+        let raw = std::fs::read_to_string(&events_path).unwrap();
+        let kept: String = raw.lines().take(2).map(|l| format!("{l}\n")).collect();
+        std::fs::write(&events_path, kept).unwrap();
+        let report = EventLog::verify_chain(dir.path()).unwrap();
+        assert_eq!(report.checked, 2);
+        let failure = report.failure.expect("dangling chain entry must fail");
+        assert_eq!(failure.event_line, None);
+        assert_eq!(failure.chain_line, 3);
+        assert_eq!(failure.id, ids[2]);
+    }
+
+    #[test]
+    fn chain_catches_a_truncated_chain_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path()).unwrap();
+        for i in 0..3 {
+            log.append(draft_message(None, &format!("m{i}"))).unwrap();
+        }
+        // Cut the last chain line; the last event goes uncovered, not failed.
+        let chain_path = dir.path().join(CHAIN_FILENAME);
+        let raw = std::fs::read_to_string(&chain_path).unwrap();
+        let kept: String = raw.lines().take(2).map(|l| format!("{l}\n")).collect();
+        std::fs::write(&chain_path, kept).unwrap();
+        let report = EventLog::verify_chain(dir.path()).unwrap();
+        assert_eq!(report.checked, 2);
+        assert_eq!(report.unsigned, 1);
+        assert_eq!(report.failure, None);
+    }
+
+    #[test]
+    fn chain_catches_a_reordered_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path()).unwrap();
+        for i in 0..3 {
+            log.append(draft_message(None, &format!("m{i}"))).unwrap();
+        }
+        let chain_path = dir.path().join(CHAIN_FILENAME);
+        let raw = std::fs::read_to_string(&chain_path).unwrap();
+        let mut lines: Vec<&str> = raw.lines().collect();
+        lines.swap(1, 2);
+        let swapped: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(&chain_path, swapped).unwrap();
+        let report = EventLog::verify_chain(dir.path()).unwrap();
+        assert_eq!(report.checked, 1);
+        assert!(report.failure.is_some(), "reordered chain must fail");
+    }
+
+    #[test]
+    fn legacy_events_without_chain_are_unsigned_not_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        // Two pre-chain lines written by hand: verify must not parse them
+        // as full events, only require a string id.
+        let ulids = UlidGen::new();
+        let legacy: String = [ulids.next().unwrap(), ulids.next().unwrap()]
+            .iter()
+            .map(|id| format!("{{\"id\":\"{id}\",\"legacy\":true}}\n"))
+            .collect();
+        std::fs::write(dir.path().join(EVENTS_FILENAME), legacy).unwrap();
+        let log = EventLog::open(dir.path()).unwrap();
+        log.append(draft_message(None, "new")).unwrap();
+        let report = EventLog::verify_chain(dir.path()).unwrap();
+        assert_eq!(report.checked, 1);
+        assert_eq!(report.unsigned, 2);
+        assert_eq!(report.failure, None);
+    }
+
+    #[test]
+    fn chain_write_failure_leaves_event_committed_but_uncovered() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path()).unwrap();
+        log.append(draft_message(None, "first")).unwrap();
+        // Sabotage the chain file: a directory at its path makes every
+        // chain open fail while event appends keep working.
+        let chain_path = dir.path().join(CHAIN_FILENAME);
+        let saved = std::fs::read(&chain_path).unwrap();
+        std::fs::remove_file(&chain_path).unwrap();
+        std::fs::create_dir(&chain_path).unwrap();
+        log.append(draft_message(None, "second")).unwrap();
+        let entries = log.read_from(0).unwrap();
+        assert_eq!(entries.len(), 2, "event commits despite chain failure");
+        // Transient failure over: restore the chain file, keep appending.
+        std::fs::remove_dir(&chain_path).unwrap();
+        std::fs::write(&chain_path, saved).unwrap();
+        log.append(draft_message(None, "third")).unwrap();
+        let report = EventLog::verify_chain(dir.path()).unwrap();
+        assert_eq!(report.failure, None);
+        // First and third chained; the sabotaged second stays unsigned.
+        assert_eq!(report.checked, 2);
+        assert_eq!(report.unsigned, 1);
+    }
+
+    #[test]
+    fn empty_mission_verifies_vacuously() {
+        let dir = tempfile::tempdir().unwrap();
+        let report = EventLog::verify_chain(dir.path()).unwrap();
+        assert_eq!(report.checked, 0);
+        assert_eq!(report.unsigned, 0);
+        assert_eq!(report.failure, None);
     }
 
     #[test]

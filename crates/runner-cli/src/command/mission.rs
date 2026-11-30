@@ -3,6 +3,7 @@ use super::*;
 pub(super) fn mission_arg(command: &MissionCommand) -> Option<&Option<String>> {
     match command {
         MissionCommand::Show { mission }
+        | MissionCommand::Verify { mission }
         | MissionCommand::Stop { mission }
         | MissionCommand::Resume { mission }
         | MissionCommand::Archive { mission }
@@ -66,6 +67,35 @@ pub(super) async fn run_mission(
         MissionCommand::Show { mission } => {
             let id = resolve_mission_arg(client, mission.as_deref(), context).await?;
             call(client, "mission_status", json!({"id": id})).await
+        }
+        MissionCommand::Verify { mission } => {
+            let id = resolve_mission_arg(client, mission.as_deref(), context).await?;
+            let report = call(client, "mission_verify", json!({"id": id})).await?;
+            // Tamper evidence is only useful if scripts can gate on it:
+            // a broken chain fails the command, not just the eye test.
+            match report.value.get("failure") {
+                None | Some(Value::Null) => Ok(report),
+                Some(failure) => Err(CliError {
+                    code: 1,
+                    message: format!(
+                        "event-log chain broken (event line {}, chain line {}): {}",
+                        failure
+                            .get("event_line")
+                            .map(|line| line.to_string())
+                            .as_deref()
+                            .unwrap_or("missing"),
+                        failure
+                            .get("chain_line")
+                            .map(|line| line.to_string())
+                            .as_deref()
+                            .unwrap_or("?"),
+                        failure
+                            .get("found")
+                            .and_then(Value::as_str)
+                            .unwrap_or("mismatch"),
+                    ),
+                }),
+            }
         }
         MissionCommand::Start {
             crew,

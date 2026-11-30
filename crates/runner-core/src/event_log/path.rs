@@ -10,6 +10,12 @@ use std::path::{Path, PathBuf};
 
 pub const EVENTS_FILENAME: &str = "events.ndjson";
 
+/// Sidecar hash chain for `EVENTS_FILENAME` (KIRO-06): one NDJSON
+/// `{"id","hash"}` line per chained event, in append order. Readers ignore
+/// it; `EventLog::verify_chain` checks it. Kept beside the events file so a
+/// copied mission dir carries its own evidence.
+pub const CHAIN_FILENAME: &str = "events.chain";
+
 pub fn crew_dir(app_data: &Path, crew_id: &str) -> PathBuf {
     app_data.join("crews").join(crew_id)
 }

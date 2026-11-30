@@ -49,6 +49,141 @@ pub struct Crew {
     pub updated_at: Timestamp,
 }
 
+// A standing crew (KIRO-01): the durable owner for one slice of recurring
+// work. Points at a regular crew row for its roster template; missions it
+// spawns inherit the goal template and action limits. Lives in core (not
+// the daemon) because it crosses the API wire.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StandingCrew {
+    pub id: String,
+    pub name: String,
+    /// One specialty, e.g. "pipeline health". None = not set.
+    #[serde(default)]
+    pub specialty: Option<String>,
+    /// Roster template: the regular crew row missions spawn with.
+    pub crew_id: String,
+    /// Goal text stamped onto every spawned mission. None = spawn bare
+    /// (the human posts the goal later).
+    #[serde(default)]
+    pub goal_template: Option<String>,
+    /// Declared action limits, e.g. ["comment","label"]. Empty = none
+    /// declared. Stored, surfaced, and stamped into briefs; mechanical
+    /// enforcement is a follow-up (see KIRO-01).
+    #[serde(default)]
+    pub action_limits: Vec<String>,
+    /// Held crews refuse to spawn (manual now, scheduled later).
+    #[serde(default)]
+    pub paused: bool,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct CreateStandingInput {
+    pub name: String,
+    /// Crew ID or exact name for the roster template.
+    pub crew: String,
+    #[serde(default)]
+    pub specialty: Option<String>,
+    #[serde(default)]
+    pub goal_template: Option<String>,
+    #[serde(default)]
+    pub action_limits: Vec<String>,
+}
+
+// One memory entry (KIRO-03): a correction or context line that carries
+// forward. Exactly one scope: `scope_kind` is "global" (every standing
+// crew's spawns) with no scope_id, or "standing" with the crew's id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryEntry {
+    pub id: String,
+    pub scope_kind: String,
+    #[serde(default)]
+    pub scope_id: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub source_mission_id: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+// Outcome of a memory harvest: which mission lines became crew memory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HarvestResult {
+    pub mission_id: String,
+    pub standing_id: String,
+    pub added: Vec<MemoryEntry>,
+    pub skipped: u64,
+}
+
+// One command watch for a standing crew (KIRO-02 slice 2). At most one
+// row per standing crew; `set` upserts it. `trigger` is "nonzero" (fire
+// when the command exits nonzero) or "match" (fire when the capped
+// combined output matches `pattern`, Rust regex). `None` pattern with
+// the match trigger is rejected at set time.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StandingWatch {
+    pub id: String,
+    pub standing_id: String,
+    pub command: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    pub trigger: String,
+    #[serde(default)]
+    pub pattern: Option<String>,
+    pub enabled: bool,
+    #[serde(default)]
+    pub last_fire_at: Option<Timestamp>,
+    #[serde(default)]
+    pub last_spawn_mission_id: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+// One heartbeat for a standing crew (KIRO-02). At most one row per
+// standing crew; `set` upserts it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StandingSchedule {
+    pub id: String,
+    pub standing_id: String,
+    pub cron_expr: String,
+    pub timezone: String,
+    pub enabled: bool,
+    /// Minute-start instant (UTC) of the last fire. None = never fired.
+    #[serde(default)]
+    pub last_fire_at: Option<Timestamp>,
+    /// Mission the last fire spawned; guards pile-ups while active.
+    #[serde(default)]
+    pub last_spawn_mission_id: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
+pub struct UpdateStandingInput {
+    pub name: Option<String>,
+    /// Outer None = leave untouched; outer Some(inner) = write inner
+    /// (None clears; "" / whitespace-only collapses to None, like #54).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::double_option"
+    )]
+    pub specialty: Option<Option<String>>,
+    pub crew: Option<String>,
+    /// Same untouched/write/clear semantics as `specialty`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "super::double_option"
+    )]
+    pub goal_template: Option<Option<String>>,
+    pub action_limits: Option<Vec<String>>,
+    pub paused: Option<bool>,
+}
+
 // Global role definition. A role can be referenced by zero or more
 // slots. A role is a config template — the agent CLI's runtime, command,
 // args, env, optional system_prompt, optional working_dir, plus a

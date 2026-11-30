@@ -78,6 +78,12 @@ impl Caller for RecordingClient {
                 {"id": "slot-impl", "slot_handle": "impl"}
             ]),
             "mission_list" => json!([{"id": "01M00000000000000000000000"}]),
+            "standing_list" => {
+                json!([{"id": "standing-id", "name": "Fixture", "crew_id": "crew-id"}])
+            }
+            "standing_get" => json!({"id": "standing-id", "name": "Fixture", "crew_id": "crew-id"}),
+            "standing_schedule_list" => json!([]),
+            "standing_memory_list" => json!([]),
             "session_list" => json!([{"session_id": "01S00000000000000000000000"}]),
             "slot_create" => json!({"id": "slot-new"}),
             "mission_get" | "mission_status" | "crew_get" | "role_get" => {
@@ -1758,6 +1764,28 @@ async fn rating_and_usage_recording_are_for_the_person() {
 }
 
 #[tokio::test]
+async fn standing_import_reads_toml_from_a_file() {
+    let path = std::env::temp_dir().join(format!("standing-import-{}.toml", std::process::id()));
+    std::fs::write(
+        &path,
+        "[standing]\nname = \"Nightly\"\ncrew = \"Peer\"\nspecialty = \"pipeline health\"\naction_limits = [\"comment\"]\n",
+    )
+    .unwrap();
+    let cli =
+        Cli::try_parse_from(["runner", "standing", "import", path.to_str().unwrap()]).unwrap();
+    let client = RecordingClient::default();
+    run_connected(&client, &cli, &BusContext::OffBus, None)
+        .await
+        .unwrap();
+    let calls = client.calls.into_inner().unwrap();
+    assert_eq!(calls.last().unwrap().0, "standing_import");
+    assert!(calls.last().unwrap().1["toml"]
+        .as_str()
+        .unwrap()
+        .contains("name = \"Nightly\""));
+    std::fs::remove_file(&path).ok();
+}
+
 async fn a_rating_needs_up_or_down_or_clear() {
     for args in [
         vec!["runner", "mission", "rate", "01M"],
@@ -1794,6 +1822,11 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
     std::fs::write(&crew_template_path, crew_template_toml).unwrap();
     let role_template_arg = role_template_path.to_str().unwrap();
     let crew_template_arg = crew_template_path.to_str().unwrap();
+    let standing_template_path = template_dir.path().join("nightly.standing.toml");
+    let standing_template_toml =
+        "[standing]\nname = \"Nightly\"\ncrew = \"Peer\"\nspecialty = \"pipeline health\"\n";
+    std::fs::write(&standing_template_path, standing_template_toml).unwrap();
+    let standing_template_arg = standing_template_path.to_str().unwrap();
     let cases = vec![
         (vec!["project", "list"], vec!["project_list"], json!({})),
         (
@@ -2014,6 +2047,11 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
             json!({"id": ARCHIVED_ID}),
         ),
         (
+            vec!["mission", "verify", "01M"],
+            vec!["mission_list", "mission_verify"],
+            json!({"id": MISSION_ID}),
+        ),
+        (
             vec![
                 "mission",
                 "start",
@@ -2144,6 +2182,114 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
                 "limit": 2,
                 "order": "newest_first",
             }),
+        ),
+        (
+            vec!["standing", "list"],
+            vec!["standing_list", "standing_schedule_list"],
+            json!({}),
+        ),
+        (
+            vec!["standing", "show", "Fixture"],
+            vec!["standing_list", "standing_get", "standing_schedule_get"],
+            json!({"standing_id": "standing-id"}),
+        ),
+        (
+            vec!["standing", "create", "Nightly", "--crew", "Peer"],
+            vec!["standing_create"],
+            json!({
+                "name": "Nightly",
+                "crew": "Peer",
+                "specialty": null,
+                "goal_template": null,
+                "action_limits": [],
+            }),
+        ),
+        (
+            vec!["standing", "update", "Fixture", "--pause"],
+            vec!["standing_list", "standing_update"],
+            json!({"id": "standing-id", "input": {"paused": true}}),
+        ),
+        (
+            vec!["standing", "delete", "Fixture"],
+            vec!["standing_list", "standing_delete"],
+            json!({"id": "standing-id"}),
+        ),
+        (
+            vec!["standing", "spawn", "Fixture"],
+            vec!["standing_list", "standing_spawn"],
+            json!({"id": "standing-id"}),
+        ),
+        (
+            vec!["standing", "export", "Fixture"],
+            vec!["standing_list", "standing_export"],
+            json!({"id": "standing-id"}),
+        ),
+        (
+            vec!["standing", "import", standing_template_arg],
+            vec!["standing_import"],
+            json!({"toml": standing_template_toml}),
+        ),
+        (
+            vec!["standing", "schedule", "Fixture", "--cron", "*/30 * * * *"],
+            vec!["standing_list", "standing_schedule_set"],
+            json!({
+                "standing_id": "standing-id",
+                "cron_expr": "*/30 * * * *",
+                "timezone": "UTC",
+                "enabled": true,
+            }),
+        ),
+        (
+            vec!["standing", "unschedule", "Fixture"],
+            vec!["standing_list", "standing_unschedule"],
+            json!({"standing_id": "standing-id"}),
+        ),
+        (
+            vec!["standing", "memory", "--global", "list"],
+            vec!["standing_memory_list"],
+            json!({"scope_kind": "global", "scope_id": null}),
+        ),
+        (
+            vec!["standing", "memory", "--crew", "Fixture", "list"],
+            vec![
+                "standing_list",
+                "standing_memory_list",
+                "standing_memory_list",
+            ],
+            json!({"scope_kind": "standing", "scope_id": "standing-id"}),
+        ),
+        (
+            vec!["standing", "memory", "--crew", "Fixture", "add", "use pnpm"],
+            vec!["standing_list", "standing_memory_add"],
+            json!({
+                "scope_kind": "standing",
+                "scope_id": "standing-id",
+                "text": "use pnpm",
+                "source_mission_id": null,
+            }),
+        ),
+        (
+            vec!["standing", "memory", "forget", "01M00000000000000000000000"],
+            vec!["standing_memory_forget"],
+            json!({"id": "01M00000000000000000000000"}),
+        ),
+        (
+            vec!["standing", "memory", "update", "01M", "new text"],
+            vec!["standing_memory_update"],
+            json!({"id": "01M", "text": "new text"}),
+        ),
+        (
+            vec![
+                "standing",
+                "memory",
+                "harvest",
+                "--mission",
+                "01M",
+                "--crew",
+                "Fixture",
+            ],
+            vec!["standing_list", "standing_memory_harvest"],
+            json!({"mission_id": "01M", "standing_id": "standing-id"}),
         ),
         (
             vec!["mission", "answer", "01M", "question", "yes"],
@@ -2405,6 +2551,24 @@ async fn every_remote_command_builds_the_expected_tool_calls_without_a_socket() 
         "mission_budget_sample",
         "mission_review_get",
         "mission_usage_list",
+        "mission_verify",
+        "standing_list",
+        "standing_get",
+        "standing_create",
+        "standing_update",
+        "standing_delete",
+        "standing_spawn",
+        "standing_export",
+        "standing_import",
+        "standing_schedule_set",
+        "standing_schedule_get",
+        "standing_schedule_list",
+        "standing_unschedule",
+        "standing_memory_add",
+        "standing_memory_list",
+        "standing_memory_forget",
+        "standing_memory_update",
+        "standing_memory_harvest",
         "mission_usage_backfill",
         "mission_post_impl",
         "mission_signal_impl",
@@ -2457,6 +2621,22 @@ fn every_command_leaf_parses_without_a_socket() {
         &["crew", "import", "peer.crew.toml", "--dry-run"],
         &["mission", "list", "--crew", "Peer"],
         &["mission", "show", "01M"],
+        &["mission", "verify", "01M"],
+        &["standing", "list"],
+        &["standing", "create", "Nightly", "--crew", "Peer"],
+        &["standing", "memory", "--global", "list"],
+        &["standing", "memory", "--crew", "Peer", "add", "use pnpm"],
+        &["standing", "memory", "forget", "01M"],
+        &["standing", "memory", "update", "01M", "new"],
+        &[
+            "standing",
+            "memory",
+            "harvest",
+            "--mission",
+            "01M",
+            "--crew",
+            "Peer",
+        ],
         &[
             "mission", "start", "--crew", "Peer", "--goal", "ship", "--title", "Ship",
         ],

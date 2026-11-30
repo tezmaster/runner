@@ -175,6 +175,8 @@ fn boot_inner(
         core.usage.start_scheduler(core.clone());
         #[cfg(not(test))]
         core.telemetry.start_scheduler(core.clone());
+        #[cfg(not(test))]
+        ops::standing_schedule::start(core.clone());
         ops::mission::report::Reports::start(core.clone());
     }
     Ok(core)

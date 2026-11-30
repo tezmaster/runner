@@ -7,7 +7,7 @@ fn claude_settings_on_windows_quote_the_native_reporter_for_bash() {
     let root = Path::new(r"C:\Users\Jason Wang\it's runner app");
     let args = claude_settings_args_for(Runtime::ClaudeCode.key(), &[], root, "session");
     let settings: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
-    for event in ["SessionStart", "UserPromptSubmit"] {
+    for event in ["SessionStart", "UserPromptSubmit", "PreToolUse"] {
         let entries = settings["hooks"][event].as_array().unwrap();
         let status = entries.last().unwrap()["hooks"][0]["command"]
             .as_str()
@@ -23,7 +23,7 @@ fn claude_settings_on_windows_quote_the_native_reporter_for_bash() {
             hook_report_command(root, Runtime::ClaudeCode, event, false)
         );
     }
-    assert_eq!(settings["hooks"].as_object().unwrap().len(), 2);
+    assert_eq!(settings["hooks"].as_object().unwrap().len(), 3);
 }
 
 #[test]
@@ -285,7 +285,7 @@ fn claude_settings_acknowledge_bypass_only_for_bypass_spawns() {
 }
 
 #[test]
-fn claude_identity_hooks_install_only_session_start_and_user_prompt_submit() {
+fn claude_identity_hooks_install_status_events_plus_policy_pre_tool_use() {
     let args = claude_settings_args_for(
         Runtime::ClaudeCode.key(),
         &[],
@@ -294,8 +294,8 @@ fn claude_identity_hooks_install_only_session_start_and_user_prompt_submit() {
     );
     let settings: serde_json::Value = serde_json::from_str(&args[1]).unwrap();
     let hooks = settings["hooks"].as_object().unwrap();
-    assert_eq!(hooks.len(), 2);
-    for event in ["SessionStart", "UserPromptSubmit"] {
+    assert_eq!(hooks.len(), 3);
+    for event in ["SessionStart", "UserPromptSubmit", "PreToolUse"] {
         let hook = &hooks[event][0]["hooks"][0];
         assert_eq!(hook["type"], "command", "{event}");
         assert_eq!(hook["timeout"], 10, "{event}");
@@ -309,7 +309,6 @@ fn claude_identity_hooks_install_only_session_start_and_user_prompt_submit() {
         "PostToolUseFailure",
         "Elicitation",
         "ElicitationResult",
-        "PreToolUse",
         "PostToolUse",
         "PreCompact",
         "PostCompact",

@@ -42,8 +42,8 @@ RESERVED FOR #562
 
 #[cfg(test)]
 pub const AGENT_TOP_LEVEL_COMMANDS: &[&str] = &[
-    "status", "project", "worktree", "role", "crew", "mission", "chat", "session", "msg", "signal",
-    "ask", "call", "help", "daemon",
+    "status", "project", "worktree", "role", "crew", "mission", "standing", "chat", "session",
+    "msg", "signal", "ask", "call", "help", "daemon",
 ];
 
 pub const AGENT_GUIDE: &str = r#"runner — version-matched guide for agents
@@ -55,6 +55,7 @@ DISCOVER
   runner role --help
   runner crew --help
   runner mission --help
+  runner standing --help
   runner chat --help
   runner session --help
   runner daemon --help

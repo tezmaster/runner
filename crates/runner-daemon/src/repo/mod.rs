@@ -21,6 +21,7 @@
 //     columns; `#[serde(flatten)]` is not used for row deserialization.
 
 pub mod crew;
+pub mod memory;
 pub mod mission;
 pub mod mission_review;
 pub mod node;
@@ -30,6 +31,9 @@ pub mod serde;
 pub mod session;
 pub mod session_attention;
 pub mod slot;
+pub mod standing;
+pub mod standing_schedule;
+pub mod standing_watch;
 
 /// Map a serde_rusqlite deserialization error into the same rusqlite error
 /// shape the legacy hand-written mappers produced on bad column data.

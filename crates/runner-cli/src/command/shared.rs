@@ -116,6 +116,7 @@ pub(super) fn output_view(command: &Command) -> output::View {
             MissionCommand::Rate { .. } => View::Confirmation("Rated mission"),
             MissionCommand::UsageRecord { .. } => View::Confirmation("Recorded usage"),
             MissionCommand::Review { .. } => View::MissionReview,
+            MissionCommand::Verify { .. } => View::MissionVerify,
             MissionCommand::Usage { .. } => View::MissionUsageList,
             MissionCommand::UsageBackfill { .. } => View::MissionBackfill,
             MissionCommand::Start { .. }
@@ -126,6 +127,27 @@ pub(super) fn output_view(command: &Command) -> output::View {
             | MissionCommand::Pin { .. }
             | MissionCommand::Unpin { .. }
             | MissionCommand::Move { .. } => View::Mission,
+        },
+        Command::Standing { command } => match command {
+            StandingCommand::List => View::StandingList,
+            StandingCommand::Memory { command, .. } => match command {
+                StandingMemoryCommand::List => View::StandingMemoryList,
+                StandingMemoryCommand::Add { .. } => View::StandingMemory,
+                StandingMemoryCommand::Forget { .. } => View::Confirmation("Forgot memory entry"),
+                StandingMemoryCommand::Update { .. } => View::StandingMemory,
+                StandingMemoryCommand::Harvest { .. } => View::StandingMemoryHarvest,
+            },
+            StandingCommand::Show { .. } => View::Standing,
+            StandingCommand::Create { .. } => View::Standing,
+            StandingCommand::Update { .. } => View::Standing,
+            StandingCommand::Delete { .. } => View::Confirmation("Deleted standing crew"),
+            StandingCommand::Spawn { .. } => View::Mission,
+            StandingCommand::Export { output, .. } => View::TemplateExport {
+                to_file: output.is_some(),
+            },
+            StandingCommand::Import { .. } => View::Standing,
+            StandingCommand::Schedule { .. } => View::StandingSchedule,
+            StandingCommand::Unschedule { .. } => View::Confirmation("Removed schedule"),
         },
         Command::Chat { .. } => View::Confirmation("Started session"),
         Command::Session { command } => match command {

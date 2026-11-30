@@ -5,6 +5,9 @@ pub mod log;
 pub mod path;
 pub mod ulid;
 
-pub use log::{EventLog, LogEntry, SkipReport, TryAppendError};
-pub use path::{crew_dir, events_path, mission_dir, EVENTS_FILENAME};
+pub use log::{
+    ChainEntry, ChainFailure, ChainReport, EventLog, LogEntry, SkipReport, TryAppendError,
+    GENESIS_HASH,
+};
+pub use path::{crew_dir, events_path, mission_dir, CHAIN_FILENAME, EVENTS_FILENAME};
 pub use ulid::UlidGen;

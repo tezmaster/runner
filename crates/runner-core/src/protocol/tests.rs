@@ -1,6 +1,7 @@
 use super::terminal::*;
 use super::*;
 use super::{agent_skill::*, command::*, skills::*};
+use crate::event_log::{ChainFailure, ChainReport};
 use crate::model::Recipients;
 use serde::{de::DeserializeOwned, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -325,6 +326,83 @@ record!(LinkedChat {
     reports
 });
 record!(MissionStarter { session_id, title });
+record!(StandingCrew {
+    id,
+    name,
+    specialty,
+    crew_id,
+    goal_template,
+    action_limits,
+    paused,
+    created_at,
+    updated_at
+});
+record!(CreateStandingInput {
+    name,
+    crew,
+    specialty,
+    goal_template,
+    action_limits
+});
+record!(UpdateStandingInput {
+    name,
+    specialty,
+    crew,
+    goal_template,
+    action_limits,
+    paused
+});
+record!(MemoryEntry {
+    id,
+    scope_kind,
+    scope_id,
+    text,
+    source_mission_id,
+    created_at,
+    updated_at
+});
+record!(HarvestResult {
+    mission_id,
+    standing_id,
+    added,
+    skipped
+});
+record!(StandingWatch {
+    id,
+    standing_id,
+    command,
+    cwd,
+    trigger,
+    pattern,
+    enabled,
+    last_fire_at,
+    last_spawn_mission_id,
+    created_at,
+    updated_at
+});
+record!(StandingSchedule {
+    id,
+    standing_id,
+    cron_expr,
+    timezone,
+    enabled,
+    last_fire_at,
+    last_spawn_mission_id,
+    created_at,
+    updated_at
+});
+record!(ChainFailure {
+    event_line,
+    chain_line,
+    id,
+    expected,
+    found
+});
+record!(ChainReport {
+    checked,
+    unsigned,
+    failure
+});
 record!(MissionLinkInput {
     mission_id,
     session_id,
