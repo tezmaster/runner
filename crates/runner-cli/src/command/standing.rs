@@ -29,23 +29,32 @@ pub(super) async fn run_standing(
         StandingCommand::List => {
             let crews = call(client, "standing_list", json!({})).await?;
             let schedules = call(client, "standing_schedule_list", json!({})).await?;
-            let by_standing: std::collections::HashMap<String, Value> = schedules
-                .value
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(|s| {
-                    s.get("standing_id")
-                        .and_then(Value::as_str)
-                        .map(|id| (id.to_owned(), s.clone()))
-                })
-                .collect();
+            let watches = call(client, "standing_watch_list", json!({})).await?;
+            let by_standing = |items: Value| {
+                items
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|s| {
+                        s.get("standing_id")
+                            .and_then(Value::as_str)
+                            .map(|id| (id.to_owned(), s.clone()))
+                    })
+                    .collect::<std::collections::HashMap<String, Value>>()
+            };
+            let by_schedule = by_standing(schedules.value);
+            let by_watch = by_standing(watches.value);
             let mut crews = crews.value;
             if let Some(rows) = crews.as_array_mut() {
                 for row in rows {
-                    let id = row.get("id").and_then(Value::as_str).unwrap_or_default();
-                    row["schedule"] = by_standing.get(id).cloned().unwrap_or(Value::Null);
+                    let id = row
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    row["schedule"] = by_schedule.get(&id).cloned().unwrap_or(Value::Null);
+                    row["watch"] = by_watch.get(&id).cloned().unwrap_or(Value::Null);
                 }
             }
             response(crews)
@@ -59,8 +68,15 @@ pub(super) async fn run_standing(
                 json!({ "standing_id": crew.value["id"] }),
             )
             .await?;
+            let watch = call(
+                client,
+                "standing_watch_get",
+                json!({ "standing_id": crew.value["id"] }),
+            )
+            .await?;
             let mut value = crew.value;
             value["schedule"] = schedule.value;
+            value["watch"] = watch.value;
             response(value)
         }
         StandingCommand::Create {
@@ -160,6 +176,33 @@ pub(super) async fn run_standing(
         StandingCommand::Unschedule { standing } => {
             let id = resolve_standing(client, standing).await?;
             call(client, "standing_unschedule", json!({ "standing_id": id })).await
+        }
+        StandingCommand::Watch {
+            standing,
+            command,
+            cwd,
+            trigger,
+            pattern,
+            hold,
+        } => {
+            let id = resolve_standing(client, standing).await?;
+            call(
+                client,
+                "standing_watch_set",
+                json!({
+                    "standing_id": id,
+                    "command": command,
+                    "cwd": cwd,
+                    "trigger": trigger,
+                    "pattern": pattern,
+                    "enabled": !hold,
+                }),
+            )
+            .await
+        }
+        StandingCommand::Unwatch { standing } => {
+            let id = resolve_standing(client, standing).await?;
+            call(client, "standing_unwatch", json!({ "standing_id": id })).await
         }
         StandingCommand::Memory {
             global,

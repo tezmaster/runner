@@ -37,6 +37,7 @@ pub enum View {
     StandingMemoryList,
     StandingMemoryHarvest,
     StandingSchedule,
+    StandingWatch,
     SessionList,
     SessionShow,
     SessionArchive,
@@ -160,6 +161,7 @@ fn render_default(view: View, value: &Value) -> Vec<String> {
         View::StandingMemoryList => render_standing_memory_list(value),
         View::StandingMemoryHarvest => render_standing_harvest(value),
         View::StandingSchedule => render_standing_schedule(value),
+        View::StandingWatch => render_standing_watch(value),
         View::SessionList => render_session_list(value),
         View::SessionShow => render_session_show(value),
         View::SessionArchive => render_session_archive(value),
@@ -939,6 +941,29 @@ fn render_schedule(value: &Value) -> String {
     text
 }
 
+fn render_watch(value: &Value) -> String {
+    let watch = value.get("watch").unwrap_or(&Value::Null);
+    if watch.is_null() {
+        return "-".to_string();
+    }
+    let mut text = match watch.get("trigger").and_then(Value::as_str) {
+        Some("match") => format!(
+            "match {} ({})",
+            text(watch.get("pattern")),
+            text(watch.get("command"))
+        ),
+        _ => format!("exit != 0 ({})", text(watch.get("command"))),
+    };
+    if !watch
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(true)
+    {
+        text.push_str(" [held]");
+    }
+    text
+}
+
 fn render_standing(value: &Value) -> Vec<String> {
     let limits = value
         .get("action_limits")
@@ -965,6 +990,7 @@ fn render_standing(value: &Value) -> Vec<String> {
         ("LIMITS", Some(&Value::String(limits))),
         ("PAUSED", Some(&Value::String(paused.to_string()))),
         ("SCHEDULE", Some(&Value::String(render_schedule(value)))),
+        ("WATCH", Some(&Value::String(render_watch(value)))),
     ])
 }
 
@@ -977,6 +1003,28 @@ fn render_standing_schedule(value: &Value) -> Vec<String> {
         ("STANDING", value.get("standing_id")),
         ("CRON", value.get("cron_expr")),
         ("TIMEZONE", value.get("timezone")),
+        (
+            "STATE",
+            Some(&Value::String(if enabled {
+                "active".to_string()
+            } else {
+                "held".to_string()
+            })),
+        ),
+    ])
+}
+
+fn render_standing_watch(value: &Value) -> Vec<String> {
+    let enabled = value
+        .get("enabled")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    key_values(&[
+        ("STANDING", value.get("standing_id")),
+        ("COMMAND", value.get("command")),
+        ("CWD", value.get("cwd")),
+        ("TRIGGER", value.get("trigger")),
+        ("PATTERN", value.get("pattern")),
         (
             "STATE",
             Some(&Value::String(if enabled {
@@ -1052,6 +1100,7 @@ fn render_standing_list(value: &Value) -> Vec<String> {
                 limits,
                 paused.to_string(),
                 render_schedule(row),
+                render_watch(row),
                 cell(row.get("id")),
             ]
         })
@@ -1064,6 +1113,7 @@ fn render_standing_list(value: &Value) -> Vec<String> {
             "LIMITS",
             "PAUSED",
             "SCHEDULE",
+            "WATCH",
             "ID",
         ],
         rows,

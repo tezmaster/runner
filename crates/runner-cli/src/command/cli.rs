@@ -632,6 +632,29 @@ pub(super) enum StandingCommand {
     },
     /// Remove a standing crew's heartbeat schedule.
     Unschedule { standing: String },
+    /// Set (or replace) a standing crew's change watch: poll a shell
+    /// command about once a minute and spawn a mission when it fires.
+    Watch {
+        standing: String,
+        /// Shell command to poll.
+        #[arg(long)]
+        command: String,
+        /// Watch directory; defaults to the daemon's working directory.
+        #[arg(long)]
+        cwd: Option<String>,
+        /// `nonzero` fires on a nonzero exit; `match` fires when the
+        /// trimmed output matches --pattern.
+        #[arg(long, default_value = "nonzero")]
+        trigger: String,
+        /// Rust regex the trimmed output must match (needs --trigger match).
+        #[arg(long)]
+        pattern: Option<String>,
+        /// Create the watch held instead of active.
+        #[arg(long)]
+        hold: bool,
+    },
+    /// Remove a standing crew's change watch.
+    Unwatch { standing: String },
     /// Inspect or edit standing-crew memory.
     Memory {
         /// Use global memory instead of a crew's.

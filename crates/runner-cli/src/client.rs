@@ -442,6 +442,21 @@ pub fn call_daemon(
         "standing_unschedule" => {
             response(client.standing_unschedule(&argument::<String>(&args, "standing_id")?))
         }
+        "standing_watch_set" => response(client.standing_watch_set(
+            &argument::<String>(&args, "standing_id")?,
+            &argument::<String>(&args, "command")?,
+            argument::<Option<String>>(&args, "cwd")?,
+            &argument::<String>(&args, "trigger")?,
+            argument::<Option<String>>(&args, "pattern")?,
+            argument::<bool>(&args, "enabled")?,
+        )),
+        "standing_watch_get" => {
+            response(client.standing_watch_get(&argument::<String>(&args, "standing_id")?))
+        }
+        "standing_watch_list" => response(client.standing_watch_list()),
+        "standing_unwatch" => {
+            response(client.standing_unwatch(&argument::<String>(&args, "standing_id")?))
+        }
         "standing_memory_add" => response(client.standing_memory_add(
             &argument::<String>(&args, "scope_kind")?,
             argument::<Option<String>>(&args, "scope_id")?,

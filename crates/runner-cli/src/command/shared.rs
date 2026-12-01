@@ -148,6 +148,8 @@ pub(super) fn output_view(command: &Command) -> output::View {
             StandingCommand::Import { .. } => View::Standing,
             StandingCommand::Schedule { .. } => View::StandingSchedule,
             StandingCommand::Unschedule { .. } => View::Confirmation("Removed schedule"),
+            StandingCommand::Watch { .. } => View::StandingWatch,
+            StandingCommand::Unwatch { .. } => View::Confirmation("Removed watch"),
         },
         Command::Chat { .. } => View::Confirmation("Started session"),
         Command::Session { command } => match command {

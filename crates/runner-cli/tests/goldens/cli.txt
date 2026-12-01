@@ -824,6 +824,7 @@ GOAL       -
 LIMITS     -
 PAUSED     false
 SCHEDULE   -
+WATCH      -
 
 $ runner standing create Nightly --crew Peer --specialty 'pipeline health' --json
 exit 0
@@ -835,6 +836,26 @@ exit 2
 standing crew not found: missing
 
 $ runner standing show missing --json
+exit 2
+[stderr]
+standing crew not found: missing
+
+$ runner standing watch missing --command true
+exit 2
+[stderr]
+standing crew not found: missing
+
+$ runner standing watch missing --command true --json
+exit 2
+[stderr]
+standing crew not found: missing
+
+$ runner standing unwatch missing
+exit 2
+[stderr]
+standing crew not found: missing
+
+$ runner standing unwatch missing --json
 exit 2
 [stderr]
 standing crew not found: missing
@@ -2766,6 +2787,8 @@ Commands:
   spawn       Spawn a mission from a standing crew by ID or name
   schedule    Set (or replace) a standing crew's heartbeat schedule
   unschedule  Remove a standing crew's heartbeat schedule
+  watch       Set (or replace) a standing crew's change watch: poll a shell command about once a minute and spawn a mission when it fires
+  unwatch     Remove a standing crew's change watch
   memory      Inspect or edit standing-crew memory
   export      Export a standing crew to a portable TOML file
   import      Import a standing crew from a TOML file
@@ -2930,6 +2953,41 @@ exit 0
 Remove a standing crew's heartbeat schedule
 
 Usage: runner standing unschedule [OPTIONS] <STANDING>
+
+Arguments:
+  <STANDING>  
+
+Options:
+      --json  Print the tool result as exact JSON
+  -q          Print only result IDs
+  -h, --help  Print help
+
+# context: not running
+$ runner standing watch --help
+exit 0
+Set (or replace) a standing crew's change watch: poll a shell command about once a minute and spawn a mission when it fires
+
+Usage: runner standing watch [OPTIONS] --command <COMMAND> <STANDING>
+
+Arguments:
+  <STANDING>  
+
+Options:
+      --command <COMMAND>  Shell command to poll
+      --json               Print the tool result as exact JSON
+      --cwd <CWD>          Watch directory; defaults to the daemon's working directory
+  -q                       Print only result IDs
+      --trigger <TRIGGER>  `nonzero` fires on a nonzero exit; `match` fires when the trimmed output matches --pattern [default: nonzero]
+      --pattern <PATTERN>  Rust regex the trimmed output must match (needs --trigger match)
+      --hold               Create the watch held instead of active
+  -h, --help               Print help
+
+# context: not running
+$ runner standing unwatch --help
+exit 0
+Remove a standing crew's change watch
+
+Usage: runner standing unwatch [OPTIONS] <STANDING>
 
 Arguments:
   <STANDING>  
