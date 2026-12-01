@@ -369,6 +369,14 @@ fn maybe_fire_watch(
             ..watch.clone()
         });
         repo::standing_watch::update(&conn, &row)?;
+        repo::standing_history::record_fire(
+            &conn,
+            &watch.standing_id,
+            "watch",
+            &watch.command,
+            Some(&out.mission.id),
+            now,
+        )?;
     }
     Ok(Some(out.mission.id))
 }
@@ -625,6 +633,30 @@ mod tests {
         assert!(
             tick_watches(&core, Utc::now()).unwrap().is_empty(),
             "non-matching output stays quiet"
+        );
+    }
+
+    #[test]
+    fn tick_records_watch_firing_history() {
+        let (_dir, core) = state();
+        let standing_id = {
+            let mut conn = core.db.get().unwrap();
+            seed_standing(&mut conn, "ops", "nightly")
+        };
+        {
+            let conn = core.db.get().unwrap();
+            set(&conn, &standing_id, "exit 3", None, "nonzero", None, true).unwrap();
+        }
+        let fired = tick_watches(&core, Utc::now()).unwrap();
+        assert_eq!(fired.len(), 1);
+        let history =
+            crate::ops::standing_history::trigger_history(&core, &standing_id, 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].trigger, "watch");
+        assert_eq!(history[0].detail, "exit 3");
+        assert_eq!(
+            history[0].mission_id.as_deref(),
+            Some(fired[0].mission_id.as_str())
         );
     }
 

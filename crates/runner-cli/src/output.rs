@@ -991,7 +991,27 @@ fn render_standing(value: &Value) -> Vec<String> {
         ("PAUSED", Some(&Value::String(paused.to_string()))),
         ("SCHEDULE", Some(&Value::String(render_schedule(value)))),
         ("WATCH", Some(&Value::String(render_watch(value)))),
+        ("HISTORY", Some(&Value::String(render_history(value)))),
     ])
+}
+
+fn render_history(value: &Value) -> String {
+    let runs = value
+        .get("history")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if runs.is_empty() {
+        return "-".to_string();
+    }
+    let last = &runs[0];
+    format!(
+        "{} run{} · last {} {}",
+        runs.len(),
+        if runs.len() == 1 { "" } else { "s" },
+        text(last.get("trigger")),
+        text(last.get("created_at")),
+    )
 }
 
 fn render_standing_schedule(value: &Value) -> Vec<String> {

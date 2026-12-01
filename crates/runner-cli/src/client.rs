@@ -457,6 +457,10 @@ pub fn call_daemon(
         "standing_unwatch" => {
             response(client.standing_unwatch(&argument::<String>(&args, "standing_id")?))
         }
+        "standing_trigger_history" => response(client.standing_trigger_history(
+            &argument::<String>(&args, "standing_id")?,
+            argument::<i64>(&args, "limit")?,
+        )),
         "standing_memory_add" => response(client.standing_memory_add(
             &argument::<String>(&args, "scope_kind")?,
             argument::<Option<String>>(&args, "scope_id")?,

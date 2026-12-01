@@ -74,9 +74,16 @@ pub(super) async fn run_standing(
                 json!({ "standing_id": crew.value["id"] }),
             )
             .await?;
+            let history = call(
+                client,
+                "standing_trigger_history",
+                json!({ "standing_id": crew.value["id"], "limit": 10 }),
+            )
+            .await?;
             let mut value = crew.value;
             value["schedule"] = schedule.value;
             value["watch"] = watch.value;
+            value["history"] = history.value;
             response(value)
         }
         StandingCommand::Create {

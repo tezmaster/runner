@@ -391,6 +391,14 @@ record!(StandingSchedule {
     created_at,
     updated_at
 });
+record!(StandingTriggerFire {
+    id,
+    standing_id,
+    trigger,
+    detail,
+    mission_id,
+    created_at
+});
 record!(ChainFailure {
     event_line,
     chain_line,

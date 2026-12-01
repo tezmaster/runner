@@ -32,6 +32,7 @@ pub mod session;
 pub mod session_attention;
 pub mod slot;
 pub mod standing;
+pub mod standing_history;
 pub mod standing_schedule;
 pub mod standing_watch;
 

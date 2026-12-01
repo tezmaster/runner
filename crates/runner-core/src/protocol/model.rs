@@ -141,6 +141,22 @@ pub struct StandingWatch {
     pub updated_at: Timestamp,
 }
 
+// One recorded trigger firing for a standing crew (KIRO-02 slice 3).
+// Append-only; pruned to the newest rows per crew on every insert.
+// `trigger` is "schedule" or "watch"; `detail` is the cron expression
+// or the watched command; `mission_id` is the spawned mission, if it
+// still exists.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StandingTriggerFire {
+    pub id: String,
+    pub standing_id: String,
+    pub trigger: String,
+    pub detail: String,
+    #[serde(default)]
+    pub mission_id: Option<String>,
+    pub created_at: Timestamp,
+}
+
 // One heartbeat for a standing crew (KIRO-02). At most one row per
 // standing crew; `set` upserts it.
 #[derive(Debug, Clone, Serialize, Deserialize)]

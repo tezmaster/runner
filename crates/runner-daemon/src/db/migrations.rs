@@ -265,6 +265,11 @@ pub(super) const MIGRATIONS: &[(i64, &str, bool)] = &[
         include_str!("../../migrations/0040_standing_watches.sql"),
         false,
     ),
+    (
+        41,
+        include_str!("../../migrations/0041_standing_trigger_history.sql"),
+        false,
+    ),
 ];
 
 pub(super) fn run_migrations(conn: &mut Connection) -> Result<()> {

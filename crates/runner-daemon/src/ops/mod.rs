@@ -34,6 +34,7 @@ pub mod session;
 pub mod skills;
 pub mod slot;
 pub mod standing;
+pub mod standing_history;
 pub mod standing_memory;
 pub mod standing_schedule;
 pub mod standing_watch;

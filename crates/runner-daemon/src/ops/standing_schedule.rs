@@ -184,6 +184,14 @@ fn maybe_fire(
             ..schedule.clone()
         });
         repo::standing_schedule::update(&conn, &row)?;
+        repo::standing_history::record_fire(
+            &conn,
+            &schedule.standing_id,
+            "schedule",
+            &schedule.cron_expr,
+            Some(&out.mission.id),
+            now,
+        )?;
     }
     Ok(Some(out.mission.id))
 }
@@ -434,6 +442,37 @@ mod tests {
             set(&conn, &standing_id, "* * * * *", "UTC", false).unwrap();
         }
         assert!(tick_once(&core, now).unwrap().is_empty());
+    }
+
+    #[test]
+    fn tick_records_firing_history() {
+        let (_dir, core) = state();
+        let (_, standing_id) = {
+            let mut conn = core.db.get().unwrap();
+            seed_standing(&mut conn, "ops", "nightly")
+        };
+        {
+            let conn = core.db.get().unwrap();
+            set(&conn, &standing_id, "*/7 * * * *", "UTC", true).unwrap();
+        }
+        let fired = tick_once(&core, utc(2026, 11, 28, 3, 7)).unwrap();
+        assert_eq!(fired.len(), 1);
+        let history =
+            crate::ops::standing_history::trigger_history(&core, &standing_id, 10).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].trigger, "schedule");
+        assert_eq!(history[0].detail, "*/7 * * * *");
+        assert_eq!(
+            history[0].mission_id.as_deref(),
+            Some(fired[0].mission_id.as_str())
+        );
+        // A held tick (same minute, no spawn) records nothing new.
+        assert!(tick_once(&core, utc(2026, 11, 28, 3, 7))
+            .unwrap()
+            .is_empty());
+        let history =
+            crate::ops::standing_history::trigger_history(&core, &standing_id, 10).unwrap();
+        assert_eq!(history.len(), 1);
     }
 
     #[test]
