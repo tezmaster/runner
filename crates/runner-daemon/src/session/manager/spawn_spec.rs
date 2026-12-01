@@ -891,13 +891,15 @@ fn command_lines(
         i += count;
     }
     if !hooks.is_empty() {
+        // Policy hooks (PreToolUse verdicts) are enforcement, not identity:
+        // they get their own line instead of joining the identity collapse.
         let count = hooks
             .iter()
-            .filter(|line| line.starts_with("-c hooks."))
+            .filter(|line| line.starts_with("-c hooks.") && !line.contains("hooks.PreToolUse"))
             .count();
         let note = Note::Identity;
         let option = None;
-        let hook_lines = [
+        let mut hook_lines = vec![
             RuntimeCommandLine {
                 command: "  --enable hooks --dangerously-bypass-hook-trust".into(),
                 note: note.clone(),
@@ -911,6 +913,13 @@ fn command_lines(
                 option,
             },
         ];
+        if hooks.iter().any(|line| line.contains("hooks.PreToolUse")) {
+            hook_lines.push(RuntimeCommandLine {
+                command: "  -c hooks.PreToolUse=[…]".into(),
+                note: Note::Always,
+                option: None,
+            });
+        }
         let index = lines
             .iter()
             .position(|line| {
@@ -1482,9 +1491,10 @@ mod launch_preview_tests {
                 .iter()
                 .filter(|arg| arg.starts_with("hooks."))
                 .collect();
-            assert_eq!(hooks.len(), 2, "{hooks:?}");
+            assert_eq!(hooks.len(), 3, "{hooks:?}");
             assert!(hooks[0].starts_with("hooks.SessionStart="));
             assert!(hooks[1].starts_with("hooks.UserPromptSubmit="));
+            assert!(hooks[2].starts_with("hooks.PreToolUse="));
         }
 
         // Claude Code and pi likewise drop the StatusHooks option, show identity hooks
@@ -1574,7 +1584,7 @@ mod launch_preview_tests {
                         .map(String::as_str)
                         .collect();
                     keys.sort_unstable();
-                    assert_eq!(keys, ["SessionStart", "UserPromptSubmit"]);
+                    assert_eq!(keys, ["PreToolUse", "SessionStart", "UserPromptSubmit"]);
                 }
             }
         }

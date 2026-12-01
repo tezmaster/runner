@@ -2137,15 +2137,17 @@ fn codex_mission_delivery_uses_user_prompt_submit_and_osc7501_for_busy_blocked_a
     core.sessions
         .register_delivery_listener(id, Arc::downgrade(&listener));
 
-    // Only SessionStart and UserPromptSubmit hooks are injected in mission spawns.
+    // SessionStart and UserPromptSubmit identity hooks plus the policy-only
+    // PreToolUse verdict hook are injected in mission spawns.
     let spawn_args = fake.last_spawn_spec().unwrap().args;
     let hooks: Vec<&String> = spawn_args
         .iter()
         .filter(|arg| arg.starts_with("hooks."))
         .collect();
-    assert_eq!(hooks.len(), 2, "{hooks:?}");
+    assert_eq!(hooks.len(), 3, "{hooks:?}");
     assert!(hooks[0].starts_with("hooks.SessionStart="));
     assert!(hooks[1].starts_with("hooks.UserPromptSubmit="));
+    assert!(hooks[2].starts_with("hooks.PreToolUse="));
 
     // First-turn startup holds mission delivery until OSC 7501 Done completes it.
     assert_eq!(

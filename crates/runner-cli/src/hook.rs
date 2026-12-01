@@ -131,7 +131,8 @@ fn command_caller_thread_id(runtime: Runtime, event: &str, payload: &Value) -> O
         .map(str::to_owned)
 }
 
-/// Blocking verdict for Claude Code `PreToolUse` hook calls. The hook wrapper
+/// Blocking verdict for `PreToolUse` hook calls on runtimes whose hooks can
+/// carry one (Claude Code, Codex). The hook wrapper
 /// discards stderr and swallows exit codes (`2>/dev/null || :`), so stdout
 /// JSON is the only channel Claude honors: a deny prints a
 /// `hookSpecificOutput.permissionDecision = deny` verdict, anything else
@@ -140,7 +141,12 @@ fn command_caller_thread_id(runtime: Runtime, event: &str, payload: &Value) -> O
 /// daemon is unreachable. All other runtimes and events return None —
 /// behavior there is unchanged.
 fn pre_tool_use_verdict(provider: &str, event: &str, stdin_bytes: &[u8]) -> Option<String> {
-    if Runtime::parse(provider) != Some(Runtime::ClaudeCode) || event != "PreToolUse" {
+    // Codex accepts the same contract: exit 0 plus a `permissionDecision`
+    // verdict on stdout (verified against 0.169.0 hook config acceptance
+    // plus converging upstream docs; no live turn was possible here, so
+    // unrecognized payloads stay default-allow below).
+    let runtime = Runtime::parse(provider)?;
+    if !matches!(runtime, Runtime::ClaudeCode | Runtime::Codex) || event != "PreToolUse" {
         return None;
     }
     let payload: Value = serde_json::from_slice(stdin_bytes).ok()?;

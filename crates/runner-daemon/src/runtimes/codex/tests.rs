@@ -141,7 +141,9 @@ fn codex_injection_uses_structured_stdio_and_schema_guaranteed_projections() {
         &args[..3],
         &["--enable", "hooks", "--dangerously-bypass-hook-trust"]
     );
-    assert_eq!(args.len(), 5 + 2 * codex_status::EVENTS.len());
+    // Five fixed args plus one `-c` pair per status hook plus the
+    // policy-only PreToolUse pair.
+    assert_eq!(args.len(), 5 + 2 * (codex_status::EVENTS.len() + 1));
     let config = args[4].parse::<toml_edit::DocumentMut>().unwrap();
     let server = &config["mcp_servers"]["runner_hooks"];
     assert_eq!(
@@ -217,6 +219,29 @@ fn codex_injection_uses_structured_stdio_and_schema_guaranteed_projections() {
             );
         }
     }
+    // The trailing pair registers the policy-only PreToolUse verdict hook:
+    // command-typed (a verdict needs stdout), outside the status EVENTS.
+    let (flag, config) = args
+        .rchunks_exact(2)
+        .next()
+        .map(|pair| (pair[0].as_str(), pair[1].as_str()))
+        .unwrap();
+    assert_eq!(flag, "-c");
+    let config = config.parse::<toml_edit::DocumentMut>().unwrap();
+    let groups = config["hooks"]["PreToolUse"].as_array().unwrap();
+    let handler = groups.get(0).unwrap().as_inline_table().unwrap()["hooks"]
+        .as_array()
+        .unwrap()
+        .get(0)
+        .unwrap()
+        .as_inline_table()
+        .unwrap();
+    assert_eq!(handler["type"].as_str(), Some("command"));
+    assert_eq!(
+        handler["command"].as_str(),
+        Some(hook_report_command(root, Runtime::Codex, "PreToolUse", cfg!(windows)).as_str())
+    );
+    assert_eq!(handler["timeout"].as_integer(), Some(10));
     let line = args.iter().map(|arg| arg.len() + 3).sum::<usize>();
     assert!(line < 8191, "Codex hook argv is {line} characters");
 }

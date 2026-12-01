@@ -170,6 +170,23 @@ fn codex_hook_args(role_args: &[String], app_data_dir: &Path) -> Vec<String> {
             format!("hooks.{event}=[{{hooks=[{{type=\"mcp_tool\",server=\"runner_hooks\",tool=\"report\",input={input},timeout=2}}]}}]"),
         ]);
     }
+    // PreToolUse is policy-only, not status: a command hook runs
+    // `hook report`, which evaluates the deny baseline (runner-core::policy)
+    // and prints a blocking verdict on stdout for matched tool calls. Like
+    // SessionEnd it is command-typed (a verdict needs stdout, which the
+    // fire-and-report MCP tool cannot carry), and like Claude's it stays out
+    // of the status EVENTS so the parser ignores it. Hook trust is already
+    // bypassed for this invocation above.
+    args.extend([
+        "-c".into(),
+        format!(
+            "hooks.PreToolUse=[{{hooks=[{{type=\"command\",command={},timeout={HOOK_TIMEOUT_SECS}}}]}}]",
+            toml_edit::Value::from(
+                hook_report_command(app_data_dir, Runtime::Codex, "PreToolUse", cfg!(windows))
+                    .as_str()
+            )
+        ),
+    ]);
     args
 }
 

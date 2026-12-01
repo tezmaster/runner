@@ -23,17 +23,28 @@ pub enum Decision {
 }
 
 /// Evaluate a `PreToolUse`-shaped call: tool name plus its input object
-/// (`command` for Bash, `file_path`/`path` for file tools).
+/// (`command` for shell tools, `file_path`/`path` for file tools).
+///
+/// Tool names are runtime-shaped: Codex calls its shell `shell`, Copilot
+/// accepts `powershell`, file edits arrive as `apply_patch` as well as
+/// `edit`. Names normalize to ASCII-lowercase alphanumeric before matching,
+/// so `Apply_Patch`, `apply-patch` and `applypatch` all count as edits.
+/// Anything unrecognized stays default-allow.
 pub fn evaluate_pre_tool_use(tool_name: &str, input: &Value) -> Decision {
-    match tool_name {
-        name if name.eq_ignore_ascii_case("bash") => {
+    let compact: String = tool_name
+        .chars()
+        .filter(|character| character.is_ascii_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect();
+    match compact.as_str() {
+        name if ["bash", "shell", "powershell"].contains(&name) => {
             if let Some(command) = input.get("command").and_then(Value::as_str) {
                 evaluate_bash(command)
             } else {
                 Decision::Allow
             }
         }
-        name if ["read", "edit", "write"].contains(&name.to_ascii_lowercase().as_str()) => {
+        name if ["read", "edit", "write", "applypatch"].contains(&name) => {
             let path = input
                 .get("file_path")
                 .or_else(|| input.get("path"))
@@ -347,6 +358,40 @@ mod tests {
             evaluate_pre_tool_use("Edit", &json!({"path": "~/.ssh/config"})),
             Decision::Deny { .. }
         ));
+    }
+
+    #[test]
+    fn runtime_tool_aliases_share_the_rules() {
+        // Codex calls its shell `shell`; Copilot accepts `powershell`.
+        for name in ["shell", "SHELL", "powershell", "PowerShell"] {
+            assert!(
+                matches!(
+                    evaluate_pre_tool_use(name, &json!({"command": "rm -rf /"})),
+                    Decision::Deny { .. }
+                ),
+                "{name}"
+            );
+            assert_eq!(
+                evaluate_pre_tool_use(name, &json!({"command": "ls -la"})),
+                Decision::Allow,
+                "{name}"
+            );
+        }
+        // File edits arrive as `apply_patch` as well as `edit`.
+        for name in ["apply_patch", "Apply_Patch", "apply-patch"] {
+            assert!(
+                matches!(
+                    evaluate_pre_tool_use(name, &json!({"path": "~/.ssh/config"})),
+                    Decision::Deny { .. }
+                ),
+                "{name}"
+            );
+            assert_eq!(
+                evaluate_pre_tool_use(name, &json!({"path": "Cargo.toml"})),
+                Decision::Allow,
+                "{name}"
+            );
+        }
     }
 
     #[test]
