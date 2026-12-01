@@ -2573,3 +2573,57 @@ async fn mission_archive_and_log_ops_release_db_pool_before_router_unregister_an
         conn.trace(None);
     }
 }
+
+#[test]
+fn mission_verify_attests_clean_log_and_catches_tamper() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = crate::test_support::test_core_in(tmp.path().to_owned());
+    let (crew_id, mission_id) = {
+        let mut conn = state.db.get().unwrap();
+        let crew_id = seed_crew(&conn, "C-verify");
+        add_role(&mut conn, &crew_id, "lead");
+        let out = start(
+            &mut conn,
+            &state.app_data_dir,
+            StartMissionInput {
+                project_id: None,
+                crew_id: Some(crew_id.clone()),
+                title: "verify".into(),
+                goal_override: Some("g".into()),
+                cwd: None,
+                worktree: None,
+                started_by_session_id: None,
+                no_report: false,
+            },
+        )
+        .unwrap();
+        (crew_id, out.mission.id)
+    };
+    let posted = crate::daemon::block_on(mission_post_impl(
+        &state,
+        PostMessageInput {
+            mission_id: mission_id.clone(),
+            from: None,
+            to: Default::default(),
+            text: "hello-verify".into(),
+        },
+    ))
+    .unwrap();
+    let report = super::feed::mission_verify(&state, &mission_id).unwrap();
+    assert!(report.checked >= 1, "clean log must verify");
+    assert_eq!(report.failure, None);
+
+    // Tamper with the posted event's bytes; the chain must name its id.
+    let mission_dir = event_log::mission_dir(&state.app_data_dir, Some(&crew_id), &mission_id);
+    let events_path = mission_dir.join(event_log::EVENTS_FILENAME);
+    let raw = std::fs::read_to_string(&events_path).unwrap();
+    std::fs::write(
+        &events_path,
+        raw.replacen("hello-verify", "hello-tamper", 1),
+    )
+    .unwrap();
+    let report = super::feed::mission_verify(&state, &mission_id).unwrap();
+    let failure = report.failure.expect("tampered log must fail");
+    assert_eq!(failure.id, posted.id);
+    assert!(failure.event_line.is_some());
+}

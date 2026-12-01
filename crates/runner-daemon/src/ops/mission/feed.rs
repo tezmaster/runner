@@ -199,6 +199,18 @@ fn read_log_entries(
     Ok((mission, entries, skipped))
 }
 
+/// Verify a mission's event-log hash chain (KIRO-06). Read-only: resolves
+/// the mission dir from the DB, then checks the sidecar chain without
+/// opening either file for writing. Safe against live missions.
+pub fn mission_verify(state: &crate::AppCore, id: &str) -> Result<event_log::ChainReport> {
+    let mission_dir = {
+        let conn = state.db.get()?;
+        let mission = mission::get(&conn, id)?;
+        event_log::mission_dir(&state.app_data_dir, mission.crew_id.as_deref(), id)
+    };
+    Ok(event_log::EventLog::verify_chain(&mission_dir)?)
+}
+
 pub fn mission_feed(state: &crate::AppCore, args: MissionFeedArgs) -> Result<MissionFeed> {
     let mission_dir = {
         let conn = state.db.get()?;
