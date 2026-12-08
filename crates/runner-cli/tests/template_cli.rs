@@ -153,7 +153,11 @@ impl TestDaemon {
                 "RUNNER_TEST_DAEMON_ENDPOINT",
                 &self.launch.daemon_endpoint.0,
             )
-            .env("RUNNER_TEST_MCP_ENDPOINT", &self.launch.mcp_endpoint.0);
+            .env("RUNNER_TEST_MCP_ENDPOINT", &self.launch.mcp_endpoint.0)
+            .env(
+                runner_core::app_paths::DAEMON_SOCKET_ENV_VAR,
+                &self.launch.daemon_endpoint.0,
+            );
         #[cfg(windows)]
         cmd.env("APPDATA", self.launch.paths.app_data_dir.parent().unwrap());
         for key in [
@@ -452,6 +456,10 @@ system_prompt = "Review diffs."
                 &daemon.launch.daemon_endpoint.0,
             )
             .env("RUNNER_TEST_MCP_ENDPOINT", &daemon.launch.mcp_endpoint.0)
+            .env(
+                runner_core::app_paths::DAEMON_SOCKET_ENV_VAR,
+                &daemon.launch.daemon_endpoint.0,
+            )
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -493,4 +501,48 @@ system_prompt = "Review diffs."
         "stderr: {}",
         String::from_utf8_lossy(&ok_stdin_out.stderr)
     );
+}
+
+#[test]
+fn seed_defaults_creates_all_bundled_roles_then_skips_them() {
+    let daemon = TestDaemon::start(&["claude"]);
+
+    // First run creates all 14 bundled roles; nothing pre-exists.
+    let first = daemon.run(&["role", "seed-defaults", "--runtime", "trae", "--json"]);
+    assert!(
+        first.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let first_val: Value = serde_json::from_slice(&first.stdout).unwrap();
+    let created = first_val["created"].as_array().unwrap();
+    let skipped = first_val["skipped"].as_array().unwrap();
+    assert!(skipped.is_empty(), "unexpected skips on empty daemon: {skipped:?}");
+    let mut created_names: Vec<&str> = created.iter().map(|v| v.as_str().unwrap()).collect();
+    created_names.sort_unstable();
+    assert_eq!(
+        created_names,
+        vec![
+            "architect", "breaker", "coder-a", "coder-b", "copy-chief",
+            "design-critic", "designer", "driller", "marketer", "po",
+            "reviewer", "shaper", "tester", "verifier",
+        ]
+    );
+
+    // A seeded role carries its brief as the system prompt.
+    let shown = daemon.run(&["role", "show", "marketer"]);
+    assert!(shown.status.success(), "stderr: {}", String::from_utf8_lossy(&shown.stderr));
+    let shown_out = String::from_utf8_lossy(&shown.stdout);
+    assert!(shown_out.contains("marketer"), "show output: {shown_out}");
+
+    // Second run is a no-op: everything already exists.
+    let second = daemon.run(&["role", "seed-defaults", "--runtime", "trae", "--json"]);
+    assert!(
+        second.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let second_val: Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert!(second_val["created"].as_array().unwrap().is_empty());
+    assert_eq!(second_val["skipped"].as_array().unwrap().len(), 14);
 }
