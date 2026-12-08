@@ -14,15 +14,44 @@ struct EventProjection {
     pending_asks: BTreeMap<String, PendingAskSnapshot>,
     recent_warnings: Vec<MissionWarningSnapshot>,
     removed_handles: BTreeSet<String>,
+    /// PORT-05: per-handle unread badge counts. Approximation of the bus
+    /// watermark: a message addressed to a known handle bumps it; an
+    /// inbox_read from that handle drains it. Documented imprecision:
+    /// partial reads clear the whole count, and broadcasts only reach
+    /// handles already seen (session_status or role_joined) in this feed.
+    inbox_unread: BTreeMap<String, u64>,
 }
 
 impl EventProjection {
     fn from_entries(entries: &[LogEntry]) -> Self {
         let mut projection = Self::default();
         let mut ask_human_asker: HashMap<String, String> = HashMap::new();
+        // Handles seen so far (session_status senders + role_joined) —
+        // broadcasts only reach these; directs name their own target.
+        let mut known: BTreeSet<String> = BTreeSet::new();
 
         for entry in entries {
             let event = &entry.event;
+            if matches!(event.kind, runner_core::model::EventKind::Message) {
+                let targets: Vec<String> = if event.recipients().is_empty() {
+                    known
+                        .iter()
+                        .filter(|h| *h != &event.from)
+                        .cloned()
+                        .collect()
+                } else {
+                    event
+                        .recipients()
+                        .iter()
+                        .filter(|h| *h != &event.from)
+                        .cloned()
+                        .collect()
+                };
+                for h in targets {
+                    *projection.inbox_unread.entry(h).or_insert(0) += 1;
+                }
+                continue;
+            }
             if !matches!(event.kind, Signal) {
                 continue;
             }
@@ -75,6 +104,13 @@ impl EventProjection {
                     }
                 }
                 "session_status" | "runner_status" => {
+                    // Track the sender as a known handle for broadcast
+                    // attribution. System senders never own sessions.
+                    if !event.from.is_empty()
+                        && !["human", "runner", "router", "system"].contains(&event.from.as_str())
+                    {
+                        known.insert(event.from.clone());
+                    }
                     if let Some(state) = event.payload.get("state").and_then(|v| v.as_str()) {
                         if matches!(state, "busy" | "idle") {
                             projection.latest_session_status_by_handle.insert(
@@ -109,10 +145,23 @@ impl EventProjection {
                         projection.recent_warnings.remove(0);
                     }
                 }
+                "role_joined" if event.from == "human" => {
+                    if let Some(handle) = event.payload.get("handle").and_then(|v| v.as_str()) {
+                        known.insert(handle.to_owned());
+                    }
+                }
                 "role_removed" if event.from == "human" => {
                     if let Some(handle) = event.payload.get("handle").and_then(|v| v.as_str()) {
                         projection.removed_handles.insert(handle.to_owned());
+                        known.remove(handle);
+                        projection.inbox_unread.remove(handle);
                     }
+                }
+                // An inbox_read drains that handle's badge. Approximation
+                // of the bus watermark: partial reads clear the whole
+                // count (see EventProjection::inbox_unread).
+                "inbox_read" => {
+                    projection.inbox_unread.remove(&event.from);
                 }
                 _ => {}
             }
@@ -337,6 +386,7 @@ pub fn mission_status(state: &crate::AppCore, id: &str) -> Result<MissionStatusS
         last_event_offset,
         skipped_event_count: skipped.len(),
         removed_handles: projection.removed_handles.into_iter().collect(),
+        inbox_unread_by_handle: projection.inbox_unread,
     };
     Ok(snapshot)
 }
@@ -668,5 +718,51 @@ mod tests {
             projection.removed_handles.into_iter().collect::<Vec<_>>(),
             vec!["qa".to_owned(), "reviewer".to_owned()]
         );
+    }
+
+    #[test]
+    fn event_projection_tracks_inbox_unread_per_handle() {
+        use runner_core::model::EventDraft;
+        let dir = tempfile::tempdir().unwrap();
+        let log = EventLog::open(dir.path()).unwrap();
+        let msg = |from: &str, to: Option<&str>, text: &str| {
+            EventDraft::message(Some("crew"), "mission", from, to.map(str::to_owned), text)
+        };
+        // coder-a becomes known via session_status; reviewer via role_joined.
+        log.append(signal(
+            "coder-a",
+            "session_status",
+            serde_json::json!({ "state": "idle" }),
+        ))
+        .unwrap();
+        log.append(signal(
+            "human",
+            "role_joined",
+            serde_json::json!({ "handle": "reviewer" }),
+        ))
+        .unwrap();
+        // Directed message bumps only the addressee.
+        log.append(msg("human", Some("coder-a"), "do the thing"))
+            .unwrap();
+        // Broadcast reaches known handles except the sender.
+        log.append(msg("human", None, "standup time")).unwrap();
+        // Self-messages never count.
+        log.append(msg("coder-a", Some("coder-a"), "note to self"))
+            .unwrap();
+        let (entries, _) = log.read_from_lossy(0).unwrap();
+        let projection = EventProjection::from_entries(&entries);
+        assert_eq!(projection.inbox_unread.get("coder-a"), Some(&2));
+        assert_eq!(projection.inbox_unread.get("reviewer"), Some(&1));
+        // An inbox_read from the handle drains its badge.
+        log.append(signal(
+            "coder-a",
+            "inbox_read",
+            serde_json::json!({ "up_to": "01ARZ3NDEKTSV4RRFFQ69G5FAV" }),
+        ))
+        .unwrap();
+        let (entries, _) = log.read_from_lossy(0).unwrap();
+        let projection = EventProjection::from_entries(&entries);
+        assert!(!projection.inbox_unread.contains_key("coder-a"));
+        assert_eq!(projection.inbox_unread.get("reviewer"), Some(&1));
     }
 }

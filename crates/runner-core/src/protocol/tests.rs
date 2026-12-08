@@ -540,7 +540,8 @@ record!(MissionStatusSnapshot {
     last_event_id,
     last_event_offset,
     skipped_event_count,
-    removed_handles
+    removed_handles,
+    inbox_unread_by_handle
 });
 record!(SessionStatusSnapshot {
     state,

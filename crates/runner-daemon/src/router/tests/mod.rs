@@ -433,7 +433,7 @@ fn a_busy_nothing_confirms_warns_once_after_the_backoff_and_delivers_on_release(
     f.after(Duration::from_secs(300));
     assert_eq!(
         f.warnings(),
-        ["delivery to @worker is held: it shows busy but its agent has not reported a turn"]
+        ["delivery to @worker is held: it shows busy but its agent has not reported a turn (2m waiting, 1 unread)"]
     );
     assert!(f.writes().is_empty());
     f.readiness(DeliveryReadiness::Ready { idle: true });
@@ -573,7 +573,7 @@ fn a_mid_turn_leftover_starts_its_warning_backoff_only_at_the_next_idle() {
         f.after(Duration::from_secs(1));
         assert_eq!(
             f.warnings(),
-            ["delivery to @worker is held: its inbox notice is still unsubmitted in its terminal"],
+            ["delivery to @worker is held: its inbox notice is still unsubmitted in its terminal (2m waiting, 2 unread)"],
             "{event:?}"
         );
         f.session(event);
@@ -1241,7 +1241,7 @@ fn a_leftover_notice_is_resubmitted_by_the_reconcile_after_the_backoff() {
         assert_eq!(f.port.0.lock().unwrap().busy, 0, "{leftover:?}");
         assert_eq!(
             f.warnings(),
-            ["delivery to @worker is held: its inbox notice is still unsubmitted in its terminal"],
+            ["delivery to @worker is held: its inbox notice is still unsubmitted in its terminal (2m waiting, 1 unread)"],
             "{leftover:?}"
         );
         f.after(Duration::from_secs(120));
@@ -1332,7 +1332,7 @@ fn a_person_edit_stops_the_leftovers_enters_but_still_blocks_a_second_notice() {
     assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
     assert_eq!(
         f.warnings(),
-        ["delivery to @worker is held: its inbox notice is still unsubmitted in its terminal"]
+        ["delivery to @worker is held: its inbox notice is still unsubmitted in its terminal (5m waiting, 2 unread)"]
     );
     f.port.0.lock().unwrap().input.clear();
     f.readiness(DeliveryReadiness::Ready { idle: true });
@@ -1353,7 +1353,7 @@ fn unsent_readiness_without_a_leftover_is_never_typed_over() {
     assert_eq!(f.block_reason().as_deref(), Some("unsubmitted"));
     assert_eq!(
         f.warnings(),
-        ["delivery to @worker is held: its inbox notice is still unsubmitted in its terminal"]
+        ["delivery to @worker is held: its inbox notice is still unsubmitted in its terminal (2m waiting, 1 unread)"]
     );
 }
 
@@ -1559,8 +1559,8 @@ fn a_hold_with_unread_messages_warns_once_after_the_backoff() {
     assert_eq!(
         f.warnings(),
         [
-            "delivery to @worker is held: an unsent draft is in its terminal",
-            "delivery to @worker is held: it is waiting for a response to its prompt"
+            "delivery to @worker is held: an unsent draft is in its terminal (2m waiting, 1 unread)",
+            "delivery to @worker is held: it is waiting for a response to its prompt (2m waiting, 2 unread)"
         ]
     );
 }

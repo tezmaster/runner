@@ -327,6 +327,9 @@ pub struct MissionStatusSnapshot {
     pub skipped_event_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_handles: Vec<String>,
+    /// PORT-05: per-handle unread badge counts (see feed projection).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub inbox_unread_by_handle: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

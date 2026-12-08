@@ -738,7 +738,24 @@ impl Dispatcher {
             | DeliveryReadiness::Starting => return,
         };
         hold.warned = true;
-        router.warn(format!("delivery to @{handle} is held: {words}"));
+        // Age + backlog on the warning so a lead can tell wedge from
+        // slow without reading feed timestamps (PORT-04).
+        let held_secs = now.saturating_duration_since(hold.since).as_secs();
+        let age = if held_secs >= 3600 {
+            format!("{}h{:02}m", held_secs / 3600, (held_secs % 3600) / 60)
+        } else if held_secs >= 60 {
+            format!("{}m", held_secs / 60)
+        } else {
+            format!("{}s", held_secs)
+        };
+        let unread_noun = if unread == 1 {
+            "1 unread".to_string()
+        } else {
+            format!("{unread} unread")
+        };
+        router.warn(format!(
+            "delivery to @{handle} is held: {words} ({age} waiting, {unread_noun})"
+        ));
     }
 
     fn blocked(
