@@ -250,6 +250,13 @@ pub(super) enum RoleCommand {
     },
     /// Delete a role.
     Delete { handle: String },
+    /// Create the bundled crew roles (shaper, coder-a/b, reviewer, …) that
+    /// are missing, all with this runtime. Existing handles are left alone.
+    SeedDefaults {
+        /// Runtime for newly created roles (e.g. claude, codex).
+        #[arg(long)]
+        runtime: String,
+    },
     /// Export a role to a `.role.toml` template.
     Export {
         role: String,

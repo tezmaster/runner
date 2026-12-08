@@ -83,6 +83,7 @@ pub(super) fn output_view(command: &Command) -> output::View {
                 View::Role
             }
             RoleCommand::Delete { .. } => View::Confirmation("Deleted role"),
+            RoleCommand::SeedDefaults { .. } => View::Confirmation("Seeded default roles"),
             RoleCommand::Export { output, .. } => View::TemplateExport {
                 to_file: output.is_some(),
             },

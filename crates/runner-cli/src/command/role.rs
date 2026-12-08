@@ -39,6 +39,7 @@ pub(super) async fn run_role(
             let role = resolve_role(client, handle).await?;
             call(client, "role_delete", json!({"id": role.id})).await
         }
+        RoleCommand::SeedDefaults { runtime } => run_seed_defaults(client, runtime).await,
         RoleCommand::Export { role, output } => {
             let role = resolve_role(client, role).await?;
             let exported = call(client, "template_export_role", json!({"id": role.id})).await?;
